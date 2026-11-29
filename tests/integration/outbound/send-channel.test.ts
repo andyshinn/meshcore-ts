@@ -37,3 +37,42 @@ describe('outbound channel send', () => {
     expect(transport.sent).toHaveLength(0);
   });
 });
+
+describe('outbound channel send: channel added mid-session (#36)', () => {
+  const ops: Channel = {
+    key: 'ch:#ops',
+    name: '#ops',
+    kind: 'hashtag',
+    idx: 1,
+    secretHex: 'ffeeddccbbaa99887766554433221100',
+  };
+
+  it('is sendable straight after markChannelPresent and lands in state', async () => {
+    const { session, transport } = makeSession();
+    session.state.setChannels([{ ...channel, key: 'ch:Public', name: 'Public', idx: 0 }]);
+    const emitted: Channel[][] = [];
+    session.events.on('channels', (list) => emitted.push(list));
+
+    session.markChannelPresent(ops);
+
+    expect(session.state.getChannels().map((c) => c.key)).toEqual(['ch:Public', 'ch:#ops']);
+    expect(emitted.at(-1)?.map((c) => c.key)).toContain('ch:#ops');
+
+    const result = await session.sendChannelText('ch:#ops', 'hi');
+    expect(result.ok).toBe(true);
+    expect(transport.sent).toHaveLength(1);
+    expect(Buffer.from(transport.sent[0])[2]).toBe(1);
+  });
+
+  it('prefers the live slot map over a stale persisted idx', async () => {
+    const { session, transport } = makeSession();
+    session.state.setChannels([{ ...ops, idx: 7 }]);
+    // Bypass the state upsert to model the slot map diverging from state.
+    session.markChannelPresent(ops);
+    session.state.setChannels([{ ...ops, idx: 7 }]);
+
+    const result = await session.sendChannelText('ch:#ops', 'hi');
+    expect(result.ok).toBe(true);
+    expect(Buffer.from(transport.sent[0])[2]).toBe(1);
+  });
+});

@@ -128,6 +128,12 @@ export function markChannelPresent(ctx: FeatureContext, channel: Channel): void 
   ctx.rt.channels.channelByIdx.set(channel.idx, channel);
   ctx.rt.channels.devicePresence.add(channel.key);
   ctx.events.emit('channelPresence', [...ctx.rt.channels.devicePresence]);
+  // Mirror applyChannelInfo: the radio has acknowledged this slot, so the
+  // channel belongs in the persisted list too. Without this, a channel added
+  // mid-session is receivable (inbound resolves via channelByIdx) but not
+  // sendable or listed until the next reconnect re-enumerates.
+  ctx.state.upsertChannel(channel);
+  ctx.events.emit('channels', ctx.state.getChannels());
 }
 
 /** Mark a slot as no longer on the device (paired with a zero-key write).

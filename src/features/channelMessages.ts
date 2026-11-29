@@ -142,9 +142,14 @@ export async function sendChannelText(
   channelKey: string,
   text: string,
 ): Promise<{ ok: boolean; error?: string; channelHash?: number; timestampUnix?: number }> {
-  const channel = ctx.state.getChannels().find((c) => c.key === channelKey);
+  // Prefer the live slot map (what the radio confirmed this session), then
+  // fall back to the persisted list (so sends work before enumeration ends).
+  const liveIdx = channels.findIdxByKey(ctx, channelKey);
+  const channel =
+    (liveIdx !== null ? channels.getChannelByIdx(ctx, liveIdx) : undefined) ??
+    ctx.state.getChannels().find((c) => c.key === channelKey);
   if (!channel) return { ok: false, error: `unknown channel ${channelKey}` };
-  const idx = channel.idx ?? channels.findIdxByKey(ctx, channelKey);
+  const idx = liveIdx ?? channel.idx;
   if (idx === undefined || idx === null) {
     return { ok: false, error: `no slot index known for ${channelKey}` };
   }
