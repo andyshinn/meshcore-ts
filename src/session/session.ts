@@ -1510,13 +1510,17 @@ export class MeshCoreSession {
   /** Mark a channel as present on the device. Call after a successful
    *  SET_CHANNEL ack — the firmware doesn't echo CHANNEL_INFO back, so without
    *  this the new channel would stay grayed-out in the UI until the next
-   *  full re-enumeration. */
+   *  full re-enumeration. Like a CHANNEL_INFO frame, it also writes the
+   *  channel into `session.state` (merged over any stored entry for the same
+   *  key, so an omitted `secretHex` is kept) and emits `'channels'`. */
   markChannelPresent(channel: Channel): void {
     channels.markChannelPresent(this.ctx, channel);
   }
 
   /** Mark a slot as no longer on the device (paired with a zero-key write).
-   *  Frees the slot for pickFreeSlot and clears the presence flag. */
+   *  Frees the slot for pickFreeSlot, clears the presence flag, and drops the
+   *  slot from the persisted channel that held it (the channel stays in
+   *  `session.state`, just without an `idx`). */
   markChannelAbsent(idx: number): void {
     channels.markChannelAbsent(this.ctx, idx);
   }

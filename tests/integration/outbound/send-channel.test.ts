@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { MeshCoreSession, Transports } from '../../../src/index.js';
+import { channelHashOf } from '../../../src/model/paths.js';
 import type { Channel } from '../../../src/model/types.js';
 import { makeSession } from '../../support/harness.js';
 
@@ -76,7 +78,7 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     expect(Buffer.from(transport.sent[0])[2]).toBe(1);
   });
 
-  it('refuses a stale persisted idx whose slot now holds another channel', async () => {
+  it('drops the slot from a deleted channel so its slot reuse cannot misroute a send', async () => {
     const { session, transport } = makeSession();
     const gone: Channel = { ...ops, key: 'ch:#gone', name: '#gone' };
     session.state.setChannels([gone]);
@@ -85,9 +87,66 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     session.markChannelAbsent(1);
     session.markChannelPresent(ops);
 
+    const [storedGone, storedOps] = session.state.getChannels();
+    expect(storedGone).not.toHaveProperty('idx');
+    expect(storedGone.secretHex).toBe(gone.secretHex);
+    expect(storedOps).toEqual(ops);
     const result = await session.sendChannelText('ch:#gone', 'secret');
     expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/held by ch:#ops/);
+    expect(result.error).toMatch(/no slot index known for ch:#gone/);
     expect(transport.sent).toHaveLength(0);
+  });
+
+  it('refuses a persisted idx whose slot the slot map gives to another channel', async () => {
+    const { session, transport } = makeSession();
+    const gone: Channel = { ...ops, key: 'ch:#gone', name: '#gone' };
+    session.markChannelPresent(ops);
+    // Model persisted state that disagrees with the slot map.
+    session.state.setChannels([gone, { ...ops, idx: undefined }]);
+
+    const result = await session.sendChannelText('ch:#gone', 'secret');
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('slot 1 for ch:#gone is now held by ch:#ops');
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  it('never leaves two persisted channels claiming one slot (restart regression)', async () => {
+    const { session } = makeSession();
+    const fresh: Channel = { ...ops, key: 'ch:#new', name: '#new', secretHex: '0102030405060708090a0b0c0d0e0f10' };
+    session.markChannelPresent(ops);
+    session.markChannelAbsent(1);
+    session.markChannelPresent(fresh);
+    session.markChannelAbsent(1);
+    session.markChannelPresent(ops);
+
+    const saved = session.state.getChannels();
+    expect(saved.filter((c) => c.idx === 1).map((c) => c.key)).toEqual(['ch:#ops']);
+
+    // Next launch: persisted state is restored before start() seeds the slot
+    // map, and sends go out before the handshake re-enumerates.
+    const transport = new Transports.Loopback();
+    const relaunched = new MeshCoreSession({ transport });
+    relaunched.state.setChannels(saved);
+    relaunched.start();
+    onTestFinished(() => relaunched.stop());
+
+    const toOps = await relaunched.sendChannelText('ch:#ops', 'hi');
+    expect(toOps.ok).toBe(true);
+    expect(Buffer.from(transport.sent[0])[2]).toBe(1);
+    const toNew = await relaunched.sendChannelText('ch:#new', 'hi');
+    expect(toNew.ok).toBe(false);
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it('keeps a persisted secret when markChannelPresent omits it', async () => {
+    const { session } = makeSession();
+    session.state.setChannels([ops]);
+
+    session.markChannelPresent({ key: 'ch:#ops', name: '#ops', kind: 'hashtag', idx: 1 });
+
+    expect(session.state.getChannels()).toEqual([ops]);
+    const result = await session.sendChannelText('ch:#ops', 'hi');
+    expect(result.ok).toBe(true);
+    expect(result.channelHash).toBe(channelHashOf(ops));
   });
 });

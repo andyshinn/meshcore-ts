@@ -142,8 +142,10 @@ export async function sendChannelText(
   channelKey: string,
   text: string,
 ): Promise<{ ok: boolean; error?: string; channelHash?: number; timestampUnix?: number }> {
-  // Prefer the live slot map (what the radio confirmed this session), then
-  // fall back to the persisted list (so sends work before enumeration ends).
+  // Prefer the slot map, then fall back to the persisted list. The slot map is
+  // seeded from persisted state at start (rebuildIndexes) and kept up to date
+  // by CHANNEL_INFO frames and markChannelPresent/Absent, so it is the best
+  // view of what each slot holds now, though not proof the radio confirmed it.
   const liveIdx = channels.findIdxByKey(ctx, channelKey);
   const channel =
     (liveIdx !== null ? channels.getChannelByIdx(ctx, liveIdx) : undefined) ??
