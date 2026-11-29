@@ -122,29 +122,82 @@ export function getDevicePresence(ctx: FeatureContext): string[] {
 /** Mark a channel as present on the device. Call after a successful
  *  SET_CHANNEL ack — the firmware doesn't echo CHANNEL_INFO back, so without
  *  this the new channel would stay grayed-out in the UI until the next
- *  full re-enumeration. */
+ *  full re-enumeration. Like a CHANNEL_INFO frame, it also writes the channel
+ *  into `ctx.state` (merged over any stored entry for the same key, so an
+ *  omitted `secretHex` is kept) and emits `'channels'`. */
 export function markChannelPresent(ctx: FeatureContext, channel: Channel): void {
   if (typeof channel.idx !== 'number') return;
-  ctx.rt.channels.channelByIdx.set(channel.idx, channel);
+  // Mirror applyChannelInfo: the radio has acknowledged this slot, so the
+  // channel belongs in the persisted list too. Without this, a channel added
+  // mid-session is receivable (inbound resolves via channelByIdx) but not
+  // sendable or listed until the next reconnect re-enumerates.
+  const merged = persistSlotOccupant(ctx, channel, channel.idx);
+  ctx.rt.channels.channelByIdx.set(channel.idx, merged);
   ctx.rt.channels.devicePresence.add(channel.key);
   ctx.events.emit('channelPresence', [...ctx.rt.channels.devicePresence]);
+  ctx.events.emit('channels', ctx.state.getChannels());
 }
 
 /** Mark a slot as no longer on the device (paired with a zero-key write).
- *  Frees the slot for pickFreeSlot and clears the presence flag. */
+ *  Frees the slot for pickFreeSlot, clears the presence flag, and drops the
+ *  slot from the persisted channel that held it (the channel stays in
+ *  `ctx.state`, just without an `idx`). */
 export function markChannelAbsent(ctx: FeatureContext, idx: number): void {
   const existing = ctx.rt.channels.channelByIdx.get(idx);
   if (!existing) return;
   ctx.rt.channels.channelByIdx.delete(idx);
   ctx.rt.channels.devicePresence.delete(existing.key);
   ctx.events.emit('channelPresence', [...ctx.rt.channels.devicePresence]);
+  if (releasePersistedSlot(ctx, idx)) ctx.events.emit('channels', ctx.state.getChannels());
 }
 
-/** Lowest unused slot index in 0..15, or null if all 16 are taken. The
- *  device-presence set is the authority; persisted `idx` on a Channel only
- *  counts when the radio confirmed it this session. */
+/** Store `channel` in `ctx.state` as the occupant of slot `idx`. It is merged
+ *  over any stored entry with the same key (fields left undefined keep their
+ *  stored value), and the slot is taken away from any other stored channel
+ *  still claiming it: otherwise two persisted channels can name one slot and
+ *  rebuildIndexes may map it to the wrong one on the next launch. Returns the
+ *  merged channel; the caller emits `'channels'`. */
+function persistSlotOccupant(ctx: FeatureContext, channel: Channel, idx: number): Channel {
+  const existing = ctx.state.getChannels().find((c) => c.key === channel.key);
+  const defined = Object.fromEntries(Object.entries(channel).filter(([, v]) => v !== undefined));
+  const merged = { ...existing, ...defined, idx } as Channel;
+  releasePersistedSlot(ctx, idx, channel.key);
+  ctx.state.upsertChannel(merged);
+  return merged;
+}
+
+/** Drop `idx` from every persisted channel claiming slot `idx`, except the one
+ *  keyed `keepKey`. Returns true if any entry changed. */
+function releasePersistedSlot(ctx: FeatureContext, idx: number, keepKey?: string): boolean {
+  let changed = false;
+  const next = ctx.state.getChannels().map((c) => {
+    if (c.idx !== idx || c.key === keepKey) return c;
+    changed = true;
+    const { idx: _released, ...rest } = c;
+    return rest;
+  });
+  if (changed) ctx.state.setChannels(next);
+  return changed;
+}
+
+/** Slot count assumed before DEVICE_INFO arrives (or if it reports 0). */
+export const DEFAULT_MAX_CHANNELS = 16;
+
+/** Slots the session enumerates (GET_CHANNEL 0..N-1) on connect and in
+ *  getChannels(). pickFreeSlot never offers a slot past this, since an
+ *  un-enumerated slot may already be occupied on the radio. */
+export const CHANNEL_SLOT_COUNT = 40;
+
+/** Lowest unused slot index in 0..maxChannels-1, or null if all are taken.
+ *  `maxChannels` is the radio's reported `max_group_channels` from
+ *  DEVICE_INFO (40 on current companion builds), falling back to 16 before
+ *  DEVICE_INFO is known, and capped at CHANNEL_SLOT_COUNT (the slots we
+ *  actually enumerate). The device-presence set is the authority; persisted
+ *  `idx` on a Channel only counts when the radio confirmed it this session. */
 export function pickFreeSlot(ctx: FeatureContext): number | null {
-  for (let i = 0; i < 16; i += 1) {
+  const reported = ctx.state.getDeviceInfo().maxChannels || DEFAULT_MAX_CHANNELS;
+  const max = Math.min(reported, CHANNEL_SLOT_COUNT);
+  for (let i = 0; i < max; i += 1) {
     if (!ctx.rt.channels.channelByIdx.has(i)) return i;
   }
   return null;
@@ -218,7 +271,7 @@ export function applyChannelInfo(ctx: FeatureContext, frame: Buffer): Channel | 
   ctx.rt.channels.devicePresence.add(key);
   ctx.events.emit('channelPresence', [...ctx.rt.channels.devicePresence]);
 
-  ctx.state.upsertChannel(channel);
+  persistSlotOccupant(ctx, channel, info.idx);
   ctx.events.emit('channels', ctx.state.getChannels());
   ctx.log.debug(`channel idx=${info.idx} "${info.name}"`);
   return channel;
