@@ -201,7 +201,7 @@ export class SessionState {
       .reverse();
   }
 
-  /** One message by id, or undefined. */
+  /** The stored message with this id, or undefined. */
   getMessage(id: string): Message | undefined {
     return this.messages.get(id);
   }
@@ -213,10 +213,14 @@ export class SessionState {
 
   /** Insert a new Message, or merge into the existing row when the id collides
    *  (channel-msg ids are deterministic by ts + body so multi-path receipts hit
-   *  the same row). A new row with paths and no timesHeard gets one reception
-   *  per path. Merge rules:
+   *  the same row; inbound DM ids are deterministic by sender + ts + body so a
+   *  sender's retries hit the same row). A new row with paths and no
+   *  timesHeard gets one reception per path. Merge rules:
+   *    - key and fromPublicKeyHex follow the incoming message, so a DM first
+   *      stored under a placeholder contact (`c:<prefix>`) moves to the real
+   *      contact when a retry arrives after the contact was reconciled
    *    - paths are unioned by MessagePath.id (keep existing first, then add new)
-   *    - timesHeard increments by 1
+   *    - timesHeard increments by 1 (a DM retry counts as another hearing)
    *    - ts keeps the earliest receipt
    *    - state only moves forward, never backward */
   upsertMessage(message: Message): void {
@@ -244,6 +248,8 @@ export class SessionState {
 
     const merged: Message = {
       ...existing,
+      key: message.key,
+      fromPublicKeyHex: message.fromPublicKeyHex,
       ts: Math.min(existing.ts, message.ts),
       state: nextState,
       meta: {

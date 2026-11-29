@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
+import { upsertOnRadioContact } from '../../src/features/contacts';
 import {
   decodeContactMsgV1,
   decodeContactMsgV3,
@@ -366,6 +367,124 @@ describe('directMessages: inbound RESP_CONTACT_MSG_RECV placeholder synthesis', 
     // No new placeholder; only the existing contact.
     expect(state.getContacts()).toHaveLength(1);
     expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(1);
+  });
+});
+
+describe('directMessages: inbound DM retries merge into one message (#38)', () => {
+  /** RESP_CONTACT_MSG_RECV_V3 from `prefixHex` with the given ts/body/snr. */
+  function dmFrame(prefixHex: string, ts: number, text: string, snrQuarters = 0, txtType = 0): Buffer {
+    const body = Buffer.from(text, 'utf8');
+    const frame = Buffer.alloc(16 + body.length);
+    frame[0] = 0x10;
+    frame.writeInt8(snrQuarters, 1);
+    Buffer.from(prefixHex, 'hex').copy(frame, 4);
+    frame[10] = 0xff;
+    frame[11] = txtType;
+    frame.writeUInt32LE(ts, 12);
+    body.copy(frame, 16);
+    return frame;
+  }
+
+  it('stores a DM the radio delivers three times (sender retries) once', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const upserted: Array<{ id: string; timesHeard?: number }> = [];
+    events.on('messageUpserted', (m) => upserted.push({ id: m.id, timesHeard: m.meta?.timesHeard }));
+
+    // Attempts 0, 1, 2: same sender, sender timestamp and text. The attempt
+    // number never reaches the companion frame.
+    for (const snr of [8, 4, -4]) directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 1700000000, 'hi', snr), ctx);
+
+    const messages = state.getMessagesForKey(`c:${PK}`);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].body).toBe('hi');
+    expect(messages[0].ts).toBe(1700000000 * 1000);
+    expect(messages[0].meta?.timesHeard).toBe(3);
+    expect(messages[0].meta?.snr).toBe(-1);
+    expect(new Set(upserted.map((u) => u.id)).size).toBe(1);
+    expect(upserted.map((u) => u.timesHeard)).toEqual([undefined, 2, 3]);
+  });
+
+  it('gives the same DM the same id on every delivery', () => {
+    const { ctx, events } = makeCtx();
+    const ids: string[] = [];
+    events.on('messageUpserted', (m) => ids.push(m.id));
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 42, 'ping'), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 42, 'ping'), ctx);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[0]).toMatch(/^dm-aabbccddeeff-42-0-[0-9a-f]{12}$/);
+  });
+
+  it('moves a placeholder DM to the real contact when a retry lands after reconciliation', () => {
+    const { ctx, state, events } = makeCtx();
+    const upserted: Array<{ key: string; from?: string }> = [];
+    const snapshots: Array<{ key: string; count: number }> = [];
+    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
+    events.on('messages', (key, rows) => snapshots.push({ key, count: rows.length }));
+
+    // First attempt: the sender isn't a contact yet, so it lands on a placeholder.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 4), ctx);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(1);
+
+    // The contact sync reconciles the sender and removes the placeholder.
+    upsertOnRadioContact(ctx, {
+      publicKeyHex: PK,
+      type: 1,
+      flags: 0,
+      outPathLen: 0xff,
+      outPathHex: '',
+      name: 'Alice',
+      lastAdvertUnix: 0,
+      gpsLat: 0,
+      gpsLon: 0,
+      lastmod: 0,
+    });
+    expect(state.getContact('c:aabbccddeeff')).toBeNull();
+    upserted.length = 0;
+    snapshots.length = 0;
+
+    // A retry of the same DM now arrives and merges into the existing row.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 8), ctx);
+
+    const real = state.getMessagesForKey(`c:${PK}`);
+    expect(real).toHaveLength(1);
+    expect(real[0].fromPublicKeyHex).toBe(PK);
+    expect(real[0].meta?.timesHeard).toBe(2);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(0);
+    expect(upserted).toEqual([{ key: `c:${PK}`, from: PK }]);
+    expect(snapshots).toEqual([
+      { key: 'c:aabbccddeeff', count: 0 },
+      { key: `c:${PK}`, count: 1 },
+    ]);
+  });
+
+  it('keeps distinct DMs apart: different text, timestamp, sender or txt type', () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'a'), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'b'), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 11, 'a'), ctx);
+    // SIGNED_PLAIN: the first 4 bytes after the timestamp are the sender
+    // prefix, so the decoded body is still 'a'.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'wxyza', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('112233445566', 10, 'a'), ctx);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(4);
+    expect(state.getMessagesForKey('c:112233445566')).toHaveLength(1);
+  });
+
+  it('keeps room-server posts from different authors apart (SIGNED_PLAIN)', () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    // Same room (outer sender), same ts and text, different 4-byte author.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x01\x02\x03\x04ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x05\x06\x07\x08ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    // A retry of the first author's post still merges.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x01\x02\x03\x04ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    const messages = state.getMessagesForKey(`c:${PK}`);
+    expect(messages).toHaveLength(2);
+    expect(messages.map((m) => m.meta?.timesHeard ?? 1).sort()).toEqual([1, 2]);
+    expect(messages.some((m) => /^dm-aabbccddeeff-10-2-01020304-[0-9a-f]{12}$/.test(m.id))).toBe(true);
   });
 });
 

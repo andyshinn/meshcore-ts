@@ -7,6 +7,7 @@ import {
   encodeGetChannel,
   encodeSetChannel,
   getChannel,
+  pickFreeSlot,
 } from '../../src/features/channels';
 import type { FeatureContext } from '../../src/features/feature';
 import { SessionState } from '../../src/model/state/model';
@@ -129,5 +130,35 @@ describe('channels: getChannel', () => {
     } as unknown as FeatureContext;
     expect(await getChannel(ctx, 3)).toBeNull();
     expect(state.getChannels()).toHaveLength(0);
+  });
+});
+
+describe('channels: pickFreeSlot', () => {
+  const ctxWith = (maxChannels: number, used: number) => {
+    const state = new SessionState();
+    state.setDeviceInfo({ ...state.getDeviceInfo(), maxChannels });
+    const rt = { channels: createChannelsRuntime() };
+    for (let i = 0; i < used; i += 1) {
+      rt.channels.channelByIdx.set(i, { key: `ch:c${i}`, name: `c${i}`, kind: 'hashtag', idx: i } as never);
+    }
+    return { state, events: new MeshCoreEvents(), log: noopLogger, rt } as unknown as FeatureContext;
+  };
+
+  it('offers slot 16 on a radio reporting 40 slots with 16 in use', () => {
+    expect(pickFreeSlot(ctxWith(40, 16))).toBe(16);
+  });
+
+  it('returns null once every reported slot is in use', () => {
+    expect(pickFreeSlot(ctxWith(40, 40))).toBeNull();
+  });
+
+  it('falls back to 16 slots before DEVICE_INFO is known', () => {
+    expect(pickFreeSlot(ctxWith(0, 15))).toBe(15);
+    expect(pickFreeSlot(ctxWith(0, 16))).toBeNull();
+  });
+
+  it('never offers a slot past the enumerated range, even if the radio reports more', () => {
+    expect(pickFreeSlot(ctxWith(64, 39))).toBe(39);
+    expect(pickFreeSlot(ctxWith(64, 40))).toBeNull();
   });
 });
