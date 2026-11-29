@@ -23,7 +23,8 @@ const SEND_CHANNEL_TEXT_HEADER = 7;
 /** UTF-8 bytes of `text` the radio can carry on a channel when the sender's
  *  node name is `senderName` (the firmware prepends "<name>: " to the body). */
 export function channelTextBudget(senderName: string | null | undefined): number {
-  const prefix = senderName ? Buffer.byteLength(`${senderName}: `, 'utf8') : 0;
+  // An empty name still gets the ": " separator; only an unknown one adds nothing.
+  const prefix = senderName == null ? 0 : Buffer.byteLength(`${senderName}: `, 'utf8');
   return Math.max(0, Math.min(MAX_CHANNEL_TEXT_BYTES - prefix, MAX_FRAME_SIZE - SEND_CHANNEL_TEXT_HEADER));
 }
 
@@ -146,8 +147,11 @@ function splitSenderPrefix(body: string): { senderName: string | null; cleanBody
 // ---- Send --------------------------------------------------------------
 
 /** Result of {@link sendChannelText}. On failure `errorCode` carries the
- *  firmware's RESP_ERR byte and `timedOut` marks a command the radio never
- *  answered. */
+ *  firmware's RESP_ERR byte (absent for a bare one-byte RESP_ERR) and
+ *  `timedOut` marks a command the radio never answered. `channelHash` is set
+ *  only when ok; `timestampUnix` is set whenever a frame was written, ok or
+ *  not, so a timed-out send (which may still have gone on air) can be
+ *  identified. */
 export interface SendChannelTextResult {
   ok: boolean;
   error?: string;
@@ -213,7 +217,7 @@ export async function sendChannelText(
     ctx.log.warn(`channel send on slot ${idx} got no answer from radio`);
     return { ok: false, timedOut: true, error: 'radio did not answer the channel send', timestampUnix };
   }
-  if (!ack.ok && ack.errorCode === undefined) {
+  if (ack.closed) {
     // The session settles in-flight acks this way when the link drops: the
     // radio never answered, so don't report it as a rejection.
     return { ok: false, error: 'connection closed before the radio answered the channel send', timestampUnix };

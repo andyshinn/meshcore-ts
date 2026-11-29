@@ -1,6 +1,12 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { decodeChannelMsgV1, decodeChannelMsgV3, encodeSendChannelText } from '../../src/features/channelMessages';
+import {
+  channelTextBudget,
+  decodeChannelMsgV1,
+  decodeChannelMsgV3,
+  encodeSendChannelText,
+  MAX_CHANNEL_TEXT_BYTES,
+} from '../../src/features/channelMessages';
 
 const hex = (b: Buffer) => b.toString('hex');
 
@@ -8,6 +14,23 @@ describe('channelMessages: encodeSendChannelText', () => {
   it('lays out [cmd][flags][idx][ts u32 LE][text]', () => {
     const out = encodeSendChannelText({ channelIdx: 2, text: 'hi', timestampUnix: 1, flags: 0 });
     expect(hex(out)).toBe('030002010000006869');
+  });
+});
+
+describe('channelMessages: channelTextBudget', () => {
+  it('gives the full MAX_TEXT_LEN when the node name is unknown', () => {
+    expect(channelTextBudget(undefined)).toBe(MAX_CHANNEL_TEXT_BYTES);
+    expect(channelTextBudget(null)).toBe(MAX_CHANNEL_TEXT_BYTES);
+  });
+
+  it('charges the ": " separator even for an empty node name', () => {
+    // BaseChatMesh::sendGroupMessage always writes "%s: ", so '' still costs 2.
+    expect(channelTextBudget('')).toBe(158);
+  });
+
+  it('charges the UTF-8 bytes of "<name>: "', () => {
+    expect(channelTextBudget('Node')).toBe(154);
+    expect(channelTextBudget('Nöde')).toBe(153);
   });
 });
 

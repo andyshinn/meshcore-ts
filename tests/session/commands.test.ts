@@ -106,6 +106,21 @@ describe('MeshCoreSession command surface', () => {
       expect(result.channelHash).toBeUndefined();
     });
 
+    it('reports a bare one-byte RESP_ERR as a rejection, not a lost connection', async () => {
+      session.state.setChannels([channel]);
+
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.receive(Uint8Array.from([0x01])); // RESP_ERR with no error byte
+      const result = await p;
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBeUndefined();
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toMatch(/rejected by radio/i);
+      expect(result.error).not.toMatch(/connection closed/i);
+    });
+
     it('resolves ok: false with timedOut when the radio never answers', async () => {
       vi.useFakeTimers();
       try {

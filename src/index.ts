@@ -4,7 +4,8 @@ import { version } from '../package.json';
 
 export const VERSION: string = version;
 
-/** Feature framework contracts + the feature types surfaced by session methods. */
+/** Feature framework contracts, the feature types surfaced by session methods,
+ *  and the channel text budget helpers. */
 export * as Features from './features';
 /** Domain data model: contacts, channels, messages, device/radio settings, defaults. */
 export * as Models from './model';

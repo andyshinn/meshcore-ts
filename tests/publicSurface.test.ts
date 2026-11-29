@@ -4,11 +4,9 @@ import * as pkg from '../src/index';
 
 describe('public surface — top-level', () => {
   it('exposes only the essentials + namespaces, with no leakage', () => {
-    // `Features` is type-only: whether it survives as an empty `{}` runtime
-    // binding is bundler-dependent, so allow it but do not require it. Every
-    // other namespace has runtime members and must be present.
+    // Every namespace has runtime members and must be present.
     const allowed = ['Errors', 'Features', 'MeshCoreSession', 'Models', 'Ports', 'Protocol', 'Transports', 'VERSION'];
-    const required = ['Errors', 'MeshCoreSession', 'Models', 'Ports', 'Protocol', 'Transports', 'VERSION'];
+    const required = allowed;
     const keys = Object.keys(pkg);
     for (const k of keys) expect(allowed).toContain(k); // no internal leakage
     for (const r of required) expect(keys).toContain(r);
@@ -32,6 +30,8 @@ describe('public surface — top-level', () => {
     expect(pkg.Transports.Serial).toBeTypeOf('function');
     expect(pkg.Transports.Loopback).toBeTypeOf('function');
     expect(pkg.Ports.noopLogger).toBeDefined();
+    expect(pkg.Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
+    expect(pkg.Features.channelTextBudget('Node')).toBe(154);
     // Named-constant maps reachable via their namespaces.
     expect(pkg.Protocol.PayloadKind.GRP_TXT).toBe('grpTxt');
     expect(pkg.Ports.EventName.RAW_PACKET).toBe('rawPacket');
@@ -62,7 +62,7 @@ describe('public surface — top-level', () => {
     expect(summary.count).toBe(3);
   });
 
-  it('Features is a type-only namespace (compile-time reachable)', () => {
+  it('Features types are reachable at compile time', () => {
     const _check: import('../src/index').Features.SelfInfo | undefined = undefined;
     expect(_check).toBeUndefined();
   });

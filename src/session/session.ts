@@ -792,7 +792,7 @@ export class MeshCoreSession {
     // Resolve any in-flight acks as failures rather than leaving callers hung.
     for (const p of this.pendingAcks.splice(0)) {
       clearTimeout(p.timer);
-      p.resolve({ ok: false });
+      p.resolve({ ok: false, closed: true });
     }
     // Any DM still awaiting RESP_SENT will never get one — fail them so the
     // UI doesn't leave 'sending' spinners forever.
