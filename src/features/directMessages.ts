@@ -449,11 +449,14 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
  *  the attempt number (and so the packet hash) differs, and the radio hands
  *  us every attempt. Keying on (sender prefix, sender timestamp, txt type,
  *  body) makes those retries collide so they merge into one row, the same
- *  way channel-message ids do. */
+ *  way channel-message ids do. For SIGNED_PLAIN (room server posts) the
+ *  outer sender is the room, so the 4-byte author prefix is part of the key
+ *  too: two members posting the same text in the same second stay apart. */
 export function inboundDmId(parsed: ContactMsgV3): string {
   const bodyHash = createHash('sha1').update(parsed.body).digest('hex').slice(0, 12);
   const prefix = parsed.senderPubKeyPrefixHex.toLowerCase();
-  return `dm-${prefix}-${parsed.timestampUnix}-${parsed.txtType}-${bodyHash}`;
+  const author = parsed.senderPrefixExtraHex ? `${parsed.senderPrefixExtraHex.toLowerCase()}-` : '';
+  return `dm-${prefix}-${parsed.timestampUnix}-${parsed.txtType}-${author}${bodyHash}`;
 }
 
 function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): void {

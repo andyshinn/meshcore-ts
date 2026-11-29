@@ -424,6 +424,20 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
     expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(4);
     expect(state.getMessagesForKey('c:112233445566')).toHaveLength(1);
   });
+
+  it('keeps room-server posts from different authors apart (SIGNED_PLAIN)', () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    // Same room (outer sender), same ts and text, different 4-byte author.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x01\x02\x03\x04ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x05\x06\x07\x08ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    // A retry of the first author's post still merges.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, '\x01\x02\x03\x04ok', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    const messages = state.getMessagesForKey(`c:${PK}`);
+    expect(messages).toHaveLength(2);
+    expect(messages.map((m) => m.meta?.timesHeard ?? 1).sort()).toEqual([1, 2]);
+    expect(messages.some((m) => /^dm-aabbccddeeff-10-2-01020304-[0-9a-f]{12}$/.test(m.id))).toBe(true);
+  });
 });
 
 describe('directMessages: failOldestDmSend / resetDmState', () => {
