@@ -62,7 +62,7 @@ You don't inject these — the session creates them and exposes them:
 import { MeshCoreSession, LoopbackTransport } from '@andyshinn/meshcore-ts';
 
 const transport = new LoopbackTransport(); // swap for your BLE/serial adapter
-const session = new MeshCoreSession({ transport /*, logger, appName, appVersion */ });
+const session = new MeshCoreSession({ transport /*, logger, appName, appVersion, syncTimeOnConnect */ });
 
 // Subscribe BEFORE connecting so you don't miss the handshake.
 session.events.on('owner', (owner) => console.log('this device:', owner?.name));
@@ -75,7 +75,9 @@ session.events.on('syncProgress', (p) => console.log(p.phase, p.contacts));
 session.start();
 
 // When your transport connects, the session runs the handshake automatically:
-//   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration → drain.
+//   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration →
+//   clock sync (pushes host time if the radio is behind, or if GET_DEVICE_TIME
+//   gets no answer or RESP_ERR) → drain.
 transport.setState('connected');
 
 // Send a direct message (you supply the message id; track state via events):

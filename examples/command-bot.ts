@@ -34,6 +34,9 @@ function reply(text: string): string {
 session.events.on('transportState', async (state) => {
   if (state !== 'connected') return;
   console.log('Connected');
+  // The handshake syncs the clock too, but only after the contact and channel
+  // sync. The advert below goes out now, so set the clock first or it carries
+  // a stale timestamp.
   await session.syncDeviceTime();
   await session.sendSelfAdvert(true);
 });

@@ -196,8 +196,10 @@ export interface MessageMeta {
    *  hop count and hash size. A neighbour sharing a key byte with the sender
    *  (or with us) can occasionally lend a DM the wrong route. */
   paths?: MessagePath[];
-  /** Number of distinct flood receptions merged into this Message row. Absent
-   *  ⇒ treat as 1. Bumped on collision. */
+  /** Number of receptions merged into this Message row: distinct flood
+   *  receptions of a channel message, sender retries of an inbound DM (its ACK
+   *  was lost), or a room server re-pushing the same post. Absent ⇒ treat as
+   *  1. Bumped on collision. */
   timesHeard?: number;
   signatureHex?: string;
 }

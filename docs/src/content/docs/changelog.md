@@ -31,6 +31,23 @@ carry behaviour changes.
   from the correlated reception. The buffer is exported as `DmObservations`,
   next to `MeshObservations`.
 
+### Changed
+
+- **The connect handshake now syncs the radio clock.** After the contact and
+  channel sync it reads the radio's RTC with `GET_DEVICE_TIME` and, if it is
+  behind the host, pushes the host time with `SET_DEVICE_TIME`. Most boards
+  have no RTC battery and boot with a stale clock, so their adverts were
+  signed with old timestamps that peers discarded as replays. If
+  `GET_DEVICE_TIME` gets no answer or a `RESP_ERR`, the host time is pushed
+  anyway: firmware won't move its clock backwards, and the `RESP_ERR` it may
+  send back is ignored. Because that also means a wrong push can't be undone,
+  the push is skipped (with a warning) when the host clock reads before
+  2026-01-01 UTC, or is more than a day ahead of a radio clock that already
+  reads a real time. The step adds two round trips to the handshake; each
+  command waits up to 5 s, so a radio that answers neither adds up to 10 s.
+  Pass `syncTimeOnConnect: false` to `MeshCoreSession` to manage the clock
+  yourself. ([#42](https://github.com/andyshinn/meshcore-ts/issues/42))
+
 ## 0.9.0
 
 _Telemetry: the radio's own sensors, per-contact telemetry permissions, the

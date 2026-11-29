@@ -508,7 +508,9 @@ export function scheduleContactRefresh(ctx: FeatureContext, publicKeyHex: string
 /** Upsert a contact from a RESP_CONTACT / PUSH_NEW_ADVERT frame. When the
  *  contact matches an existing placeholder (`c:<6-byte-prefix>`), the
  *  placeholder is removed; messages already keyed to the placeholder stay
- *  there (cheap to leave — future cleanup can migrate them). */
+ *  there (cheap to leave — future cleanup can migrate them). A later retry of
+ *  one of those DMs does move its row to the real contact (see
+ *  `SessionState.upsertMessage`). */
 export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord, opts?: { heardLiveMs?: number }): void {
   const fullKey = `c:${record.publicKeyHex}`;
   const prefix6 = record.publicKeyHex.slice(0, 12);

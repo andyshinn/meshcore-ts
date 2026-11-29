@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import type { DmObservation } from '../model/meshObservations';
 import { buildPath } from '../model/paths';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
@@ -445,6 +446,21 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
 
 // ---- Inbound handlers --------------------------------------------------
 
+/** Deterministic id for an inbound DM. When the sender doesn't hear our ACK
+ *  its firmware resends the same text with the same sender timestamp; only
+ *  the attempt number (and so the packet hash) differs, and the radio hands
+ *  us every attempt. Keying on (sender prefix, sender timestamp, txt type,
+ *  body) makes those retries collide so they merge into one row, the same
+ *  way channel-message ids do. For SIGNED_PLAIN (room server posts) the
+ *  outer sender is the room, so the 4-byte author prefix is part of the key
+ *  too: two members posting the same text in the same second stay apart. */
+export function inboundDmId(parsed: ContactMsgV3): string {
+  const bodyHash = createHash('sha1').update(parsed.body).digest('hex').slice(0, 12);
+  const prefix = parsed.senderPubKeyPrefixHex.toLowerCase();
+  const author = parsed.senderPrefixExtraHex ? `${parsed.senderPrefixExtraHex.toLowerCase()}-` : '';
+  return `dm-${prefix}-${parsed.timestampUnix}-${parsed.txtType}-${author}${bodyHash}`;
+}
+
 function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): void {
   const parsed = code === RESP.CONTACT_MSG_RECV_V3 ? decodeContactMsgV3(frame) : decodeContactMsgV1(frame);
   if (!parsed) return;
@@ -493,7 +509,7 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   }
 
   const message: Message = {
-    id: `radio-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    id: inboundDmId(parsed),
     key: contact.key,
     ts: parsed.timestampUnix * 1000,
     fromPublicKeyHex: contact.publicKeyHex,
@@ -501,10 +517,22 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     state: 'received',
     meta: contactMsgMeta(parsed, code === RESP.CONTACT_MSG_RECV_V3, contact, ctx),
   };
-  ctx.state.insertMessage(message);
-  ctx.events.emit('messageUpserted', message);
+  // A retry of a DM we already stored (the sender didn't hear our ACK) lands
+  // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
+  // first attempt was stored under a placeholder contact that has since been
+  // reconciled, the merge moves the row to the real contact's key.
+  const previousKey = ctx.state.getMessage(message.id)?.key;
+  ctx.state.upsertMessage(message);
+  const stored = ctx.state.getMessage(message.id) ?? message;
+  ctx.events.emit('messageUpserted', stored);
+  if (previousKey !== undefined && previousKey !== contact.key) {
+    ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+  }
   ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
-  ctx.log.debug(`contact msg from=${prefix} → "${contact.name}" body=${JSON.stringify(parsed.body.slice(0, 60))}`);
+  ctx.log.debug(
+    `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +
+      `body=${JSON.stringify(parsed.body.slice(0, 60))}`,
+  );
   // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
   // pulling until NO_MORE_MESSAGES.
   if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
