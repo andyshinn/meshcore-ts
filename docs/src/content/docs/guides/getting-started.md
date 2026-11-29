@@ -43,7 +43,8 @@ session.start();
 
 // When your transport connects, the session runs the handshake automatically:
 //   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration →
-//   clock sync (if the radio is behind) → drain.
+//   clock sync (pushes host time if the radio is behind, or if GET_DEVICE_TIME
+//   gets no answer or RESP_ERR) → drain.
 transport.setState('connected');
 
 // Send a direct message (you supply the message id; track state via events):
