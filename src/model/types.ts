@@ -177,8 +177,10 @@ export interface MessageMeta {
   /** Decoded route(s) the message travelled, populated when a matching mesh
    *  observation (PUSH_CODE_LOG_RX_DATA 0x88) preceded the channel-msg push. */
   paths?: MessagePath[];
-  /** Number of distinct flood receptions merged into this Message row. Absent
-   *  ⇒ treat as 1. Bumped on collision. */
+  /** Number of receptions merged into this Message row: distinct flood
+   *  receptions of a channel message, sender retries of an inbound DM (its ACK
+   *  was lost), or a room server re-pushing the same post. Absent ⇒ treat as
+   *  1. Bumped on collision. */
   timesHeard?: number;
   signatureHex?: string;
 }
