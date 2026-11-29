@@ -52,7 +52,7 @@ import { nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
-import { getDeviceTime, setDeviceTime, syncDeviceTime } from '../features/time';
+import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
 import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
 import type { ContactRecord } from '../model/contactTypes';
@@ -165,6 +165,24 @@ export interface MeshCoreSessionOptions {
   appName?: string;
   /** APP_START version byte. Default 1. */
   appVersion?: number;
+  /** Sync the radio's RTC to the host clock during the connect handshake:
+   *  GET_DEVICE_TIME, then SET_DEVICE_TIME if the radio is behind, or if
+   *  GET_DEVICE_TIME times out or answers RESP_ERR. Most boards have no RTC
+   *  battery and boot with a stale clock, which gets their adverts discarded
+   *  as replays.
+   *
+   *  Firmware won't move its clock backwards, so a host clock that is wrongly
+   *  ahead would leave the radio ahead for good. The push is skipped (with a
+   *  warning) when the host clock reads before 2026-01-01 UTC, or when the
+   *  radio already reads a time past that date and the host is more than a day
+   *  ahead of it: a clock that was right once doesn't drift that far, so one of
+   *  the two is wrong and leaving the radio alone is the safe choice. Call
+   *  `syncDeviceTime()` to push anyway.
+   *
+   *  Each command waits up to 5 s, so a radio that answers neither adds up to
+   *  10 s to the handshake. Set `false` to manage the radio clock yourself
+   *  (getDeviceTime / setDeviceTime / syncDeviceTime). Default `true`. */
+  syncTimeOnConnect?: boolean;
 }
 
 /**
@@ -180,6 +198,7 @@ export class MeshCoreSession {
   private readonly transport: Transport;
   private readonly appName: string;
   private readonly appVersion: number;
+  private readonly syncTimeOnConnect: boolean;
 
   /** Typed event bus the session and consumers subscribe to. */
   readonly events = new MeshCoreEvents();
@@ -260,6 +279,7 @@ export class MeshCoreSession {
     this.log = opts.logger ?? noopLogger;
     this.appName = opts.appName ?? DEFAULT_APP_NAME;
     this.appVersion = opts.appVersion ?? DEFAULT_APP_VERSION;
+    this.syncTimeOnConnect = opts.syncTimeOnConnect ?? true;
     this.rt = createSessionRuntime();
     this.ctx = {
       writeFrame: (frame) => this.writeFrame(frame),
@@ -1085,6 +1105,13 @@ export class MeshCoreSession {
       // immediately on connect; the liveness poll keeps it fresh thereafter.
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
+      // Set the radio's RTC from the host clock if it is behind (boards
+      // without an RTC battery boot with a stale clock, so their adverts are
+      // signed with old timestamps peers discard as replays). Awaited inside
+      // the sync lock so the getters queued behind the handshake wait for it.
+      // User writes don't take that lock; the stamped ack FIFO keeps their
+      // RESP_OK/ERR apart from this step's in write order.
+      if (this.syncTimeOnConnect) await this.syncClockOnConnect();
       // Drain any messages queued during the disconnect window. Self-advert
       // is user-initiated only — matching the official mobile clients, which
       // never auto-advertise.
@@ -1092,6 +1119,28 @@ export class MeshCoreSession {
     } catch (err) {
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
+    }
+  }
+
+  /** Handshake step: sync the radio clock when it is behind the host. Never
+   *  throws — a refusal or missing reply is logged and the handshake goes on.
+   *  Both commands wait the default REQUEST_TIMEOUT_MS: the RESP_ERR /
+   *  RESP_OK of a command that already timed out is credited to the next
+   *  waiter in the ack FIFO, so a shorter wait here would risk settling a
+   *  user's command with this step's late answer. The radio answers both at
+   *  once, so this only costs time when it answers neither (10 s worst case). */
+  private async syncClockOnConnect(): Promise<void> {
+    const r = await syncDeviceTimeIfBehind(this.ctx, { isCommandable: () => this.isCommandable() });
+    if (r.action === 'set') {
+      const behind = r.deviceTime === null ? 'unknown' : `${r.hostTime - r.deviceTime}s`;
+      this.log.info(`radio clock set to host time (was behind by ${behind})`);
+    } else if (r.action === 'rejected') {
+      this.log.debug(`radio clock sync not applied: ${r.error.message}`);
+    } else if (r.action === 'aborted') {
+      this.log.debug(`radio clock sync abandoned: ${r.error?.message ?? 'session not commandable'}`);
+    } else if (r.reason === 'implausible-host-clock') {
+      const device = r.deviceTime === null ? 'unknown' : String(r.deviceTime);
+      this.log.warn(`radio clock not synced: host clock ${r.hostTime} looks wrong (radio reads ${device})`);
     }
   }
 
