@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { DmObservation } from '../model/meshObservations';
 import { buildPath } from '../model/paths';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
@@ -463,6 +464,10 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
       });
       ctx.log.debug(`unmatched cli reply from=${senderPrefixHex} body=${JSON.stringify(parsed.body.slice(0, 60))}`);
     }
+    // A CLI reply is a TXT_MSG too, so a flooded one was teed into dmObs by
+    // its 0x88 receptions. Drop them here so they can't later be misread as
+    // the route of a DM from a sender sharing the same first key byte.
+    takeDmObservations(parsed, senderPrefixHex, ctx);
     // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
     // pulling until NO_MORE_MESSAGES. Must run on BOTH branches — this return
     // now short-circuits the pump at the end of the function.
@@ -515,24 +520,26 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
 function contactMsgMeta(parsed: ContactMsgV3, contact: Contact, ctx: FeatureContext): MessageMeta {
   if (parsed.pathLen === 0xff) return { snr: parsed.snrDb, direct: true };
   const hops = parsed.pathLen & 0x3f;
-  const srcHash = Number.parseInt(contact.publicKeyHex.slice(0, 2), 16);
+  const observations = takeDmObservations(parsed, contact.publicKeyHex, ctx);
   const owner = ctx.state.getOwner();
-  const destHash = owner?.publicKeyHex ? Number.parseInt(owner.publicKeyHex.slice(0, 2), 16) : null;
-  const paths: MessagePath[] = [];
-  let snr = parsed.snrDb;
-  if (!Number.isNaN(srcHash)) {
-    const observations = ctx.rt.dmObs.consumeMatching(
-      srcHash,
-      destHash != null && !Number.isNaN(destHash) ? destHash : null,
-      hops,
-    );
-    const senderName = contact.name === `(${contact.publicKeyHex})` ? null : contact.name;
-    for (const obs of observations) {
-      paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name));
-    }
-    if (observations.length > 0) snr = observations[0].finalSnr;
-  }
+  const senderName = contact.name === `(${contact.publicKeyHex})` ? null : contact.name;
+  const paths: MessagePath[] = observations.map((obs) =>
+    buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name),
+  );
+  const snr = observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
   return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
+}
+
+/** Consume the buffered flood receptions of the TXT_MSG behind `parsed`:
+ *  sender = first byte of `senderKeyHex`, recipient = our own first key byte
+ *  when known, same hop count. Direct-routed arrivals (0xFF) have none. */
+function takeDmObservations(parsed: ContactMsgV3, senderKeyHex: string, ctx: FeatureContext): DmObservation[] {
+  if (parsed.pathLen === 0xff) return [];
+  const srcHash = Number.parseInt(senderKeyHex.slice(0, 2), 16);
+  if (Number.isNaN(srcHash)) return [];
+  const ownerKey = ctx.state.getOwner()?.publicKeyHex;
+  const destHash = ownerKey ? Number.parseInt(ownerKey.slice(0, 2), 16) : Number.NaN;
+  return ctx.rt.dmObs.consumeMatching(srcHash, Number.isNaN(destHash) ? null : destHash, parsed.pathLen & 0x3f);
 }
 
 function handleSent(frame: Buffer, ctx: FeatureContext): void {

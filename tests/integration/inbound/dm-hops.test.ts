@@ -8,14 +8,14 @@ const OWNER_KEY = `aa${'11'.repeat(31)}`;
 
 // RESP_CONTACT_MSG_RECV_V3 (0x10): [code][snr*4 int8][2B rsv][6B sender prefix]
 // [path_len][txt_type][ts u32 LE][body].
-function contactMsgV3(pathLen: number, body = 'hello', snrQuarters = 40): Buffer {
+function contactMsgV3(pathLen: number, body = 'hello', snrQuarters = 40, txtType = 0): Buffer {
   const text = Buffer.from(body, 'utf8');
   const f = Buffer.alloc(16 + text.length);
   f[0] = 0x10;
   f.writeInt8(snrQuarters, 1);
   Buffer.from(SENDER_PREFIX, 'hex').copy(f, 4);
   f[10] = pathLen;
-  f[11] = 0; // txt_type PLAIN
+  f[11] = txtType; // 0 = PLAIN, 1 = CLI_DATA
   f.writeUInt32LE(1_700_000_000, 12);
   text.copy(f, 16);
   return f;
@@ -123,6 +123,16 @@ describe('inbound DM hop count (issue #39)', () => {
     const { transport, upserted } = setup();
     deliver(transport, logRxTxtMsg({ pathHex: '', routeType: 0x02 }));
     deliver(transport, contactMsgV3(0xff));
+    expect(upserted[0].meta).not.toHaveProperty('paths');
+  });
+
+  it("consumes a flooded CLI reply's receptions so a later DM does not inherit them", () => {
+    const { transport, upserted } = setup();
+    deliver(transport, logRxTxtMsg({ pathHex: '0102' }));
+    deliver(transport, contactMsgV3(2, 'cli output', 40, 1)); // CLI_DATA reply, not stored
+    deliver(transport, contactMsgV3(2));
+    expect(upserted).toHaveLength(1);
+    expect(upserted[0].meta?.hops).toBe(2);
     expect(upserted[0].meta).not.toHaveProperty('paths');
   });
 });
