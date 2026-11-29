@@ -17,7 +17,10 @@ carry behaviour changes.
   straight from the sender). A direct-routed arrival (firmware `path_len`
   `0xFF`) sets the new `meta.direct: true` and leaves `hops` off, because the
   path is consumed in transit and the hop count can't be recovered. `0xFF` does
-  not mean zero hops. ([#39](https://github.com/andyshinn/meshcore-ts/issues/39))
+  not mean zero hops. When a sender retry merges into an existing DM row,
+  `hops`/`direct` keep describing the first reception (the retry's are
+  ignored, so a row never has both), `paths` collects every copy's routes, and
+  `snr` is the newest copy's. ([#39](https://github.com/andyshinn/meshcore-ts/issues/39))
 
 - **Flood DMs get best-effort `meta.paths`.** TXT_MSG packets heard on
   `PUSH_CODE_LOG_RX_DATA` (0x88) are buffered for 15 s by the clear

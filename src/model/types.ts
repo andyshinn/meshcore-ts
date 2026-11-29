@@ -172,7 +172,11 @@ export interface MessageMeta {
   hops?: number;
   /** `true` when an inbound DM arrived direct-routed (firmware path_len 0xFF).
    *  A direct-routed packet consumes its path on the way, so the hop count is
-   *  not recoverable and `hops` is left off — this is NOT "zero hops". */
+   *  not recoverable and `hops` is left off — this is NOT "zero hops".
+   *
+   *  `hops` and `direct` describe a DM's first reception: when a sender retry
+   *  merges into the row, the retry's routing is ignored (its routes still
+   *  join `paths`), so a row carries at most one of the two. */
   direct?: boolean;
   /** Per-message RSSI. **Nothing populates this yet.** The V3 message frames
    *  carry SNR but no RSSI — their bytes 2-3 are firmware `reserved1`/

@@ -508,20 +508,25 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     ctx.log.debug(`synth contact for unknown sender prefix=${prefix}`);
   }
 
+  const id = inboundDmId(parsed);
+  // Always build the incoming meta, even for a retry: it consumes this copy's
+  // buffered RX-log receptions so they can't be lent to a later DM.
+  const incomingMeta = contactMsgMeta(parsed, code === RESP.CONTACT_MSG_RECV_V3, contact, ctx);
+  const existing = ctx.state.getMessage(id);
   const message: Message = {
-    id: inboundDmId(parsed),
+    id,
     key: contact.key,
     ts: parsed.timestampUnix * 1000,
     fromPublicKeyHex: contact.publicKeyHex,
     body: parsed.body,
     state: 'received',
-    meta: contactMsgMeta(parsed, code === RESP.CONTACT_MSG_RECV_V3, contact, ctx),
+    meta: existing ? retryMeta(existing.meta, incomingMeta) : incomingMeta,
   };
   // A retry of a DM we already stored (the sender didn't hear our ACK) lands
   // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
   // first attempt was stored under a placeholder contact that has since been
   // reconciled, the merge moves the row to the real contact's key.
-  const previousKey = ctx.state.getMessage(message.id)?.key;
+  const previousKey = existing?.key;
   ctx.state.upsertMessage(message);
   const stored = ctx.state.getMessage(message.id) ?? message;
   ctx.events.emit('messageUpserted', stored);
@@ -561,6 +566,25 @@ function contactMsgMeta(parsed: ContactMsgV3, frameHasSnr: boolean, contact: Con
   );
   const snr = !frameHasSnr && observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
   return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
+}
+
+/** Meta to hand upsertMessage for a retry of an already-stored DM. upsertMessage
+ *  spreads the incoming meta over the stored one, which on its own would mix
+ *  receptions: a flood first arrival `{hops: 3}` plus a direct retry
+ *  `{direct: true}` would claim both. For DMs:
+ *  - `hops` / `direct` describe the first reception: the stored row's values
+ *    win and the retry's are dropped, so a row never carries both.
+ *  - `paths` is the union of every copy's routes (upsertMessage dedupes by id).
+ *  - `snr` is the newest copy's, and `timesHeard` is bumped, as for any merge. */
+function retryMeta(stored: MessageMeta | undefined, incoming: MessageMeta): MessageMeta {
+  const { hops, direct, ...rest } = incoming;
+  // Every stored DM row has one of the two; fall back to the retry's only if
+  // the stored row somehow has neither.
+  const first = stored?.direct === true || stored?.hops != null ? stored : { hops, direct };
+  return {
+    ...rest,
+    ...(first.direct === true ? { direct: true } : first.hops != null ? { hops: first.hops } : {}),
+  };
 }
 
 /** Consume the buffered flood receptions of the TXT_MSG behind `parsed`:

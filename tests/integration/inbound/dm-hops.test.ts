@@ -246,3 +246,89 @@ describe('inbound DM path correlation order', () => {
     expect(relays(upserted[1])).toEqual([['03', '04']]);
   });
 });
+
+describe('inbound DM retry merge (hops/direct describe the first reception)', () => {
+  const T0 = 1_700_000_000_000;
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  function at(ms: number) {
+    vi.setSystemTime(T0 + ms);
+  }
+  function relays(m: Message | undefined): string[][] {
+    return (m?.meta?.paths ?? []).map((p) => p.hops.filter((h) => h.kind === 'hop').map((h) => h.shortId));
+  }
+  function stored(session: ReturnType<typeof setup>['session']): Message[] {
+    return session.state.getMessagesForKey(`c:${SENDER_PREFIX}`);
+  }
+  function expectOneOfHopsOrDirect(m: Message): void {
+    const hasHops = m.meta?.hops != null;
+    const hasDirect = m.meta?.direct != null;
+    expect(hasHops !== hasDirect).toBe(true);
+  }
+
+  it('keeps the flood hop count when a direct-routed retry follows a flood first arrival', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { session, transport, upserted } = setup();
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '010203', cipherHex: 'aa01' }));
+    at(100);
+    deliver(transport, contactMsgV3(3, 'hello', 20)); // flood, 3 hops, snr 5
+    at(5_000);
+    deliver(transport, contactMsgV3(0xff, 'hello', 36)); // direct retry, snr 9
+    const rows = stored(session);
+    expect(rows).toHaveLength(1);
+    const meta = rows[0].meta;
+    // snr follows upsertMessage's usual rule: the newest copy's.
+    expect(meta).toMatchObject({ hops: 3, snr: 9, timesHeard: 2 });
+    expect(meta).not.toHaveProperty('direct');
+    expectOneOfHopsOrDirect(rows[0]);
+    expect(relays(rows[0])).toEqual([['01', '02', '03']]);
+    expect(upserted.at(-1)?.meta).toEqual(meta);
+  });
+
+  it('stays direct when a flood retry follows a direct-routed first arrival, and keeps its paths', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { session, transport } = setup();
+    at(0);
+    deliver(transport, contactMsgV3(0xff, 'hello', 36)); // direct, snr 9
+    at(5_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'bb02' }));
+    at(5_100);
+    deliver(transport, contactMsgV3(2, 'hello', 20)); // flood retry, 2 hops, snr 5
+    const rows = stored(session);
+    expect(rows).toHaveLength(1);
+    const meta = rows[0].meta;
+    expect(meta).toMatchObject({ direct: true, snr: 5, timesHeard: 2 });
+    expect(meta).not.toHaveProperty('hops');
+    expectOneOfHopsOrDirect(rows[0]);
+    expect(relays(rows[0])).toEqual([['01', '02']]);
+  });
+
+  it('keeps the first hop count across flood copies with different hop counts and unions their paths', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { session, transport } = setup();
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'aa01' }));
+    at(100);
+    deliver(transport, contactMsgV3(2)); // 2 hops
+    at(5_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '030405', cipherHex: 'bb02' }));
+    at(5_100);
+    deliver(transport, contactMsgV3(3)); // retry, 3 hops
+    at(10_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '030405', cipherHex: 'cc03' })); // same route again
+    at(10_100);
+    deliver(transport, contactMsgV3(3)); // retry, 3 hops
+    const rows = stored(session);
+    expect(rows).toHaveLength(1);
+    const meta = rows[0].meta;
+    expect(meta).toMatchObject({ hops: 2, timesHeard: 3 });
+    expect(meta).not.toHaveProperty('direct');
+    expectOneOfHopsOrDirect(rows[0]);
+    expect(relays(rows[0])).toEqual([
+      ['01', '02'],
+      ['03', '04', '05'],
+    ]);
+  });
+});
