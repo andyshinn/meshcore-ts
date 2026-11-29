@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
+import { upsertOnRadioContact } from '../../src/features/contacts';
 import {
   decodeContactMsgV1,
   decodeContactMsgV3,
@@ -405,10 +406,57 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
   });
 
   it('gives the same DM the same id on every delivery', () => {
-    const { ctx, state } = makeCtx();
+    const { ctx, events } = makeCtx();
+    const ids: string[] = [];
+    events.on('messageUpserted', (m) => ids.push(m.id));
     directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 42, 'ping'), ctx);
-    const [first] = state.getMessagesForKey('c:aabbccddeeff');
-    expect(first.id).toMatch(/^dm-aabbccddeeff-42-0-[0-9a-f]{12}$/);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 42, 'ping'), ctx);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[0]).toMatch(/^dm-aabbccddeeff-42-0-[0-9a-f]{12}$/);
+  });
+
+  it('moves a placeholder DM to the real contact when a retry lands after reconciliation', () => {
+    const { ctx, state, events } = makeCtx();
+    const upserted: Array<{ key: string; from?: string }> = [];
+    const snapshots: Array<{ key: string; count: number }> = [];
+    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
+    events.on('messages', (key, rows) => snapshots.push({ key, count: rows.length }));
+
+    // First attempt: the sender isn't a contact yet, so it lands on a placeholder.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 4), ctx);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(1);
+
+    // The contact sync reconciles the sender and removes the placeholder.
+    upsertOnRadioContact(ctx, {
+      publicKeyHex: PK,
+      type: 1,
+      flags: 0,
+      outPathLen: 0xff,
+      outPathHex: '',
+      name: 'Alice',
+      lastAdvertUnix: 0,
+      gpsLat: 0,
+      gpsLon: 0,
+      lastmod: 0,
+    });
+    expect(state.getContact('c:aabbccddeeff')).toBeNull();
+    upserted.length = 0;
+    snapshots.length = 0;
+
+    // A retry of the same DM now arrives and merges into the existing row.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 8), ctx);
+
+    const real = state.getMessagesForKey(`c:${PK}`);
+    expect(real).toHaveLength(1);
+    expect(real[0].fromPublicKeyHex).toBe(PK);
+    expect(real[0].meta?.timesHeard).toBe(2);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(0);
+    expect(upserted).toEqual([{ key: `c:${PK}`, from: PK }]);
+    expect(snapshots).toEqual([
+      { key: 'c:aabbccddeeff', count: 0 },
+      { key: `c:${PK}`, count: 1 },
+    ]);
   });
 
   it('keeps distinct DMs apart: different text, timestamp, sender or txt type', () => {

@@ -215,6 +215,9 @@ export class SessionState {
    *  (channel-msg ids are deterministic by ts + body so multi-path receipts hit
    *  the same row; inbound DM ids are deterministic by sender + ts + body so a
    *  sender's retries hit the same row). Merge rules:
+   *    - key and fromPublicKeyHex follow the incoming message, so a DM first
+   *      stored under a placeholder contact (`c:<prefix>`) moves to the real
+   *      contact when a retry arrives after the contact was reconciled
    *    - paths are unioned by MessagePath.id (keep existing first, then add new)
    *    - timesHeard increments by 1 (a DM retry counts as another hearing)
    *    - ts keeps the earliest receipt
@@ -241,6 +244,8 @@ export class SessionState {
 
     const merged: Message = {
       ...existing,
+      key: message.key,
+      fromPublicKeyHex: message.fromPublicKeyHex,
       ts: Math.min(existing.ts, message.ts),
       state: nextState,
       meta: {

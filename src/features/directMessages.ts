@@ -512,10 +512,16 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     meta: { snr: parsed.snrDb },
   };
   // A retry of a DM we already stored (the sender didn't hear our ACK) lands
-  // on the same id; upsertMessage merges it and bumps meta.timesHeard.
+  // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
+  // first attempt was stored under a placeholder contact that has since been
+  // reconciled, the merge moves the row to the real contact's key.
+  const previousKey = ctx.state.getMessage(message.id)?.key;
   ctx.state.upsertMessage(message);
   const stored = ctx.state.getMessage(message.id) ?? message;
   ctx.events.emit('messageUpserted', stored);
+  if (previousKey !== undefined && previousKey !== contact.key) {
+    ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+  }
   ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
   ctx.log.debug(
     `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +

@@ -87,7 +87,11 @@ export interface MeshCoreEventMap {
    *  raw decoded record so consumers can persist it themselves. */
   contactObserved: (record: ContactRecord, source: ContactSource) => void;
   messages: (key: string, messages: Message[]) => void;
-  /** A single inserted/updated message — a delta companion to `messages`. */
+  /** A single inserted/updated message — a delta companion to `messages`.
+   *  Fires again with the same `id` each time a reception merges into an
+   *  existing row (a channel flood heard on another path, a DM retry, a room
+   *  server re-push), carrying the merged row with `meta.timesHeard` bumped.
+   *  Consumers that notify on it should dedupe by `id`. */
   messageUpserted: (message: Message) => void;
   messageState: (id: string, state: MessageState) => void;
   /** A heard repeater relay of one of your outgoing channel sends, correlated
