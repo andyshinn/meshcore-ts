@@ -19,11 +19,17 @@ carry behaviour changes.
   path is consumed in transit and the hop count can't be recovered. `0xFF` does
   not mean zero hops. ([#39](https://github.com/andyshinn/meshcore-ts/issues/39))
 
-- **Flood DMs get `meta.paths`, the same way channel messages do.** TXT_MSG
-  packets heard on `PUSH_CODE_LOG_RX_DATA` (0x88) are buffered by the clear
-  `dest_hash`/`src_hash` bytes and hop count. The DM that follows takes the
-  matching receptions as its route(s), and `meta.snr` takes the last hop's SNR.
-  The buffer is exported as `DmObservations`, next to `MeshObservations`.
+- **Flood DMs get best-effort `meta.paths`.** TXT_MSG packets heard on
+  `PUSH_CODE_LOG_RX_DATA` (0x88) are buffered for 15 s by the clear
+  `dest_hash`/`src_hash` bytes, hop count and hash size. The DM that follows
+  takes the oldest matching packet's receptions as its route(s), mirroring the
+  firmware's FIFO message queue. Because the library can't decrypt a DM to
+  confirm the match, these paths are a correlation, not an exact record: a
+  neighbour that shares a first key byte with the sender or with you can
+  occasionally lend a DM the wrong route. `meta.snr` stays the firmware's
+  value for the decoded copy; only a pre-V3 frame, which has no SNR, takes it
+  from the correlated reception. The buffer is exported as `DmObservations`,
+  next to `MeshObservations`.
 
 ## 0.9.0
 

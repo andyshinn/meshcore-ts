@@ -181,10 +181,20 @@ export interface MessageMeta {
    *  so filling this in means correlating the 0x88 RX-log push the way
    *  `paths` already is. Prefer `snr` until then. */
   rssi?: number;
+  /** Receive SNR in dB. For an inbound DM this is the firmware's figure for
+   *  the copy it decoded (V3 frames); a pre-V3 frame carries none, so it is
+   *  taken from the first correlated RX-log reception instead — as
+   *  best-effort as `paths`. */
   snr?: number;
   /** Decoded route(s) the message travelled, populated when a matching mesh
    *  observation (PUSH_CODE_LOG_RX_DATA 0x88) preceded the channel-msg or
-   *  flood-routed contact-msg push. */
+   *  flood-routed contact-msg push.
+   *
+   *  For DMs this is best-effort correlation, not an exact match: the library
+   *  can't decrypt a DM, so it pairs the message with the oldest recent
+   *  reception from the same sender key byte, to our key byte, with the same
+   *  hop count and hash size. A neighbour sharing a key byte with the sender
+   *  (or with us) can occasionally lend a DM the wrong route. */
   paths?: MessagePath[];
   /** Number of distinct flood receptions merged into this Message row. Absent
    *  ⇒ treat as 1. Bumped on collision. */

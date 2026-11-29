@@ -499,7 +499,7 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     fromPublicKeyHex: contact.publicKeyHex,
     body: parsed.body,
     state: 'received',
-    meta: contactMsgMeta(parsed, contact, ctx),
+    meta: contactMsgMeta(parsed, code === RESP.CONTACT_MSG_RECV_V3, contact, ctx),
   };
   ctx.state.insertMessage(message);
   ctx.events.emit('messageUpserted', message);
@@ -515,9 +515,14 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
  *  arrival (its path was consumed in transit, so no hop count), otherwise the
  *  packed flood path_len (bits 0..5 hop count, bits 6..7 hashSize-1). For a
  *  flood arrival, the TXT_MSG observations teed from the preceding 0x88
- *  RX-log pushes supply the actual route(s), the same way channel messages
- *  get theirs. */
-function contactMsgMeta(parsed: ContactMsgV3, contact: Contact, ctx: FeatureContext): MessageMeta {
+ *  RX-log pushes supply the route(s), the same way channel messages get
+ *  theirs — but by best-effort correlation, since a DM can't be decrypted
+ *  here to confirm which packet it came from (see `DmObservations`).
+ *
+ *  `snr` stays the frame's own value when it carries one (V3): that is the
+ *  copy the firmware decoded, while the observations may include later
+ *  duplicates. Only a V1 frame, which has no SNR, takes it from the RX log. */
+function contactMsgMeta(parsed: ContactMsgV3, frameHasSnr: boolean, contact: Contact, ctx: FeatureContext): MessageMeta {
   if (parsed.pathLen === 0xff) return { snr: parsed.snrDb, direct: true };
   const hops = parsed.pathLen & 0x3f;
   const observations = takeDmObservations(parsed, contact.publicKeyHex, ctx);
@@ -526,20 +531,26 @@ function contactMsgMeta(parsed: ContactMsgV3, contact: Contact, ctx: FeatureCont
   const paths: MessagePath[] = observations.map((obs) =>
     buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name),
   );
-  const snr = observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
+  const snr = !frameHasSnr && observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
   return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
 }
 
 /** Consume the buffered flood receptions of the TXT_MSG behind `parsed`:
  *  sender = first byte of `senderKeyHex`, recipient = our own first key byte
- *  when known, same hop count. Direct-routed arrivals (0xFF) have none. */
+ *  when known, same hop count and hash size. Direct-routed arrivals (0xFF)
+ *  have none. */
 function takeDmObservations(parsed: ContactMsgV3, senderKeyHex: string, ctx: FeatureContext): DmObservation[] {
   if (parsed.pathLen === 0xff) return [];
   const srcHash = Number.parseInt(senderKeyHex.slice(0, 2), 16);
   if (Number.isNaN(srcHash)) return [];
   const ownerKey = ctx.state.getOwner()?.publicKeyHex;
   const destHash = ownerKey ? Number.parseInt(ownerKey.slice(0, 2), 16) : Number.NaN;
-  return ctx.rt.dmObs.consumeMatching(srcHash, Number.isNaN(destHash) ? null : destHash, parsed.pathLen & 0x3f);
+  return ctx.rt.dmObs.consumeMatching(
+    srcHash,
+    Number.isNaN(destHash) ? null : destHash,
+    parsed.pathLen & 0x3f,
+    (parsed.pathLen >> 6) + 1,
+  );
 }
 
 function handleSent(frame: Buffer, ctx: FeatureContext): void {

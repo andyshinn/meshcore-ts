@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../../src/model/types.js';
 import { deliver, makeSession } from '../../support/harness';
 
@@ -8,16 +8,30 @@ const OWNER_KEY = `aa${'11'.repeat(31)}`;
 
 // RESP_CONTACT_MSG_RECV_V3 (0x10): [code][snr*4 int8][2B rsv][6B sender prefix]
 // [path_len][txt_type][ts u32 LE][body].
-function contactMsgV3(pathLen: number, body = 'hello', snrQuarters = 40, txtType = 0): Buffer {
+function contactMsgV3(pathLen: number, body = 'hello', snrQuarters = 40, txtType = 0, senderPrefix = SENDER_PREFIX): Buffer {
   const text = Buffer.from(body, 'utf8');
   const f = Buffer.alloc(16 + text.length);
   f[0] = 0x10;
   f.writeInt8(snrQuarters, 1);
-  Buffer.from(SENDER_PREFIX, 'hex').copy(f, 4);
+  Buffer.from(senderPrefix, 'hex').copy(f, 4);
   f[10] = pathLen;
   f[11] = txtType; // 0 = PLAIN, 1 = CLI_DATA
   f.writeUInt32LE(1_700_000_000, 12);
   text.copy(f, 16);
+  return f;
+}
+
+// RESP_CONTACT_MSG_RECV (0x07), pre-V3 — no SNR: [code][6B sender prefix]
+// [path_len][txt_type][ts u32 LE][body].
+function contactMsgV1(pathLen: number, body = 'hello'): Buffer {
+  const text = Buffer.from(body, 'utf8');
+  const f = Buffer.alloc(13 + text.length);
+  f[0] = 0x07;
+  Buffer.from(SENDER_PREFIX, 'hex').copy(f, 1);
+  f[7] = pathLen;
+  f[8] = 0;
+  f.writeUInt32LE(1_700_000_000, 9);
+  text.copy(f, 13);
   return f;
 }
 
@@ -88,8 +102,16 @@ describe('inbound DM hop count (issue #39)', () => {
     expect(path?.hashMode).toBe(1);
     expect(path?.hops.filter((h) => h.kind === 'hop').map((h) => h.shortId)).toEqual(['01', '02', '03']);
     expect(path?.hops.at(-1)).toMatchObject({ kind: 'sink', name: 'Me' });
-    // SNR comes from the RX-log reception of the last hop.
-    expect(meta?.snr).toBe(6);
+    // A V3 frame's own SNR is the decoded copy's; the RX log doesn't override it.
+    expect(meta?.snr).toBe(10);
+  });
+
+  it('takes SNR from the RX log only for a pre-V3 frame, which carries none', () => {
+    const { transport, upserted } = setup();
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', snrQuarters: 24 }));
+    deliver(transport, contactMsgV1(2));
+    expect(upserted[0].meta).toMatchObject({ hops: 2, snr: 6 });
+    expect(upserted[0].meta?.paths).toHaveLength(1);
   });
 
   it('merges multi-path receipts of the same packet into multiple paths', () => {
@@ -119,10 +141,21 @@ describe('inbound DM hop count (issue #39)', () => {
     expect(upserted[0].meta).not.toHaveProperty('paths');
   });
 
-  it('does not attach a path to a direct-routed DM', () => {
+  it('requires the hash size to match, not just the hop count', () => {
     const { transport, upserted } = setup();
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', hashSize: 1 })); // 2 hops, 1-byte hashes
+    deliver(transport, contactMsgV3(0x42)); // 2 hops, 2-byte hashes
+    expect(upserted[0].meta?.hops).toBe(2);
+    expect(upserted[0].meta).not.toHaveProperty('paths');
+  });
+
+  it('does not record direct-routed RX-log receptions for a later flood DM', () => {
+    const { transport, upserted } = setup();
+    // A direct-routed TXT_MSG reaches us with its path consumed (0 hashes).
+    // Were it recorded, it would match a 0-hop flood DM from the same sender.
     deliver(transport, logRxTxtMsg({ pathHex: '', routeType: 0x02 }));
-    deliver(transport, contactMsgV3(0xff));
+    deliver(transport, contactMsgV3(0x00));
+    expect(upserted[0].meta?.hops).toBe(0);
     expect(upserted[0].meta).not.toHaveProperty('paths');
   });
 
@@ -134,5 +167,82 @@ describe('inbound DM hop count (issue #39)', () => {
     expect(upserted).toHaveLength(1);
     expect(upserted[0].meta?.hops).toBe(2);
     expect(upserted[0].meta).not.toHaveProperty('paths');
+  });
+});
+
+describe('inbound DM path correlation order', () => {
+  // Record each reception at a distinct time: everything recorded in the same
+  // millisecond hides which cluster the buffer picks.
+  const T0 = 1_700_000_000_000;
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  function at(ms: number) {
+    vi.setSystemTime(T0 + ms);
+  }
+  function relays(m: Message | undefined): string[][] {
+    return (m?.meta?.paths ?? []).map((p) => p.hops.filter((h) => h.kind === 'hop').map((h) => h.shortId));
+  }
+
+  it('pairs two buffered DMs from the same sender with their receptions in FIFO order', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { transport, upserted } = setup();
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'aa01' }));
+    at(100);
+    deliver(transport, logRxTxtMsg({ pathHex: '0304', cipherHex: 'bb02' }));
+    at(200);
+    deliver(transport, contactMsgV3(2, 'first'));
+    at(300);
+    deliver(transport, contactMsgV3(2, 'second'));
+    expect(upserted.map((m) => m.body)).toEqual(['first', 'second']);
+    expect(relays(upserted[0])).toEqual([['01', '02']]);
+    expect(relays(upserted[1])).toEqual([['03', '04']]);
+  });
+
+  it('keeps two senders that share a first key byte in FIFO order', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { transport, upserted } = setup();
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'aa01' })); // from bbccdd…
+    at(100);
+    deliver(transport, logRxTxtMsg({ pathHex: '0304', cipherHex: 'bb02' })); // from bb1122…
+    at(200);
+    deliver(transport, contactMsgV3(2, 'from first', 40, 0, SENDER_PREFIX));
+    at(300);
+    deliver(transport, contactMsgV3(2, 'from second', 40, 0, 'bb1122334455'));
+    expect(relays(upserted[0])).toEqual([['01', '02']]);
+    expect(relays(upserted[1])).toEqual([['03', '04']]);
+  });
+
+  it('ages out a TXT_MSG that never produced a DM before a later DM can take it', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { transport, upserted } = setup();
+    // For another node sharing our first key byte: indistinguishable on the
+    // wire, and no message follows it.
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '0909', cipherHex: 'dead' }));
+    at(16_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'aa01' }));
+    at(16_100);
+    deliver(transport, contactMsgV3(2));
+    expect(relays(upserted[0])).toEqual([['01', '02']]);
+  });
+
+  it('drops late flood duplicates of a delivered DM instead of handing them to the next one', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { transport, upserted } = setup();
+    at(0);
+    deliver(transport, logRxTxtMsg({ pathHex: '0102', cipherHex: 'aa01' }));
+    at(100);
+    deliver(transport, contactMsgV3(2, 'first'));
+    at(2_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '0506', cipherHex: 'aa01' })); // same packet, another route
+    at(3_000);
+    deliver(transport, logRxTxtMsg({ pathHex: '0304', cipherHex: 'bb02' }));
+    at(3_100);
+    deliver(transport, contactMsgV3(2, 'second'));
+    expect(relays(upserted[0])).toEqual([['01', '02']]);
+    expect(relays(upserted[1])).toEqual([['03', '04']]);
   });
 });
