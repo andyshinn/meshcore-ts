@@ -52,7 +52,7 @@ import { nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
-import { getDeviceTime, setDeviceTime, syncDeviceTime } from '../features/time';
+import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
 import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
 import type { ContactRecord } from '../model/contactTypes';
@@ -111,6 +111,11 @@ const CONTACTS_DONE_WAIT_MS = 10_000;
 // many frames the radio can't ack in time. Empirical on Heltec/RAK hardware.
 const WRITE_GAP_MS = 50;
 
+// Per-command wait for the handshake's GET_DEVICE_TIME / SET_DEVICE_TIME.
+// Short: the radio answers both immediately, and a radio that doesn't answer
+// shouldn't hold the sync lock (and the drain behind it) for long.
+const TIME_SYNC_TIMEOUT_MS = 2_000;
+
 // How long to wait for RESP_OK / RESP_ERR after a SET_CHANNEL write before
 // giving up. The radio normally responds within ~50ms; 2s leaves slack for a
 // busy BLE link without leaving the UI hanging on a dead device.
@@ -165,6 +170,12 @@ export interface MeshCoreSessionOptions {
   appName?: string;
   /** APP_START version byte. Default 1. */
   appVersion?: number;
+  /** Sync the radio's RTC to the host clock during the connect handshake:
+   *  GET_DEVICE_TIME, then SET_DEVICE_TIME if the radio is behind. Most boards
+   *  have no RTC battery and boot with a stale clock, which gets their adverts
+   *  discarded as replays. Set `false` to manage the radio clock yourself
+   *  (getDeviceTime / setDeviceTime / syncDeviceTime). Default `true`. */
+  syncTimeOnConnect?: boolean;
 }
 
 /**
@@ -180,6 +191,7 @@ export class MeshCoreSession {
   private readonly transport: Transport;
   private readonly appName: string;
   private readonly appVersion: number;
+  private readonly syncTimeOnConnect: boolean;
 
   /** Typed event bus the session and consumers subscribe to. */
   readonly events = new MeshCoreEvents();
@@ -260,6 +272,7 @@ export class MeshCoreSession {
     this.log = opts.logger ?? noopLogger;
     this.appName = opts.appName ?? DEFAULT_APP_NAME;
     this.appVersion = opts.appVersion ?? DEFAULT_APP_VERSION;
+    this.syncTimeOnConnect = opts.syncTimeOnConnect ?? true;
     this.rt = createSessionRuntime();
     this.ctx = {
       writeFrame: (frame) => this.writeFrame(frame),
@@ -1085,6 +1098,11 @@ export class MeshCoreSession {
       // immediately on connect; the liveness poll keeps it fresh thereafter.
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
+      // Set the radio's RTC from the host clock if it is behind (boards
+      // without an RTC battery boot with a stale clock, so their adverts are
+      // signed with old timestamps peers discard as replays). Awaited inside
+      // the sync lock so its RESP_OK/ERR can't cross with a user write's ack.
+      if (this.syncTimeOnConnect) await this.syncClockOnConnect();
       // Drain any messages queued during the disconnect window. Self-advert
       // is user-initiated only — matching the official mobile clients, which
       // never auto-advertise.
@@ -1092,6 +1110,18 @@ export class MeshCoreSession {
     } catch (err) {
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
+    }
+  }
+
+  /** Handshake step: sync the radio clock when it is behind the host. Never
+   *  throws — a refusal or missing reply is logged and the handshake goes on. */
+  private async syncClockOnConnect(): Promise<void> {
+    const r = await syncDeviceTimeIfBehind(this.ctx, { timeoutMs: TIME_SYNC_TIMEOUT_MS });
+    if (r.action === 'set') {
+      const behind = r.deviceTime === null ? 'unknown' : `${r.hostTime - r.deviceTime}s`;
+      this.log.info(`radio clock set to host time (was behind by ${behind})`);
+    } else if (r.action === 'rejected') {
+      this.log.debug(`radio clock sync not applied: ${r.error.message}`);
     }
   }
 

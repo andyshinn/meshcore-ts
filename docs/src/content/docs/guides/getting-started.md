@@ -29,7 +29,7 @@ swap it for your BLE/serial adapter later.
 import { MeshCoreSession, Transports } from '@andyshinn/meshcore-ts';
 
 const transport = new Transports.Loopback(); // swap for your BLE/serial adapter
-const session = new MeshCoreSession({ transport /*, logger, appName, appVersion */ });
+const session = new MeshCoreSession({ transport /*, logger, appName, appVersion, syncTimeOnConnect */ });
 
 // Subscribe BEFORE connecting so you don't miss the handshake.
 session.events.on('owner', (owner) => console.log('this device:', owner?.name));
@@ -42,7 +42,8 @@ session.events.on('syncProgress', (p) => console.log(p.phase, p.contacts));
 session.start();
 
 // When your transport connects, the session runs the handshake automatically:
-//   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration → drain.
+//   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration →
+//   clock sync (if the radio is behind) → drain.
 transport.setState('connected');
 
 // Send a direct message (you supply the message id; track state via events):

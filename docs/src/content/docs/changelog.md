@@ -7,6 +7,20 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Changed
+
+- **The connect handshake now syncs the radio clock.** After the contact and
+  channel sync it reads the radio's RTC with `GET_DEVICE_TIME` and, if it is
+  behind the host, pushes the host time with `SET_DEVICE_TIME`. Most boards
+  have no RTC battery and boot with a stale clock, so their adverts were
+  signed with old timestamps that peers discarded as replays. If the radio
+  doesn't answer `GET_DEVICE_TIME`, the host time is pushed anyway: firmware
+  won't move its clock backwards, and the `RESP_ERR` it may send back is
+  ignored. Pass `syncTimeOnConnect: false` to `MeshCoreSession` to manage the
+  clock yourself. ([#42](https://github.com/andyshinn/meshcore-ts/issues/42))
+
 ## 0.9.0
 
 _Telemetry: the radio's own sensors, per-contact telemetry permissions, the

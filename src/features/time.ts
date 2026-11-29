@@ -39,3 +39,40 @@ export async function setDeviceTime(ctx: FeatureContext, epochSecs: number): Pro
 export async function syncDeviceTime(ctx: FeatureContext): Promise<void> {
   await setDeviceTime(ctx, Math.floor(Date.now() / 1000));
 }
+
+/** What {@link syncDeviceTimeIfBehind} did. `skipped` = the radio's clock was
+ *  already at or ahead of the host; `set` = SET_DEVICE_TIME was accepted;
+ *  `rejected` = the radio answered RESP_ERR (e.g. ILLEGAL_ARG when its clock
+ *  moved past ours between the read and the write) or did not answer. */
+export type DeviceTimeSyncResult =
+  | { action: 'skipped'; deviceTime: number; hostTime: number }
+  | { action: 'set'; deviceTime: number | null; hostTime: number }
+  | { action: 'rejected'; deviceTime: number | null; hostTime: number; error: Error };
+
+/** Read the radio's clock and push the host's time if the radio is behind.
+ *  If GET_DEVICE_TIME fails (no reply, RESP_ERR), the host time is pushed
+ *  anyway: firmware refuses to move its clock backwards, so the worst case is
+ *  a RESP_ERR that is reported as `rejected`. Never throws. */
+export async function syncDeviceTimeIfBehind(
+  ctx: FeatureContext,
+  opts: { timeoutMs?: number; now?: () => number } = {},
+): Promise<DeviceTimeSyncResult> {
+  const now = opts.now ?? Date.now;
+  let deviceTime: number | null = null;
+  try {
+    const frame = await ctx.requestOrNull(encodeGetDeviceTime(), RESP.CURR_TIME, opts.timeoutMs);
+    deviceTime = frame ? decodeCurrTime(frame) : null;
+  } catch (err) {
+    ctx.log.debug(`GET_DEVICE_TIME failed: ${(err as Error).message}`);
+  }
+  const hostTime = Math.floor(now() / 1000);
+  if (deviceTime !== null && deviceTime >= hostTime) {
+    return { action: 'skipped', deviceTime, hostTime };
+  }
+  try {
+    await ctx.request(encodeSetDeviceTime(hostTime), { timeoutMs: opts.timeoutMs });
+    return { action: 'set', deviceTime, hostTime };
+  } catch (err) {
+    return { action: 'rejected', deviceTime, hostTime, error: err as Error };
+  }
+}
