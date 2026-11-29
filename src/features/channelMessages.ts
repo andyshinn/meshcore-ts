@@ -142,11 +142,27 @@ export async function sendChannelText(
   channelKey: string,
   text: string,
 ): Promise<{ ok: boolean; error?: string; channelHash?: number; timestampUnix?: number }> {
-  const channel = ctx.state.getChannels().find((c) => c.key === channelKey);
+  // Prefer the slot map, then fall back to the persisted list. The slot map is
+  // seeded from persisted state at start (rebuildIndexes) and kept up to date
+  // by CHANNEL_INFO frames and markChannelPresent/Absent, so it is the best
+  // view of what each slot holds now, though not proof the radio confirmed it.
+  const liveIdx = channels.findIdxByKey(ctx, channelKey);
+  const channel =
+    (liveIdx !== null ? channels.getChannelByIdx(ctx, liveIdx) : undefined) ??
+    ctx.state.getChannels().find((c) => c.key === channelKey);
   if (!channel) return { ok: false, error: `unknown channel ${channelKey}` };
-  const idx = channel.idx ?? channels.findIdxByKey(ctx, channelKey);
+  const idx = liveIdx ?? channel.idx;
   if (idx === undefined || idx === null) {
     return { ok: false, error: `no slot index known for ${channelKey}` };
+  }
+  // A persisted idx is stale if the radio now holds a different channel in
+  // that slot (e.g. this one was deleted and another added in its place).
+  // Sending anyway would post the text on the wrong channel.
+  if (liveIdx === null) {
+    const occupant = channels.getChannelByIdx(ctx, idx);
+    if (occupant && occupant.key !== channelKey) {
+      return { ok: false, error: `slot ${idx} for ${channelKey} is now held by ${occupant.key}` };
+    }
   }
 
   // Pinned here rather than left to the encoder's default so the exact value
