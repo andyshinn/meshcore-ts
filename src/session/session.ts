@@ -1101,7 +1101,9 @@ export class MeshCoreSession {
       // Set the radio's RTC from the host clock if it is behind (boards
       // without an RTC battery boot with a stale clock, so their adverts are
       // signed with old timestamps peers discard as replays). Awaited inside
-      // the sync lock so its RESP_OK/ERR can't cross with a user write's ack.
+      // the sync lock so the getters queued behind the handshake wait for it.
+      // User writes don't take that lock; the stamped ack FIFO keeps their
+      // RESP_OK/ERR apart from this step's in write order.
       if (this.syncTimeOnConnect) await this.syncClockOnConnect();
       // Drain any messages queued during the disconnect window. Self-advert
       // is user-initiated only — matching the official mobile clients, which
