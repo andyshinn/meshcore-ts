@@ -94,7 +94,7 @@ import type {
 
 const DEFAULT_APP_NAME = 'meshcore-ts';
 const DEFAULT_APP_VERSION = 1;
-const CHANNEL_SLOT_COUNT = 40; // enumerate idx 0..39 on connect (matches official firmware)
+const { CHANNEL_SLOT_COUNT } = channels; // enumerate idx 0..39 on connect (matches official firmware)
 
 // Cap on how long the handshake waits for RESP_CONTACTS_START before falling
 // back to enumerating channels with an unknown contact total. The radio
@@ -1521,7 +1521,8 @@ export class MeshCoreSession {
     channels.markChannelAbsent(this.ctx, idx);
   }
 
-  /** Lowest unused slot index in 0..15, or null if all 16 are taken. */
+  /** Lowest unused slot index below the radio's reported `maxChannels`
+   *  (16 before DEVICE_INFO is known), or null if all are taken. */
   pickFreeSlot(): number | null {
     return channels.pickFreeSlot(this.ctx);
   }
