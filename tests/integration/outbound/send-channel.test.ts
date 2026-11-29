@@ -16,7 +16,10 @@ describe('outbound channel send', () => {
     const { session, transport } = makeSession();
     session.state.setChannels([channel]);
 
-    const result = await session.sendChannelText('ch:Outbound', 'hi there');
+    const p = session.sendChannelText('ch:Outbound', 'hi there');
+    await Promise.resolve();
+    transport.receive(Uint8Array.from([0x00])); // RESP_OK
+    const result = await p;
     expect(result.ok).toBe(true);
 
     expect(transport.sent).toHaveLength(1);

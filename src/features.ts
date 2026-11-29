@@ -4,6 +4,7 @@
 
 export type { AdminMode } from './features/adminSessions';
 export type { AutoAddFlagsInput } from './features/autoAdd';
+export type { SendChannelTextResult } from './features/channelMessages';
 export type { AckResult, ContactsSyncSignal, Feature, FeatureContext } from './features/feature';
 export type { DefaultFloodScope, FloodScopeInput } from './features/floodScope';
 export type { RepeatFreqRange } from './features/misc';

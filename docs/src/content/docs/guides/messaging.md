@@ -33,6 +33,15 @@ await session.sendDmTextWithRetry('c:<pubkeyhex>', 'are you there?', 'msg-2');
 const { ok, channelHash, timestampUnix } = await session.sendChannelText('ch:General', 'hi all');
 ```
 
+`sendChannelText` resolves once the radio answers. `ok: true` means the radio
+replied `RESP_OK` and queued the packet for transmit. It resolves `ok: false`
+when the radio refuses the send (`errorCode` carries the firmware error byte),
+never answers (`timedOut: true`), or the write fails. Text longer than the radio
+can carry in one packet is refused up front, without writing anything: the
+firmware caps a channel message body at 160 UTF-8 bytes, including the
+`"<your node name>: "` prefix it adds, and would otherwise cut the text short
+without saying so.
+
 Optionally attribute heard repeater relays back to your message — this emits the
 `messagePathHeard` event:
 
