@@ -91,6 +91,25 @@ export class MeshObservations {
     return taken;
   }
 
+  /** Return (and remove) every observation of one packet — same `channelHash`
+   *  and `payloadFingerprint` — regardless of hop count. `consumeMatching`
+   *  keys on the hop count the firmware reported, so copies of the same flood
+   *  that arrived over a route of a different length before the sync would
+   *  otherwise be stranded here. */
+  consumeByFingerprint(channelHash: number, payloadFingerprint: string): MeshObservation[] {
+    this.evict(Date.now());
+    const taken: MeshObservation[] = [];
+    const keep: MeshObservation[] = [];
+    for (const o of this.buf) {
+      if (o.channelHash === channelHash && o.payloadFingerprint === payloadFingerprint) taken.push(o);
+      else keep.push(o);
+    }
+    if (taken.length === 0) return [];
+    this.buf.length = 0;
+    this.buf.push(...keep);
+    return taken;
+  }
+
   size(): number {
     return this.buf.length;
   }

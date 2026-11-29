@@ -194,7 +194,14 @@ export const channelMessagesFeature: Feature = {
       const hashCount = parsed.pathLen & 0x3f;
       if (channelHashByte != null) {
         const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount);
-        for (const obs of observations) {
+        // Copies of the same packet over a route of a different length that
+        // also landed before the sync share the fingerprint but not the hop
+        // count — pull them in too rather than stranding them in the buffer.
+        const siblings =
+          observations.length > 0
+            ? ctx.rt.meshObs.consumeByFingerprint(channelHashByte, observations[0].payloadFingerprint)
+            : [];
+        for (const obs of [...observations, ...siblings]) {
           paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, parsed.senderName, owner?.name));
         }
         // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
