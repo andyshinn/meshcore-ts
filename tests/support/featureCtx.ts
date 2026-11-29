@@ -8,6 +8,7 @@ import { createDrainRuntime } from '../../src/features/drain';
 import type { FeatureContext } from '../../src/features/feature';
 import { createPathDiagRuntime } from '../../src/features/pathDiagnostics';
 import { PendingChannelSends } from '../../src/features/pendingChannelSends';
+import { RecentInboundChannelMessages } from '../../src/features/recentInboundChannelMessages';
 import { createAdminCorrRuntime } from '../../src/features/repeaterAdmin';
 import { createReplyOrderRuntime } from '../../src/features/replyOrder';
 import { MeshObservations } from '../../src/model/meshObservations';
@@ -69,6 +70,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     rt: {
       meshObs: new MeshObservations(),
       pendingChannelSends: new PendingChannelSends(),
+      recentInboundChannelMsgs: new RecentInboundChannelMessages(),
       deviceAdmin: createDeviceAdminRuntime(),
       drain: createDrainRuntime(),
       channels: createChannelsRuntime(),

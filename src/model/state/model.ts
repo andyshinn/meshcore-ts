@@ -201,6 +201,11 @@ export class SessionState {
       .reverse();
   }
 
+  /** One message by id, or undefined. */
+  getMessage(id: string): Message | undefined {
+    return this.messages.get(id);
+  }
+
   /** Insert or replace a message by id (no merge). */
   insertMessage(message: Message): void {
     this.messages.set(message.id, message);

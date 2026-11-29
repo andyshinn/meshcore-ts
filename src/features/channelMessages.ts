@@ -188,9 +188,10 @@ export const channelMessagesFeature: Feature = {
     // "direct, no flood" — no per-hop bytes to fetch.
     const paths: MessagePath[] = [];
     let finalSnr = parsed.snrDb;
+    const channelHashByte = channelHashOf(channel);
+    let fingerprint: string | null = null;
     if (parsed.pathLen !== 0xff) {
       const hashCount = parsed.pathLen & 0x3f;
-      const channelHashByte = channelHashOf(channel);
       if (channelHashByte != null) {
         const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount);
         for (const obs of observations) {
@@ -199,7 +200,10 @@ export const channelMessagesFeature: Feature = {
         // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
         // the one the firmware quoted in 0x11 — they're the same value when the
         // observation arrived from the same hop, and the mesh one is fresher.
-        if (observations.length > 0) finalSnr = observations[0].finalSnr;
+        if (observations.length > 0) {
+          finalSnr = observations[0].finalSnr;
+          fingerprint = observations[0].payloadFingerprint;
+        }
       }
     }
 
@@ -223,6 +227,20 @@ export const channelMessagesFeature: Feature = {
       },
     };
     ctx.state.upsertMessage(message);
+    // Remember the delivery so a copy that arrives later over a longer route
+    // (its 0x88 frame lands after this handler ran) is still merged in.
+    if (channelHashByte != null) {
+      ctx.rt.recentInboundChannelMsgs.register({
+        messageId: id,
+        channelKey: channel.key,
+        channelHash: channelHashByte,
+        senderName: parsed.senderName,
+        timestampUnix: parsed.timestampUnix,
+        body: parsed.body,
+        deliveredAt: Date.now(),
+        fingerprint,
+      });
+    }
     ctx.events.emit('messageUpserted', message);
     ctx.events.emit('messages', channel.key, ctx.state.getMessagesForKey(channel.key));
     ctx.log.debug(
