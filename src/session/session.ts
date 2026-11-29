@@ -777,7 +777,7 @@ export class MeshCoreSession {
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
     resetDrain(this.ctx);
-    // Likewise for the two RX-side correlation buffers. Anything we sent
+    // Likewise for the three RX-side correlation buffers. Anything we sent
     // before the link dropped will never be matched to a relay now, and
     // leaving the entries behind lets them claim the first 0x88 frame heard
     // after the reconnect.

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { buildPath, channelHashOf } from '../model/paths';
 import type { Message, MessagePath } from '../model/types';
 import { CMD, RESP } from '../protocol/codes';
+import { decryptObservation } from './channelSecrets';
 import * as channels from './channels';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
@@ -192,24 +193,31 @@ export const channelMessagesFeature: Feature = {
     let fingerprint: string | null = null;
     if (parsed.pathLen !== 0xff) {
       const hashCount = parsed.pathLen & 0x3f;
-      if (channelHashByte != null) {
-        const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount);
-        // Copies of the same packet over a route of a different length that
-        // also landed before the sync share the fingerprint but not the hop
-        // count — pull them in too rather than stranding them in the buffer.
-        const siblings =
-          observations.length > 0
-            ? ctx.rt.meshObs.consumeByFingerprint(channelHashByte, observations[0].payloadFingerprint)
-            : [];
-        for (const obs of [...observations, ...siblings]) {
-          paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, parsed.senderName, owner?.name));
-        }
-        // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
-        // the one the firmware quoted in 0x11 — they're the same value when the
-        // observation arrived from the same hop, and the mesh one is fresher.
+      // channelHashOf is derived from the secret, so a hash implies a secret.
+      const secret = channel.secretHex;
+      if (channelHashByte != null && secret) {
+        // Several messages on this channel with this hop count can be buffered
+        // at once (the radio's offline queue is FIFO, so the freshest group is
+        // usually NOT the message being drained). Take only the group whose
+        // plaintext is provably this message; when none is, attach no paths
+        // and leave the observations for their own sync.
+        const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount, (obs) => {
+          const plain = decryptObservation(obs, [secret]);
+          return plain !== null && plain.timestampUnix === parsed.timestampUnix && plain.body === parsed.body;
+        });
         if (observations.length > 0) {
-          finalSnr = observations[0].finalSnr;
           fingerprint = observations[0].payloadFingerprint;
+          // Copies of the same packet over a route of a different length that
+          // also landed before the sync share the fingerprint but not the hop
+          // count — pull them in too rather than stranding them in the buffer.
+          const siblings = ctx.rt.meshObs.consumeByFingerprint(channelHashByte, fingerprint);
+          for (const obs of [...observations, ...siblings]) {
+            paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, parsed.senderName, owner?.name));
+          }
+          // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
+          // the one the firmware quoted in 0x11 — they're the same value when the
+          // observation arrived from the same hop, and the mesh one is fresher.
+          finalSnr = observations[0].finalSnr;
         }
       }
     }

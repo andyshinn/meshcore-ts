@@ -141,6 +141,13 @@ describe('SessionState.upsertMessage — merge precedence (ported from donor hol
     expect(m?.meta?.timesHeard).toBe(1);
   });
 
+  it('new insert with several paths and no timesHeard counts one reception per path', () => {
+    const s = new SessionState();
+    s.upsertMessage(msg({ id: 'a', meta: { paths: [path('p1'), path('p2')] } }));
+    const m = s.getRecentMessages().find((x) => x.id === 'a');
+    expect(m?.meta?.timesHeard).toBe(2);
+  });
+
   it('new insert without paths leaves timesHeard undefined', () => {
     const s = new SessionState();
     s.upsertMessage(msg({ id: 'a' }));

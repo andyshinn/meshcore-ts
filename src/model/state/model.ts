@@ -213,7 +213,8 @@ export class SessionState {
 
   /** Insert a new Message, or merge into the existing row when the id collides
    *  (channel-msg ids are deterministic by ts + body so multi-path receipts hit
-   *  the same row). Merge rules:
+   *  the same row). A new row with paths and no timesHeard gets one reception
+   *  per path. Merge rules:
    *    - paths are unioned by MessagePath.id (keep existing first, then add new)
    *    - timesHeard increments by 1
    *    - ts keeps the earliest receipt
@@ -222,8 +223,11 @@ export class SessionState {
     const existing = this.messages.get(message.id);
     if (!existing) {
       const meta = message.meta ? { ...message.meta } : undefined;
+      // Each path is one reception, so a row inserted with several paths
+      // (copies over different routes that landed before delivery) starts at
+      // the path count.
       if (meta?.paths && meta.paths.length > 0 && meta.timesHeard == null) {
-        meta.timesHeard = 1;
+        meta.timesHeard = meta.paths.length;
       }
       this.messages.set(message.id, { ...message, meta });
       return;

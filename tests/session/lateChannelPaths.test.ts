@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, Message } from '../../src/model/types';
 import type { LoopbackTransport } from '../../src/ports/transport';
 import type { MeshCoreSession } from '../../src/session/session';
@@ -86,7 +86,13 @@ describe('late RX-log observations for inbound channel messages', () => {
     deliver(transport, channelMsgRecv(1));
 
     expect(stored()?.meta?.paths).toHaveLength(2);
+    expect(stored()?.meta?.timesHeard).toBe(2);
     expect(session.rt.meshObs.size()).toBe(0);
+
+    // A third route after the sync keeps the count in step with the paths.
+    deliver(transport, logRx(cipher, [0xc1, 0xc2, 0xc3]));
+    expect(stored()?.meta?.paths).toHaveLength(3);
+    expect(stored()?.meta?.timesHeard).toBe(3);
   });
 
   it('ignores a repeat copy over a path the message already has', () => {
@@ -132,6 +138,65 @@ describe('late RX-log observations for inbound channel messages', () => {
     deliver(transport, channelMsgRecv(1, otherBody, TS + 3));
     const bob = session.state.getMessagesForKey(channel.key).find((m) => m.body === 'something else');
     expect(bob?.meta?.paths?.[0].hops.map((h) => h.shortId)).toEqual(['bo', 'dd', 'me']);
+  });
+
+  describe('two messages with the same hop count heard before the sync', () => {
+    const T0 = Date.UTC(2026, 0, 17, 12, 0, 0);
+    const ALICE = 'Alice: first';
+    const BOB = 'Bob: second';
+    const aliceCipher = encryptGrpTxt(channel.secretHex as string, { timestampUnix: TS, body: ALICE });
+    const bobCipher = encryptGrpTxt(channel.secretHex as string, { timestampUnix: TS + 1, body: BOB });
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'], now: T0 });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const byBody = (body: string): Message | undefined =>
+      session.state.getMessagesForKey(channel.key).find((m) => m.body === body);
+    const hops = (m: Message | undefined, i = 0): string[] | undefined => m?.meta?.paths?.[i].hops.map((h) => h.shortId);
+
+    it('gives each message its own observations and routes late copies to the right one', () => {
+      deliver(transport, logRx(aliceCipher, [0xa1]));
+      vi.setSystemTime(T0 + 50);
+      deliver(transport, logRx(bobCipher, [0xb1]));
+      // The radio's offline queue is FIFO: Alice is drained first.
+      vi.setSystemTime(T0 + 200);
+      deliver(transport, channelMsgRecv(1, ALICE, TS));
+      deliver(transport, channelMsgRecv(1, BOB, TS + 1));
+
+      expect(hops(byBody('first'))).toEqual(['al', 'a1', 'me']);
+      expect(hops(byBody('second'))).toEqual(['bo', 'b1', 'me']);
+
+      // A late 2-hop copy of Alice's packet belongs to Alice, not Bob.
+      vi.setSystemTime(T0 + 2_000);
+      deliver(transport, logRx(aliceCipher, [0xc1, 0xc2]));
+      expect(byBody('first')?.meta?.paths).toHaveLength(2);
+      expect(hops(byBody('first'), 1)).toEqual(['al', 'c1', 'c2', 'me']);
+      expect(byBody('second')?.meta?.paths).toHaveLength(1);
+    });
+
+    it('attaches nothing when no buffered group is the delivered message', () => {
+      // Only Bob's copy was heard before Alice's sync.
+      deliver(transport, logRx(bobCipher, [0xb1]));
+      vi.setSystemTime(T0 + 200);
+      deliver(transport, channelMsgRecv(1, ALICE, TS));
+
+      expect(byBody('first')?.meta?.paths).toBeUndefined();
+      // Bob's observation is left for Bob's own sync.
+      expect(session.rt.meshObs.size()).toBe(1);
+      deliver(transport, channelMsgRecv(1, BOB, TS + 1));
+      expect(hops(byBody('second'))).toEqual(['bo', 'b1', 'me']);
+
+      // Alice was registered without a fingerprint, so a late copy of hers is
+      // matched by decrypting and still lands on Alice.
+      vi.setSystemTime(T0 + 2_000);
+      deliver(transport, logRx(aliceCipher, [0xc1, 0xc2]));
+      expect(hops(byBody('first'))).toEqual(['al', 'c1', 'c2', 'me']);
+      expect(byBody('second')?.meta?.paths).toHaveLength(1);
+    });
   });
 
   it('forgets delivered messages on disconnect', () => {

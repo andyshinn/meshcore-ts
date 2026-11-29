@@ -49,11 +49,15 @@ falls back to a heuristic that cannot reliably tell two sends on the same channe
 apart — send twice inside the retention window and relays of the second message
 may be credited to the first.
 
-Inbound channel messages carry every route the radio heard them over in
-`meta.paths`, with `meta.timesHeard` counting the receptions. A copy that
-arrives over a longer route after the message was already delivered (up to a
-minute later) is merged into the stored message, and the library emits
-`messageUpserted` and `messages` again with the updated paths.
+Inbound channel messages carry the routes the radio heard them over in
+`meta.paths`, and `meta.timesHeard` counts the receptions: one per path, plus
+one for the delivery itself when the message arrived before any RX-log copy
+of it could be matched (absent means 1). A route is attached only when the
+library can decrypt the copy with the channel secret and confirm it is this
+message, so two messages on one channel are never given each other's paths. A
+copy that arrives over a longer route after the message was already delivered
+(up to a minute later) is merged into the stored message, and the library
+emits `messageUpserted` and `messages` again with the updated paths.
 
 ## Reading message history
 

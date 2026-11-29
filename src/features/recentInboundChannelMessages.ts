@@ -14,10 +14,10 @@
 //
 // 1. Payload fingerprint. Flood relays forward the encrypted payload
 //    unchanged, so every copy of one message shares `payloadFingerprint`.
-//    When the message was delivered with at least one observation, its
-//    fingerprint is known and the match is exact.
+//    When the message was delivered with observations the handler verified
+//    against its plaintext, the fingerprint is known and the match is exact.
 //
-// 2. Plaintext (fallback). When the message was delivered without any
+// 2. Plaintext (fallback). When the message was delivered without a verified
 //    observation (none landed in time, so no fingerprint is known), the late
 //    observation is MAC-verified and decrypted with the channel secret and
 //    matched on the sender's timestamp plus the full body. A hit locks the
@@ -26,13 +26,12 @@
 // Zero-hop observations are still accepted here, unlike PendingChannelSends:
 // a direct copy of somebody else's message is a genuine reception.
 
-import { Buffer } from 'node:buffer';
 import type { MeshObservation } from '../model/meshObservations';
-import { buildPath, channelHashOf } from '../model/paths';
+import { buildPath } from '../model/paths';
 import type { SessionState } from '../model/state/model';
 import type { Message } from '../model/types';
 import type { MeshCoreEvents } from '../ports/events';
-import { decryptGrpTxt } from '../protocol/channelCrypto';
+import { decryptObservation, secretsForChannelHash } from './channelSecrets';
 
 /** How long a delivered message keeps accepting late copies. Matches the
  *  MeshObservations TTL — a flood's long tail settles well inside it. */
@@ -51,7 +50,8 @@ export interface DeliveredInboundChannelMessage {
   body: string;
   deliveredAt: number;
   /** Payload fingerprint of the packet, or null when it was delivered without
-   *  any matching observation. */
+   *  an observation proven to be this packet. Must never be a guess: a wrong
+   *  fingerprint routes later copies of another message into this one. */
   fingerprint: string | null;
 }
 
@@ -98,14 +98,7 @@ export class RecentInboundChannelMessages {
     const unlocked = candidates.filter((e) => e.fingerprint === null);
     if (unlocked.length === 0 || !obs.encryptedHex) return null;
     const secrets = typeof channelSecrets === 'string' ? [channelSecrets] : (channelSecrets ?? []);
-    if (secrets.length === 0) return null;
-
-    const encrypted = Buffer.from(obs.encryptedHex, 'hex');
-    let plain = null;
-    for (const secret of secrets) {
-      plain = decryptGrpTxt(secret, encrypted);
-      if (plain) break;
-    }
+    const plain = decryptObservation(obs, secrets);
     if (!plain) return null;
     const { timestampUnix, body } = plain;
     // Newest first, in case the same text was sent twice in one second.
@@ -138,12 +131,14 @@ export class RecentInboundChannelMessages {
     if (before.meta?.paths?.some((p) => p.id === path.id)) return true;
     // The delivery itself was one reception even when it carried no path, so
     // an unset count starts from 1, not 0 (appendMessagePath's outgoing rule).
+    // It never drops below the path count: each path is a reception.
+    const paths = [...(before.meta?.paths ?? []), path];
     const updated: Message = {
       ...before,
       meta: {
         ...before.meta,
-        paths: [...(before.meta?.paths ?? []), path],
-        timesHeard: (before.meta?.timesHeard ?? 1) + 1,
+        paths,
+        timesHeard: Math.max((before.meta?.timesHeard ?? 1) + 1, paths.length),
       },
     };
     state.insertMessage(updated);
@@ -159,12 +154,4 @@ export class RecentInboundChannelMessages {
   clear(): void {
     this.buf.length = 0;
   }
-}
-
-function secretsForChannelHash(state: SessionState, channelHash: number): string[] {
-  const secrets: string[] = [];
-  for (const channel of state.getChannels()) {
-    if (channel.secretHex && channelHashOf(channel) === channelHash) secrets.push(channel.secretHex);
-  }
-  return secrets;
 }
