@@ -369,6 +369,63 @@ describe('directMessages: inbound RESP_CONTACT_MSG_RECV placeholder synthesis', 
   });
 });
 
+describe('directMessages: inbound DM retries merge into one message (#38)', () => {
+  /** RESP_CONTACT_MSG_RECV_V3 from `prefixHex` with the given ts/body/snr. */
+  function dmFrame(prefixHex: string, ts: number, text: string, snrQuarters = 0, txtType = 0): Buffer {
+    const body = Buffer.from(text, 'utf8');
+    const frame = Buffer.alloc(16 + body.length);
+    frame[0] = 0x10;
+    frame.writeInt8(snrQuarters, 1);
+    Buffer.from(prefixHex, 'hex').copy(frame, 4);
+    frame[10] = 0xff;
+    frame[11] = txtType;
+    frame.writeUInt32LE(ts, 12);
+    body.copy(frame, 16);
+    return frame;
+  }
+
+  it('stores a DM the radio delivers three times (sender retries) once', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const upserted: Array<{ id: string; timesHeard?: number }> = [];
+    events.on('messageUpserted', (m) => upserted.push({ id: m.id, timesHeard: m.meta?.timesHeard }));
+
+    // Attempts 0, 1, 2: same sender, sender timestamp and text. The attempt
+    // number never reaches the companion frame.
+    for (const snr of [8, 4, -4]) directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 1700000000, 'hi', snr), ctx);
+
+    const messages = state.getMessagesForKey(`c:${PK}`);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].body).toBe('hi');
+    expect(messages[0].ts).toBe(1700000000 * 1000);
+    expect(messages[0].meta?.timesHeard).toBe(3);
+    expect(messages[0].meta?.snr).toBe(-1);
+    expect(new Set(upserted.map((u) => u.id)).size).toBe(1);
+    expect(upserted.map((u) => u.timesHeard)).toEqual([undefined, 2, 3]);
+  });
+
+  it('gives the same DM the same id on every delivery', () => {
+    const { ctx, state } = makeCtx();
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 42, 'ping'), ctx);
+    const [first] = state.getMessagesForKey('c:aabbccddeeff');
+    expect(first.id).toMatch(/^dm-aabbccddeeff-42-0-[0-9a-f]{12}$/);
+  });
+
+  it('keeps distinct DMs apart: different text, timestamp, sender or txt type', () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'a'), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'b'), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 11, 'a'), ctx);
+    // SIGNED_PLAIN: the first 4 bytes after the timestamp are the sender
+    // prefix, so the decoded body is still 'a'.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 10, 'wxyza', 0, TXT_TYPE.SIGNED_PLAIN), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('112233445566', 10, 'a'), ctx);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(4);
+    expect(state.getMessagesForKey('c:112233445566')).toHaveLength(1);
+  });
+});
+
 describe('directMessages: failOldestDmSend / resetDmState', () => {
   it('failOldestDmSend fails the oldest queued id and flips it to failed', () => {
     const { ctx, messageStates } = makeCtx();
