@@ -94,7 +94,7 @@ import type {
 
 const DEFAULT_APP_NAME = 'meshcore-ts';
 const DEFAULT_APP_VERSION = 1;
-const CHANNEL_SLOT_COUNT = 40; // enumerate idx 0..39 on connect (matches official firmware)
+const { CHANNEL_SLOT_COUNT } = channels; // enumerate idx 0..39 on connect (matches official firmware)
 
 // Cap on how long the handshake waits for RESP_CONTACTS_START before falling
 // back to enumerating channels with an unknown contact total. The radio

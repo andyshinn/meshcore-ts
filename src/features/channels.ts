@@ -143,13 +143,20 @@ export function markChannelAbsent(ctx: FeatureContext, idx: number): void {
 /** Slot count assumed before DEVICE_INFO arrives (or if it reports 0). */
 export const DEFAULT_MAX_CHANNELS = 16;
 
+/** Slots the session enumerates (GET_CHANNEL 0..N-1) on connect and in
+ *  getChannels(). pickFreeSlot never offers a slot past this, since an
+ *  un-enumerated slot may already be occupied on the radio. */
+export const CHANNEL_SLOT_COUNT = 40;
+
 /** Lowest unused slot index in 0..maxChannels-1, or null if all are taken.
  *  `maxChannels` is the radio's reported `max_group_channels` from
  *  DEVICE_INFO (40 on current companion builds), falling back to 16 before
- *  DEVICE_INFO is known. The device-presence set is the authority; persisted
+ *  DEVICE_INFO is known, and capped at CHANNEL_SLOT_COUNT (the slots we
+ *  actually enumerate). The device-presence set is the authority; persisted
  *  `idx` on a Channel only counts when the radio confirmed it this session. */
 export function pickFreeSlot(ctx: FeatureContext): number | null {
-  const max = ctx.state.getDeviceInfo().maxChannels || DEFAULT_MAX_CHANNELS;
+  const reported = ctx.state.getDeviceInfo().maxChannels || DEFAULT_MAX_CHANNELS;
+  const max = Math.min(reported, CHANNEL_SLOT_COUNT);
   for (let i = 0; i < max; i += 1) {
     if (!ctx.rt.channels.channelByIdx.has(i)) return i;
   }

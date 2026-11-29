@@ -156,4 +156,9 @@ describe('channels: pickFreeSlot', () => {
     expect(pickFreeSlot(ctxWith(0, 15))).toBe(15);
     expect(pickFreeSlot(ctxWith(0, 16))).toBeNull();
   });
+
+  it('never offers a slot past the enumerated range, even if the radio reports more', () => {
+    expect(pickFreeSlot(ctxWith(64, 39))).toBe(39);
+    expect(pickFreeSlot(ctxWith(64, 40))).toBeNull();
+  });
 });
