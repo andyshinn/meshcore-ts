@@ -153,6 +153,15 @@ export async function sendChannelText(
   if (idx === undefined || idx === null) {
     return { ok: false, error: `no slot index known for ${channelKey}` };
   }
+  // A persisted idx is stale if the radio now holds a different channel in
+  // that slot (e.g. this one was deleted and another added in its place).
+  // Sending anyway would post the text on the wrong channel.
+  if (liveIdx === null) {
+    const occupant = channels.getChannelByIdx(ctx, idx);
+    if (occupant && occupant.key !== channelKey) {
+      return { ok: false, error: `slot ${idx} for ${channelKey} is now held by ${occupant.key}` };
+    }
+  }
 
   // Pinned here rather than left to the encoder's default so the exact value
   // that goes on the air is the one we hand back to the caller.

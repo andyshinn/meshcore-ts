@@ -75,4 +75,19 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     expect(result.ok).toBe(true);
     expect(Buffer.from(transport.sent[0])[2]).toBe(1);
   });
+
+  it('refuses a stale persisted idx whose slot now holds another channel', async () => {
+    const { session, transport } = makeSession();
+    const gone: Channel = { ...ops, key: 'ch:#gone', name: '#gone' };
+    session.state.setChannels([gone]);
+    session.markChannelPresent(gone);
+    // #gone is deleted from slot 1 and #ops is written into the same slot.
+    session.markChannelAbsent(1);
+    session.markChannelPresent(ops);
+
+    const result = await session.sendChannelText('ch:#gone', 'secret');
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/held by ch:#ops/);
+    expect(transport.sent).toHaveLength(0);
+  });
 });
