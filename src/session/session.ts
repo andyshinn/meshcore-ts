@@ -1521,7 +1521,8 @@ export class MeshCoreSession {
     channels.markChannelAbsent(this.ctx, idx);
   }
 
-  /** Lowest unused slot index in 0..15, or null if all 16 are taken. */
+  /** Lowest unused slot index below the radio's reported `maxChannels`
+   *  (16 before DEVICE_INFO is known), or null if all are taken. */
   pickFreeSlot(): number | null {
     return channels.pickFreeSlot(this.ctx);
   }
