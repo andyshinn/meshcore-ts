@@ -124,6 +124,21 @@ describe('MeshCoreSession command surface', () => {
       }
     });
 
+    it('resolves ok: false as a lost connection, not a rejection, on disconnect mid-send', async () => {
+      session.state.setChannels([channel]);
+
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.setState('idle');
+      const result = await p;
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBeUndefined();
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toMatch(/connection closed/i);
+      expect(result.error).not.toMatch(/rejected/i);
+    });
+
     it('refuses text the radio would truncate, without writing a frame', async () => {
       session.state.setChannels([channel]);
 

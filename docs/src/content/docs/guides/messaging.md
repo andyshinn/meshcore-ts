@@ -36,8 +36,8 @@ const { ok, channelHash, timestampUnix } = await session.sendChannelText('ch:Gen
 `sendChannelText` resolves once the radio answers. `ok: true` means the radio
 replied `RESP_OK` and queued the packet for transmit. It resolves `ok: false`
 when the radio refuses the send (`errorCode` carries the firmware error byte),
-never answers (`timedOut: true`), or the write fails. Text longer than the radio
-can carry in one packet is refused up front, without writing anything: the
+never answers (`timedOut: true`), the connection drops before it answers, or the
+write fails. Text longer than the radio can carry in one packet is refused up front, without writing anything: the
 firmware caps a channel message body at 160 UTF-8 bytes, including the
 `"<your node name>: "` prefix it adds, and would otherwise cut the text short
 without saying so.

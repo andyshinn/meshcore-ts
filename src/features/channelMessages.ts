@@ -213,6 +213,11 @@ export async function sendChannelText(
     ctx.log.warn(`channel send on slot ${idx} got no answer from radio`);
     return { ok: false, timedOut: true, error: 'radio did not answer the channel send', timestampUnix };
   }
+  if (!ack.ok && ack.errorCode === undefined) {
+    // The session settles in-flight acks this way when the link drops: the
+    // radio never answered, so don't report it as a rejection.
+    return { ok: false, error: 'connection closed before the radio answered the channel send', timestampUnix };
+  }
   if (!ack.ok) {
     ctx.log.warn(`channel send on slot ${idx} rejected by radio: ${describeErrCode(ack.errorCode)}`);
     return {
