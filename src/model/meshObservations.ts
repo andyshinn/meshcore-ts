@@ -99,3 +99,82 @@ export class MeshObservations {
     this.buf.length = 0;
   }
 }
+
+/** One flood reception of a TXT_MSG (direct message) packet, recorded from
+ *  PUSH_CODE_LOG_RX_DATA (0x88). A TXT_MSG payload opens with
+ *  `[dest_hash 1B][src_hash 1B]` in the clear — the first byte of each party's
+ *  public key — followed by `[MAC 2B][ciphertext]`. */
+export interface DmObservation {
+  recordedAt: number;
+  /** First byte of the recipient's public key. */
+  destHash: number;
+  /** First byte of the sender's public key. */
+  srcHash: number;
+  hashSize: number;
+  hashCount: number;
+  pathHex: string;
+  finalSnr: number;
+  /** Hash of the encrypted bytes after the two hash bytes. Identical across
+   *  multi-path receipts of the same packet. */
+  payloadFingerprint: string;
+}
+
+/** Side-channel buffer of recent TXT_MSG flood receptions. The DM sibling of
+ *  `MeshObservations`: the later RESP_CONTACT_MSG_RECV_V3 (0x10) consumes the
+ *  observations that match its sender, our own key and the hop count, and they
+ *  become the DM's `meta.paths`. Pure: no events/state deps. */
+export class DmObservations {
+  private readonly buf: DmObservation[] = [];
+
+  private evict(now: number): void {
+    while (this.buf.length > 0 && now - this.buf[0].recordedAt > TTL_MS) {
+      this.buf.shift();
+    }
+    while (this.buf.length > CAP) {
+      this.buf.shift();
+    }
+  }
+
+  record(obs: DmObservation): void {
+    this.evict(obs.recordedAt);
+    this.buf.push(obs);
+  }
+
+  /** Return (and remove) every observation from `srcHash` with `hashCount`
+   *  hops, addressed to `destHash` when one is given (null = our own key is not
+   *  known yet, so match on the sender alone). As with channel observations,
+   *  only the freshest `payloadFingerprint` cluster is returned. */
+  consumeMatching(srcHash: number, destHash: number | null, hashCount: number): DmObservation[] {
+    const now = Date.now();
+    this.evict(now);
+    const matches: DmObservation[] = [];
+    const keep: DmObservation[] = [];
+    for (const o of this.buf) {
+      if (o.srcHash === srcHash && o.hashCount === hashCount && (destHash == null || o.destHash === destHash)) {
+        matches.push(o);
+      } else {
+        keep.push(o);
+      }
+    }
+    if (matches.length === 0) return [];
+    matches.sort((a, b) => b.recordedAt - a.recordedAt);
+    const freshest = matches[0].payloadFingerprint;
+    const taken: DmObservation[] = [];
+    for (const o of matches) {
+      if (o.payloadFingerprint === freshest) taken.push(o);
+      else keep.push(o);
+    }
+    keep.sort((a, b) => a.recordedAt - b.recordedAt);
+    this.buf.length = 0;
+    this.buf.push(...keep);
+    return taken;
+  }
+
+  size(): number {
+    return this.buf.length;
+  }
+
+  clear(): void {
+    this.buf.length = 0;
+  }
+}

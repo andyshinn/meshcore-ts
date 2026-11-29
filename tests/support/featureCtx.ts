@@ -10,7 +10,7 @@ import { createPathDiagRuntime } from '../../src/features/pathDiagnostics';
 import { PendingChannelSends } from '../../src/features/pendingChannelSends';
 import { createAdminCorrRuntime } from '../../src/features/repeaterAdmin';
 import { createReplyOrderRuntime } from '../../src/features/replyOrder';
-import { MeshObservations } from '../../src/model/meshObservations';
+import { DmObservations, MeshObservations } from '../../src/model/meshObservations';
 import { SessionState } from '../../src/model/state/model';
 import type { Contact } from '../../src/model/types';
 import { MeshCoreEvents } from '../../src/ports/events';
@@ -68,6 +68,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     admin,
     rt: {
       meshObs: new MeshObservations(),
+      dmObs: new DmObservations(),
       pendingChannelSends: new PendingChannelSends(),
       deviceAdmin: createDeviceAdminRuntime(),
       drain: createDrainRuntime(),

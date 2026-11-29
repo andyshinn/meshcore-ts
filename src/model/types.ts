@@ -165,7 +165,15 @@ export interface MessagePath {
 }
 
 export interface MessageMeta {
+  /** Radio hop count: the number of repeaters that relayed the message, from
+   *  the firmware's path_len byte. Set on inbound DMs that arrived by flood
+   *  (0 = heard straight from the sender). Absent when the hop count is not
+   *  known — notably for a direct-routed arrival, see `direct`. */
   hops?: number;
+  /** `true` when an inbound DM arrived direct-routed (firmware path_len 0xFF).
+   *  A direct-routed packet consumes its path on the way, so the hop count is
+   *  not recoverable and `hops` is left off — this is NOT "zero hops". */
+  direct?: boolean;
   /** Per-message RSSI. **Nothing populates this yet.** The V3 message frames
    *  carry SNR but no RSSI — their bytes 2-3 are firmware `reserved1`/
    *  `reserved2`, hardcoded 0 (0.7.1 misread byte 2 as rssi; 0.7.2 reverted
@@ -175,7 +183,8 @@ export interface MessageMeta {
   rssi?: number;
   snr?: number;
   /** Decoded route(s) the message travelled, populated when a matching mesh
-   *  observation (PUSH_CODE_LOG_RX_DATA 0x88) preceded the channel-msg push. */
+   *  observation (PUSH_CODE_LOG_RX_DATA 0x88) preceded the channel-msg or
+   *  flood-routed contact-msg push. */
   paths?: MessagePath[];
   /** Number of distinct flood receptions merged into this Message row. Absent
    *  ⇒ treat as 1. Bumped on collision. */

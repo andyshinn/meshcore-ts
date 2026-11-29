@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
-import type { CliSendPhase, Contact, Message, MessageState } from '../model/types';
+import { buildPath } from '../model/paths';
+import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
@@ -493,7 +494,7 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     fromPublicKeyHex: contact.publicKeyHex,
     body: parsed.body,
     state: 'received',
-    meta: { snr: parsed.snrDb },
+    meta: contactMsgMeta(parsed, contact, ctx),
   };
   ctx.state.insertMessage(message);
   ctx.events.emit('messageUpserted', message);
@@ -502,6 +503,36 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
   // pulling until NO_MORE_MESSAGES.
   if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
+}
+
+/** Build an inbound DM's meta from the firmware path_len byte. The firmware
+ *  writes `isRouteDirect() ? 0xFF : path_len`: 0xFF for a direct-routed
+ *  arrival (its path was consumed in transit, so no hop count), otherwise the
+ *  packed flood path_len (bits 0..5 hop count, bits 6..7 hashSize-1). For a
+ *  flood arrival, the TXT_MSG observations teed from the preceding 0x88
+ *  RX-log pushes supply the actual route(s), the same way channel messages
+ *  get theirs. */
+function contactMsgMeta(parsed: ContactMsgV3, contact: Contact, ctx: FeatureContext): MessageMeta {
+  if (parsed.pathLen === 0xff) return { snr: parsed.snrDb, direct: true };
+  const hops = parsed.pathLen & 0x3f;
+  const srcHash = Number.parseInt(contact.publicKeyHex.slice(0, 2), 16);
+  const owner = ctx.state.getOwner();
+  const destHash = owner?.publicKeyHex ? Number.parseInt(owner.publicKeyHex.slice(0, 2), 16) : null;
+  const paths: MessagePath[] = [];
+  let snr = parsed.snrDb;
+  if (!Number.isNaN(srcHash)) {
+    const observations = ctx.rt.dmObs.consumeMatching(
+      srcHash,
+      destHash != null && !Number.isNaN(destHash) ? destHash : null,
+      hops,
+    );
+    const senderName = contact.name === `(${contact.publicKeyHex})` ? null : contact.name;
+    for (const obs of observations) {
+      paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name));
+    }
+    if (observations.length > 0) snr = observations[0].finalSnr;
+  }
+  return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
 }
 
 function handleSent(frame: Buffer, ctx: FeatureContext): void {

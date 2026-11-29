@@ -7,6 +7,24 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Inbound DMs carry their hop count.** `RESP_CONTACT_MSG_RECV_V3` reports
+  `path_len`, which the library decoded and then dropped. A DM that arrived by
+  flood now sets `meta.hops` to the number of relaying repeaters (`0` = heard
+  straight from the sender). A direct-routed arrival (firmware `path_len`
+  `0xFF`) sets the new `meta.direct: true` and leaves `hops` off, because the
+  path is consumed in transit and the hop count can't be recovered. `0xFF` does
+  not mean zero hops. ([#39](https://github.com/andyshinn/meshcore-ts/issues/39))
+
+- **Flood DMs get `meta.paths`, the same way channel messages do.** TXT_MSG
+  packets heard on `PUSH_CODE_LOG_RX_DATA` (0x88) are buffered by the clear
+  `dest_hash`/`src_hash` bytes and hop count. The DM that follows takes the
+  matching receptions as its route(s), and `meta.snr` takes the last hop's SNR.
+  The buffer is exported as `DmObservations`, next to `MeshObservations`.
+
 ## 0.9.0
 
 _Telemetry: the radio's own sensors, per-contact telemetry permissions, the
