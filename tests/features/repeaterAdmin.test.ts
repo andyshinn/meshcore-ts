@@ -941,14 +941,62 @@ describe('repeaterAdmin: late CLI replies after a timeout', () => {
     expect(ctx.rt.adminCorr.cliUnanswered.has(PREFIX)).toBe(false);
   });
 
-  it('resetAdmin clears the unanswered bookkeeping', async () => {
+  it('resetAdmin keeps the unanswered bookkeeping', async () => {
     const { ctx, state } = makeCtx();
     addContact(state);
     registerAdminHooks(ctx);
     await expect(repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 5 })).rejects.toThrow(/timed out/);
     expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
     resetAdmin(ctx, 'stopped');
-    expect(ctx.rt.adminCorr.cliUnanswered.size).toBe(0);
+    // The late reply can still arrive after a reconnect.
+    expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('guards the next command against the late reply of one cut off by a disconnect', async () => {
+    vi.useFakeTimers();
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    const unmatched: string[] = [];
+    events.on('cliUnmatched', (e) => unmatched.push(e.body));
+
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    const verDone = expect(ver).rejects.toThrow(/disconnected/);
+    await vi.advanceTimersByTimeAsync(0); // the write completes
+    resetAdmin(ctx, 'disconnected');
+    await verDone;
+    expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
+
+    // After the reconnect, `ver`'s reply lands just after the next command.
+    const getName = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(200);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.18'), ctx);
+    expect(unmatched).toEqual(['v1.18']);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(400);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'hill'), ctx);
+    await expect(getName).resolves.toBe('hill');
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a disconnect during a failing write leaves no guard behind', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    let failWrite: (err: Error) => void = () => {};
+    ctx.writeFrame = () =>
+      new Promise<void>((_resolve, reject) => {
+        failWrite = reject;
+      });
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    resetAdmin(ctx, 'disconnected');
+    await expect(ver).rejects.toThrow(/disconnected/);
+    expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
+    failWrite(new Error('transport closed'));
+    await Promise.resolve();
+    expect(ctx.rt.adminCorr.cliUnanswered.has(PREFIX)).toBe(false);
     resetDmState(ctx, 'cleanup');
   });
 });

@@ -13,7 +13,8 @@ carry behaviour changes.
 
 - **A late repeater CLI reply is no longer given to the next command.**
   Firmware CLI replies carry no request tag, so a reply arriving after its
-  command timed out, was aborted or was superseded used to resolve whichever
+  command timed out, was aborted, was superseded or was cut off by a
+  disconnect used to resolve whichever
   command was pending for that repeater next. Now, while an earlier command is
   unanswered, a reply arriving less than `Models.CLI_MIN_REPLY_MS` (600 ms,
   the firmware's own CLI reply delay) after the next command was written is

@@ -20,9 +20,10 @@ export const SELF_TELEMETRY_TIMEOUT_MS = 5_000;
  *  command. The repeater firmware holds every CLI reply back by
  *  `CLI_REPLY_DELAY_MILLIS` (600 ms) before transmitting it, and the command's
  *  own airtime and the reply's come on top. Room servers (1500 ms) and sensors
- *  (1000 ms) wait longer still, so 600 ms is the floor for every node type. After a CLI command to a repeater
- *  goes unanswered (timed out, aborted or superseded), a reply from that
- *  repeater arriving sooner than this after the next command was written must
- *  be the late answer to the old command, so `repeaterSendCli` drops it rather
- *  than resolving the new command with it. */
+ *  (1000 ms) wait longer still, so 600 ms is the floor for every node type.
+ *  After a CLI command to a repeater goes unanswered (timed out, aborted,
+ *  superseded or cut off by a disconnect), a reply from that repeater arriving
+ *  sooner than this after the next command was written must be the late answer
+ *  to the old command, so `repeaterSendCli` drops it rather than resolving the
+ *  new command with it. */
 export const CLI_MIN_REPLY_MS = 600;

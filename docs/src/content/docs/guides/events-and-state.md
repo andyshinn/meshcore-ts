@@ -132,7 +132,7 @@ session.events.on('cliUnmatched', ({ contactKey, body }) => {
 
 Firmware CLI replies carry no request tag, so a late answer can race the next
 command to the same repeater. After a command ends without its reply (timed
-out, cancelled or superseded), a reply from that repeater arriving less than
+out, cancelled, superseded or cut off by a disconnect), a reply from that repeater arriving less than
 `Models.CLI_MIN_REPLY_MS` (600 ms, the firmware's own reply delay) after the
 next command was sent is treated as the old command's late answer: it goes to
 `cliUnmatched` and the new command keeps waiting. A late reply slower than that

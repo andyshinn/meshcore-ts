@@ -81,8 +81,10 @@ interface PendingCli {
   resolve: (text: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
-  /** A newer command to the same repeater took the slot. */
-  supersede: () => void;
+  /** Give up on this command without its reply (superseded by a newer
+   *  command, or the session disconnected) and reject it with `err`. Its
+   *  reply may still come, so it is counted in cliUnanswered. */
+  abandon: (err: Error) => void;
   /** Date.now() before which a reply from this repeater cannot be the answer
    *  to this command (see CLI_MIN_REPLY_MS). Set only while an earlier command
    *  to the same repeater is still unanswered; 0 otherwise. */
@@ -98,10 +100,10 @@ export interface AdminCorrRuntime {
   meshRequestSlot: ((err: Error) => void) | null;
   pendingCli: Map<string, PendingCli>;
   /** Per sender prefix: how many reply-expecting CLI commands ended without
-   *  their reply (timed out, aborted, superseded) and whose late reply has not
-   *  turned up yet. Firmware CLI replies carry no request tag, so while this
-   *  is non-zero the next command's reply could be confused with a stale one;
-   *  repeaterSendCli guards against that. */
+   *  their reply (timed out, aborted, superseded, cut off by a disconnect) and
+   *  whose late reply has not turned up yet. Firmware CLI replies carry no
+   *  request tag, so while this is non-zero the next command's reply could be
+   *  confused with a stale one; repeaterSendCli guards against that. */
   cliUnanswered: Map<string, number>;
   pendingLocalStats: {
     /** The `kind` the reply must carry (the subtype asked for). */
@@ -267,12 +269,14 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
       entry.fail(new Error(reason));
     }
   }
+  // These commands may already be on the air. The radio stays on the mesh
+  // while the host link is down and queues what it hears, so their replies
+  // can still turn up after a reconnect: count them as unanswered, and keep
+  // the existing counts, so the next command to the repeater isn't handed one.
   for (const entry of corr.pendingCli.values()) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error(reason));
+    entry.abandon(new Error(reason));
   }
   corr.pendingCli.clear();
-  corr.cliUnanswered.clear();
   corr.meshRequestSlot = null;
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
@@ -835,11 +839,12 @@ export interface RepeaterCliOptions {
  *  supersedes the first. Callers that need queueing own it.
  *
  *  Firmware CLI replies carry no request tag. After a command to a repeater
- *  ends without its reply (timeout, abort, supersede), a reply from that
- *  repeater arriving less than {@link CLI_MIN_REPLY_MS} after the next command
- *  was written is taken to be the old command's late answer: it is emitted as
- *  `cliUnmatched` and the new command keeps waiting. A late reply that arrives
- *  later than that is still indistinguishable from a genuine one. */
+ *  ends without its reply (timeout, abort, supersede, disconnect), a reply
+ *  from that repeater arriving less than {@link CLI_MIN_REPLY_MS} after the
+ *  next command was written is taken to be the old command's late answer: it
+ *  is emitted as `cliUnmatched` and the new command keeps waiting. A late
+ *  reply that arrives later than that is still indistinguishable from a
+ *  genuine one. */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -930,7 +935,7 @@ export async function repeaterSendCli(
     if (existing) {
       // Its reply may still arrive; it counts itself in cliUnanswered before
       // we compute our guard below.
-      existing.supersede();
+      existing.abandon(new Error('superseded by newer CLI command'));
     }
     entry = {
       pubKeyPrefixHex: prefix,
@@ -942,9 +947,9 @@ export async function repeaterSendCli(
         cleanup();
         reject(err);
       },
-      supersede: () => {
+      abandon: (err) => {
         giveUp();
-        reject(new Error('superseded by newer CLI command'));
+        reject(err);
       },
       timer,
       // An earlier command's late reply can still land; one that arrives

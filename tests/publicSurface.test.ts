@@ -41,6 +41,7 @@ describe('public surface — top-level', () => {
     expect(pkg.Models.CLI_REPLY_TIMEOUT_MS).toBe(30_000);
     expect(pkg.Models.ADMIN_SENT_TIMEOUT_MS).toBe(5_000);
     expect(pkg.Models.ADMIN_REPLY_TIMEOUT_MS).toBe(20_000);
+    expect(pkg.Models.CLI_MIN_REPLY_MS).toBe(600);
   });
 
   it('registers the CLI event names', () => {
