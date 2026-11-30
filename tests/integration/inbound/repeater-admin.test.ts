@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Models } from '../../../src/index.js';
 import { deliver, flush, makeSession } from '../../support/harness';
 
@@ -85,6 +85,10 @@ function cliReply(prefixHex: string, body: string): Buffer {
 }
 
 describe('repeater administration', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('logs in (mesh mode) and records the admin session on PUSH_LOGIN_SUCCESS', async () => {
     const { session, transport } = makeSession();
     session.state.upsertContact(repeater());
@@ -231,6 +235,7 @@ describe('repeater administration', () => {
   });
 
   it('cancels an in-flight CLI command via AbortSignal', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { session, transport } = makeSession();
     session.state.upsertContact(repeater());
 
@@ -245,8 +250,34 @@ describe('repeater administration', () => {
     // and still gets its own reply routed to it.
     const next = session.repeaterSendCli(`c:${PK}`, 'time', { timeoutMs: 500 });
     await flush();
+    // The cancelled `ver` may still be answered, so a reply the instant `time`
+    // went out would be taken for that one. A real answer takes longer.
+    vi.setSystemTime(Date.now() + 1_000);
     deliver(transport, cliReply(PREFIX, '1700000000'));
     await expect(next).resolves.toBe('1700000000');
+  });
+
+  it('a reply arriving after its command timed out is not given to the next command (#55)', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+    const late: Array<{ body: string; stale?: boolean }> = [];
+    session.events.on('cliUnmatched', (e) => late.push({ body: e.body, stale: e.stale }));
+
+    const ver = session.repeaterSendCli(`c:${PK}`, 'ver');
+    const verSettled = expect(ver).rejects.toThrow('CLI command timed out after 30000ms');
+    await vi.advanceTimersByTimeAsync(30_000);
+    await verSettled;
+
+    await vi.advanceTimersByTimeAsync(10_300); // t = 40.3 s
+    const getName = session.repeaterSendCli(`c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(300); // t = 40.6 s: the late `ver` reply
+    deliver(transport, cliReply(PREFIX, 'LATE'));
+    await vi.advanceTimersByTimeAsync(300); // t = 40.9 s: the real answer
+    deliver(transport, cliReply(PREFIX, 'Repeater-1'));
+
+    await expect(getName).resolves.toBe('Repeater-1');
+    expect(late).toEqual([{ body: 'LATE', stale: true }]);
   });
 
   it('surfaces a late reply to a cancelled command on cliUnmatched, not the message store', async () => {

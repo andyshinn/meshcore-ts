@@ -481,4 +481,10 @@ export interface CliUnmatchedEvent {
   body: string;
   /** Wall-clock ms at which the reply was decoded. */
   receivedAt: number;
+  /** `true` when this is taken to be the late reply of an earlier command to
+   *  this contact that timed out, was aborted or was superseded. Such a reply
+   *  lands here even while a newer command is pending, if it arrived too soon
+   *  after that command was sent to be its answer (see
+   *  `RepeaterCliOptions.staleReplyGuardMs`). Absent otherwise. */
+  stale?: boolean;
 }

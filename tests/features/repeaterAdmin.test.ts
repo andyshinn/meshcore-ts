@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { directMessagesFeature, enqueueDmSend, failOldestDmSend, resetDmState } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
 import {
@@ -17,6 +17,7 @@ import {
   sendTelemetryReq,
 } from '../../src/features/repeaterAdmin';
 import type { SessionState } from '../../src/model/state/model';
+import { CLI_STALE_REPLY_GUARD_MS, CLI_STALE_REPLY_WINDOW_MS } from '../../src/model/timeouts';
 import type { Contact } from '../../src/model/types';
 import { PUSH, TXT_TYPE } from '../../src/protocol/codes';
 import { addContact as addFixtureContact, makeFeatureCtx as makeCtx, PK } from '../support/featureCtx';
@@ -59,6 +60,20 @@ function loginFailFrame(prefixHex: string): Buffer {
   Buffer.from(prefixHex, 'hex').copy(frame, 2);
   return frame;
 }
+
+// A reply can't land the instant its command is sent: the firmware waits
+// before transmitting it, then it crosses the air. While an abandoned
+// command's reply is owed, one that does land that fast is taken to be the
+// late reply (onCliReply), so tests that supersede or cancel a command move
+// the wall clock past that guard before delivering the newer command's
+// answer. Needs `vi.useFakeTimers({ toFake: ['Date'] })`.
+function pastStaleReplyGuard(): void {
+  vi.setSystemTime(Date.now() + 1_000);
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 // RESP_CONTACT_MSG_RECV_V3 with txt_type=CLI_DATA.
 function cliReplyFrame(senderPrefixHex: string, body: string): Buffer {
@@ -635,6 +650,7 @@ describe('repeaterAdmin: repeaterSendCli settles without unhandled rejections', 
   });
 
   it('a supersede landing while the write is in flight is not an unhandled rejection', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { ctx, state, writes } = makeCtx();
     addContact(state);
     registerAdminHooks(ctx);
@@ -644,6 +660,7 @@ describe('repeaterAdmin: repeaterSendCli settles without unhandled rejections', 
       const first = repeaterSendCli(ctx, `c:${PK}`, 'ver');
       const second = repeaterSendCli(ctx, `c:${PK}`, 'time'); // supersedes mid-write
       await expect(first).rejects.toThrow(/superseded/);
+      pastStaleReplyGuard();
       directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, '1700000000'), ctx);
       await expect(second).resolves.toBe('1700000000');
     });
@@ -670,6 +687,7 @@ describe('repeaterAdmin: repeaterSendCli settles without unhandled rejections', 
 
 describe('repeaterAdmin: repeaterSendCli supersede/identity race', () => {
   it("a superseded command's late write failure leaves the newer awaiter in place", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { ctx, state, writes } = makeCtx();
     addContact(state);
     registerAdminHooks(ctx);
@@ -701,6 +719,7 @@ describe('repeaterAdmin: repeaterSendCli supersede/identity race', () => {
     await flush();
     expect(ctx.rt.adminCorr.pendingCli.get(PREFIX)).toBe(secondEntry);
 
+    pastStaleReplyGuard();
     directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, '1700000000'), ctx);
     await expect(second).resolves.toBe('1700000000');
     resetDmState(ctx, 'cleanup');
@@ -846,5 +865,226 @@ describe('repeaterAdmin: repeaterSendCli expectReply:false', () => {
       ctx,
     );
     expect(seen.map((s) => s.state)).toEqual(['sent', 'ack']);
+  });
+});
+
+describe('repeaterAdmin: a late CLI reply is not given to the next command (#55)', () => {
+  // Firmware CLI replies carry no request tag; replies are matched to whatever
+  // command is pending for the sender. These tests drive the wall clock and
+  // the reply timers together.
+  function setup() {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const h = makeCtx();
+    addContact(h.state, { kind: 'repeater' });
+    registerAdminHooks(h.ctx);
+    const unmatched: Array<{ body: string; stale?: boolean }> = [];
+    h.events.on('cliUnmatched', (e) => unmatched.push({ body: e.body, stale: e.stale }));
+    const reply = (body: string): void => {
+      directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, body), h.ctx);
+    };
+    return { ...h, unmatched, reply };
+  }
+
+  /** Send `ver` and let it time out at the default 30 s. */
+  async function timeOutVer(ctx: FeatureContext): Promise<void> {
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    const settled = expect(ver).rejects.toThrow('CLI command timed out after 30000ms');
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settled;
+  }
+
+  it("the issue's timeline: the stale reply is diverted and the new command gets its real answer", async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    await timeOutVer(ctx); // t = 30.0 s
+    await vi.advanceTimersByTimeAsync(10_300); // t = 40.3 s
+    const getName = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    let resolved: string | undefined;
+    void getName.then((v) => {
+      resolved = v;
+    });
+
+    await vi.advanceTimersByTimeAsync(300); // t = 40.6 s: the late `ver` reply
+    reply('MeshCore v1.17.0');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolved).toBeUndefined();
+    expect(unmatched).toEqual([{ body: 'MeshCore v1.17.0', stale: true }]);
+
+    await vi.advanceTimersByTimeAsync(300); // t = 40.9 s: the real answer
+    reply('> Repeater-1');
+    await expect(getName).resolves.toBe('> Repeater-1');
+    expect(unmatched).toHaveLength(1);
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a late reply with nothing pending goes to cliUnmatched flagged stale and settles the debt', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    await timeOutVer(ctx);
+    await vi.advanceTimersByTimeAsync(10_000);
+    reply('MeshCore v1.17.0');
+    expect(unmatched).toEqual([{ body: 'MeshCore v1.17.0', stale: true }]);
+    expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+
+    // The debt is paid, so even an implausibly quick reply to the next command
+    // is its answer again.
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(50);
+    reply('> Repeater-1');
+    await expect(next).resolves.toBe('> Repeater-1');
+    expect(unmatched).toHaveLength(1);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a normal reply resolves its command, however quick, when nothing is owed', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    await vi.advanceTimersByTimeAsync(10);
+    reply('MeshCore v1.17.0');
+    await expect(ver).resolves.toBe('MeshCore v1.17.0');
+    expect(unmatched).toEqual([]);
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('back-to-back commands without a timeout are unaffected', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    for (const [cmd, answer] of [
+      ['ver', 'MeshCore v1.17.0'],
+      ['get name', '> Repeater-1'],
+      ['get radio', '> 910.525,62.5,7,5'],
+    ]) {
+      const p = repeaterSendCli(ctx, `c:${PK}`, cmd);
+      await vi.advanceTimersByTimeAsync(5);
+      reply(answer);
+      await expect(p).resolves.toBe(answer);
+    }
+    expect(unmatched).toEqual([]);
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a superseded command owes its reply too', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    const verSettled = expect(ver).rejects.toThrow(/superseded/);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const time = repeaterSendCli(ctx, `c:${PK}`, 'clock');
+    await verSettled;
+
+    await vi.advanceTimersByTimeAsync(200);
+    reply('MeshCore v1.17.0'); // `ver`'s answer
+    await vi.advanceTimersByTimeAsync(700);
+    reply('06:12 - 29/11/2026 UTC');
+    await expect(time).resolves.toBe('06:12 - 29/11/2026 UTC');
+    expect(unmatched).toEqual([{ body: 'MeshCore v1.17.0', stale: true }]);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('an aborted command owes its reply too', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    const ac = new AbortController();
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver', { signal: ac.signal });
+    ac.abort(new Error('cancelled'));
+    await expect(ver).rejects.toThrow('cancelled');
+
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(100);
+    reply('MeshCore v1.17.0');
+    await vi.advanceTimersByTimeAsync(600);
+    reply('> Repeater-1');
+    await expect(next).resolves.toBe('> Repeater-1');
+    expect(unmatched).toEqual([{ body: 'MeshCore v1.17.0', stale: true }]);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('past the guard a reply is taken as the answer; if it was the late one, the real answer is flagged stale', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    await timeOutVer(ctx);
+    const getName = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    // 500 ms is the repeater default: a reply this late could be either.
+    await vi.advanceTimersByTimeAsync(500);
+    reply('MeshCore v1.17.0');
+    await expect(getName).resolves.toBe('MeshCore v1.17.0');
+    await vi.advanceTimersByTimeAsync(400);
+    reply('> Repeater-1');
+    expect(unmatched).toEqual([{ body: '> Repeater-1', stale: true }]);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('staleReplyGuardMs widens the guard, and 0 turns it off', async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    await timeOutVer(ctx);
+    const wide = repeaterSendCli(ctx, `c:${PK}`, 'get name', { staleReplyGuardMs: 5_000 });
+    await vi.advanceTimersByTimeAsync(3_000);
+    reply('MeshCore v1.17.0');
+    await vi.advanceTimersByTimeAsync(3_000);
+    reply('> Repeater-1');
+    await expect(wide).resolves.toBe('> Repeater-1');
+    expect(unmatched).toEqual([{ body: 'MeshCore v1.17.0', stale: true }]);
+
+    await timeOutVer(ctx);
+    const off = repeaterSendCli(ctx, `c:${PK}`, 'get name', { staleReplyGuardMs: 0 });
+    await vi.advanceTimersByTimeAsync(10);
+    reply('MeshCore v1.17.0');
+    await expect(off).resolves.toBe('MeshCore v1.17.0');
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('the guard follows the contact kind (a room server answers sooner)', async () => {
+    const { ctx, state, unmatched, reply } = setup();
+    addContact(state, { kind: 'room' });
+
+    await timeOutVer(ctx);
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(CLI_STALE_REPLY_GUARD_MS.room);
+    reply('> Room-1');
+    await expect(next).resolves.toBe('> Room-1');
+    expect(unmatched).toEqual([]);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it(`stops expecting a late reply ${CLI_STALE_REPLY_WINDOW_MS / 1000}s after the command was abandoned`, async () => {
+    const { ctx, unmatched, reply } = setup();
+
+    await timeOutVer(ctx);
+    await vi.advanceTimersByTimeAsync(CLI_STALE_REPLY_WINDOW_MS);
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await vi.advanceTimersByTimeAsync(10);
+    reply('> Repeater-1');
+    await expect(next).resolves.toBe('> Repeater-1');
+    expect(unmatched).toEqual([]);
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a disconnect forgets owed replies', async () => {
+    const { ctx } = setup();
+
+    await timeOutVer(ctx);
+    expect(ctx.rt.adminCorr.staleCli.get(PREFIX)?.owed).toBe(1);
+    resetAdmin(ctx, 'disconnected');
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a fire-and-forget send owes nothing', async () => {
+    const { ctx } = setup();
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'reboot', { expectReply: false, timeoutMs: 100 });
+    const settled = expect(p).rejects.toThrow(/not confirmed/);
+    await vi.advanceTimersByTimeAsync(100);
+    await settled;
+    expect(ctx.rt.adminCorr.staleCli.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
   });
 });

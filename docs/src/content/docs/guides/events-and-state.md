@@ -173,6 +173,36 @@ command can go out immediately. It does **not** recall a command already on the
 air: the repeater may still run it and answer, and that late answer arrives on
 `cliUnmatched`.
 
+### Late replies and the next command
+
+A CLI reply carries no request tag, so the library can only match it to
+whichever command is pending for that repeater. The late answer to a command
+that timed out, was aborted or was superseded could therefore land while the
+*next* command is waiting, and be taken as its answer.
+
+To prevent that, the library remembers for `Models.CLI_STALE_REPLY_WINDOW_MS`
+(60 s) that such a reply is still owed. While it is, a reply that arrives
+sooner after the next command was sent than that command could possibly have
+been answered is treated as the late one. It goes to `cliUnmatched` with
+`stale: true` and the newer command keeps waiting for its own answer. The
+threshold is `Models.CLI_STALE_REPLY_GUARD_MS` for the contact's kind (500 ms
+for a repeater), just under the delay the firmware waits before it replies, so
+a genuine answer is never mistaken for a late one. A reply arriving with
+nothing pending while one is owed is also flagged `stale: true`.
+
+Past that threshold the two can't be told apart, and a reply is taken as the
+pending command's answer. On a slow multi-hop path, where a late reply can
+trail a retry by seconds, widen the guard for the retry:
+
+```ts
+await session.repeaterSendCli(key, 'ver', { staleReplyGuardMs: 5_000 });
+```
+
+A genuine answer that arrives inside a widened guard is diverted to
+`cliUnmatched` too, and the command times out. `staleReplyGuardMs: 0` turns
+the guard off. The guard only acts while a late reply is owed: commands that
+don't follow a timeout, abort or supersede are never affected.
+
 ## What the session can do
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,
