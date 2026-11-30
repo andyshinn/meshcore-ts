@@ -5,9 +5,28 @@ import type { Message, MessagePath } from '../model/types';
 import { CMD, RESP } from '../protocol/codes';
 import * as channels from './channels';
 import * as drain from './drain';
-import type { Feature, FeatureContext } from './feature';
+import type { AckResult, Feature, FeatureContext } from './feature';
+import { describeErrCode } from './repeaterAdmin';
 
 // ---- Encoder -----------------------------------------------------------
+
+/** Firmware MAX_TEXT_LEN (10 × CIPHER_BLOCK_SIZE): the cap on a GRP_TXT body,
+ *  which BaseChatMesh::sendGroupMessage fills with "<node name>: <text>". Text
+ *  past the cap is silently truncated by the radio, so callers check first. */
+export const MAX_CHANNEL_TEXT_BYTES = 160;
+
+/** Firmware MAX_FRAME_SIZE: a companion frame longer than this is discarded. */
+const MAX_FRAME_SIZE = 176;
+// [0x03][flags][chan_idx][ts 4B] ahead of the text.
+const SEND_CHANNEL_TEXT_HEADER = 7;
+
+/** UTF-8 bytes of `text` the radio can carry on a channel when the sender's
+ *  node name is `senderName` (the firmware prepends "<name>: " to the body). */
+export function channelTextBudget(senderName: string | null | undefined): number {
+  // An empty name still gets the ": " separator; only an unknown one adds nothing.
+  const prefix = senderName == null ? 0 : Buffer.byteLength(`${senderName}: `, 'utf8');
+  return Math.max(0, Math.min(MAX_CHANNEL_TEXT_BYTES - prefix, MAX_FRAME_SIZE - SEND_CHANNEL_TEXT_HEADER));
+}
 
 // CMD_SEND_CHAN_TXT_MSG payload (per src/main/bridge/drain.ts):
 //   [0x03][flags 1B][chan_idx 1B][ts 4B LE][text UTF-8...]
@@ -127,7 +146,24 @@ function splitSenderPrefix(body: string): { senderName: string | null; cleanBody
 
 // ---- Send --------------------------------------------------------------
 
-/** Returns ok on transport-level write success. When ok, `channelHash` is
+/** Result of {@link sendChannelText}. On failure `errorCode` carries the
+ *  firmware's RESP_ERR byte (absent for a bare one-byte RESP_ERR) and
+ *  `timedOut` marks a command the radio never answered. `channelHash` is set
+ *  only when ok; `timestampUnix` is set whenever a frame was written, ok or
+ *  not, so a timed-out send (which may still have gone on air) can be
+ *  identified. */
+export interface SendChannelTextResult {
+  ok: boolean;
+  error?: string;
+  errorCode?: number;
+  timedOut?: boolean;
+  channelHash?: number;
+  timestampUnix?: number;
+}
+
+/** Resolves ok once the radio answers RESP_OK (packet queued for TX). A
+ *  RESP_ERR, no answer before the request timeout, a write failure, or text
+ *  too long for one packet resolves `ok: false`. When ok, `channelHash` is
  *  the byte the firmware tags GRP_TXT packets with on this channel and
  *  `timestampUnix` is the timestamp written into the packet — the caller uses
  *  both to register a pending-send entry so subsequent
@@ -141,7 +177,7 @@ export async function sendChannelText(
   ctx: FeatureContext,
   channelKey: string,
   text: string,
-): Promise<{ ok: boolean; error?: string; channelHash?: number; timestampUnix?: number }> {
+): Promise<SendChannelTextResult> {
   // Prefer the slot map, then fall back to the persisted list. The slot map is
   // seeded from persisted state at start (rebuildIndexes) and kept up to date
   // by CHANNEL_INFO frames and markChannelPresent/Absent, so it is the best
@@ -165,22 +201,54 @@ export async function sendChannelText(
     }
   }
 
+  // Refuse up front what the radio would truncate (or drop as an oversize
+  // frame) rather than report a send of text that never goes out whole.
+  const budget = channelTextBudget(ctx.state.getOwner()?.name);
+  const textBytes = Buffer.byteLength(text, 'utf8');
+  if (textBytes > budget) {
+    return { ok: false, error: `channel text is ${textBytes} bytes, max ${budget}` };
+  }
+
   // Pinned here rather than left to the encoder's default so the exact value
   // that goes on the air is the one we hand back to the caller.
   const timestampUnix = Math.floor(Date.now() / 1000);
   const frame = encodeSendChannelText({ channelIdx: idx, text, timestampUnix });
+  let ack: AckResult;
   try {
-    // The radio answers RESP_OK (or RESP_ERR NOT_FOUND for a bad slot). The
-    // sink consumes it so it can't settle another command's ack; the call
-    // still resolves on the write, so relays can be registered at once.
-    await ctx.writeAckSink(frame, (ack) => {
-      if (!ack.ok && !ack.timedOut) ctx.log.warn(`channel send on slot ${idx} rejected by radio`);
+    // The radio answers RESP_OK once the packet is queued, or RESP_ERR
+    // (NOT_FOUND for a bad slot). The sink holds the command's slot in the ack
+    // FIFO so the answer can't settle another command's waiter; we wait for
+    // it so a rejected or lost send isn't reported as sent. RESP_OK arrives
+    // well before any relay is heard, so registering afterwards loses nothing.
+    let deliver!: (ack: AckResult) => void;
+    const answered = new Promise<AckResult>((resolve) => {
+      deliver = resolve;
     });
-    const channelHash = channelHashOf(channel) ?? undefined;
-    return { ok: true, channelHash, timestampUnix };
+    await ctx.writeAckSink(frame, (a) => deliver(a));
+    ack = await answered;
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
+  if (ack.timedOut) {
+    ctx.log.warn(`channel send on slot ${idx} got no answer from radio`);
+    return { ok: false, timedOut: true, error: 'radio did not answer the channel send', timestampUnix };
+  }
+  if (ack.closed) {
+    // The session settles in-flight acks this way when the link drops: the
+    // radio never answered, so don't report it as a rejection.
+    return { ok: false, error: 'connection closed before the radio answered the channel send', timestampUnix };
+  }
+  if (!ack.ok) {
+    ctx.log.warn(`channel send on slot ${idx} rejected by radio: ${describeErrCode(ack.errorCode)}`);
+    return {
+      ok: false,
+      errorCode: ack.errorCode,
+      error: `channel send rejected by radio: ${describeErrCode(ack.errorCode)}`,
+      timestampUnix,
+    };
+  }
+  const channelHash = channelHashOf(channel) ?? undefined;
+  return { ok: true, channelHash, timestampUnix };
 }
 
 // ---- Inbound feature ---------------------------------------------------

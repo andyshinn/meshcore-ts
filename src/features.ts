@@ -1,9 +1,12 @@
 // Feature framework contracts + the bounded set of feature types that appear in
-// MeshCoreSession's public method signatures (the `Features` namespace).
+// MeshCoreSession's public method signatures (the `Features` namespace), plus
+// the few helpers callers need to use those methods well (channel text budget).
 // Internal wiring (FeatureRegistry, encoders, runtime stores) stays internal.
 
 export type { AdminMode } from './features/adminSessions';
 export type { AutoAddFlagsInput } from './features/autoAdd';
+export type { SendChannelTextResult } from './features/channelMessages';
+export { channelTextBudget, MAX_CHANNEL_TEXT_BYTES } from './features/channelMessages';
 export type { AckResult, ContactsSyncSignal, Feature, FeatureContext } from './features/feature';
 export type { DefaultFloodScope, FloodScopeInput } from './features/floodScope';
 export type { RepeatFreqRange } from './features/misc';

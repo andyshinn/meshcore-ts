@@ -24,6 +24,9 @@ export interface AckResult {
   errorCode?: number;
   /** True when no answer arrived before the waiter's timeout. */
   timedOut?: boolean;
+  /** True when the session settled the waiter because the link dropped
+   *  before the radio answered. */
+  closed?: boolean;
   /** Set when a typed reply answered the command in place of RESP_OK/ERR
    *  (see writeExpectingReply, and request's `orDisabled`). */
   answeredBy?: number;

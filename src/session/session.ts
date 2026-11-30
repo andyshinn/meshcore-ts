@@ -833,7 +833,7 @@ export class MeshCoreSession {
     // Resolve any in-flight acks as failures rather than leaving callers hung.
     for (const p of this.pendingAcks.splice(0)) {
       clearTimeout(p.timer);
-      p.resolve({ ok: false });
+      p.resolve({ ok: false, closed: true });
     }
     // Any DM still awaiting RESP_SENT will never get one — fail them so the
     // UI doesn't leave 'sending' spinners forever.
@@ -1216,16 +1216,16 @@ export class MeshCoreSession {
 
   // ---- Messaging ---------------------------------------------------------
 
-  /** Returns ok on transport-level write success. When ok, `channelHash` is
-   *  the byte the firmware tags GRP_TXT packets with on this channel and
-   *  `timestampUnix` is the timestamp encrypted into the outgoing packet.
+  /** Returns ok once the radio answers RESP_OK (packet queued for TX). A
+   *  RESP_ERR (`errorCode`), no answer (`timedOut`), a write failure, or text
+   *  longer than the firmware's per-packet limit resolves `ok: false`. When
+   *  ok, `channelHash` is the byte the firmware tags GRP_TXT packets with on
+   *  this channel and `timestampUnix` is the timestamp encrypted into the
+   *  outgoing packet.
    *  Pass both to `registerChannelSend` so subsequent PUSH_CODE_LOG_RX_DATA
    *  observations can be attributed back to this message (repeater relays we
    *  hear over the air). */
-  async sendChannelText(
-    channelKey: string,
-    text: string,
-  ): Promise<{ ok: boolean; error?: string; channelHash?: number; timestampUnix?: number }> {
+  async sendChannelText(channelKey: string, text: string): Promise<channelMessages.SendChannelTextResult> {
     return channelMessages.sendChannelText(this.ctx, channelKey, text);
   }
 

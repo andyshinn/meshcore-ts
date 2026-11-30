@@ -1,14 +1,19 @@
 // tests/namespaces/features.test.ts
-// NOTE: a *value* import (not `import type`), so the module resolves at runtime —
-// that is what makes the red state below fire. The barrel is type-only, so the
-// runtime namespace object is empty; the per-type checks are enforced by `tsc`
+// NOTE: a *value* import (not `import type`), so the module resolves at runtime.
+// The barrel is mostly types; the per-type checks are enforced by `tsc`
 // (Step 5), since each `Features.X` reference errors if X is not exported.
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import * as Features from '../../src/features';
 
 describe('Features namespace barrel', () => {
-  it('loads as a (type-only → empty) namespace object', () => {
+  it('loads as a namespace object', () => {
     expect(Features).toBeTypeOf('object');
+  });
+
+  it('exposes only the channel text budget helpers as values', () => {
+    expect(Object.keys(Features).sort()).toEqual(['MAX_CHANNEL_TEXT_BYTES', 'channelTextBudget']);
+    expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
+    expect(Features.channelTextBudget).toBeTypeOf('function');
   });
 
   it('exposes the bounded public feature types (enforced by tsc)', () => {
@@ -27,5 +32,6 @@ describe('Features namespace barrel', () => {
     expectTypeOf<Features.RepeatFreqRange>().not.toBeNever();
     expectTypeOf<Features.AdvertPath>().not.toBeNever();
     expectTypeOf<Features.DiscoveredPath>().not.toBeNever();
+    expectTypeOf<Features.SendChannelTextResult>().not.toBeNever();
   });
 });

@@ -61,7 +61,10 @@ describe('MeshCoreSession command surface', () => {
     it('writes the 0x03 channel-text frame for a known channel and returns ok', async () => {
       session.state.setChannels([channel]);
 
-      const result = await session.sendChannelText('ch:Outbound', 'hi there');
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.receive(RESP_OK);
+      const result = await p;
 
       expect(result.ok).toBe(true);
       expect(transport.sent).toHaveLength(1);
@@ -86,6 +89,97 @@ describe('MeshCoreSession command surface', () => {
       expect(result.ok).toBe(false);
       expect(result.error).toMatch(/no slot index/i);
       expect(transport.sent).toHaveLength(0);
+    });
+
+    it('resolves ok: false with the error code when the radio replies RESP_ERR', async () => {
+      session.state.setChannels([channel]);
+
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.receive(Uint8Array.from([0x01, 0x02])); // RESP_ERR ERR_CODE_NOT_FOUND
+      const result = await p;
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe(0x02);
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toMatch(/rejected by radio/i);
+      expect(result.channelHash).toBeUndefined();
+    });
+
+    it('reports a bare one-byte RESP_ERR as a rejection, not a lost connection', async () => {
+      session.state.setChannels([channel]);
+
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.receive(Uint8Array.from([0x01])); // RESP_ERR with no error byte
+      const result = await p;
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBeUndefined();
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toMatch(/rejected by radio/i);
+      expect(result.error).not.toMatch(/connection closed/i);
+    });
+
+    it('resolves ok: false with timedOut when the radio never answers', async () => {
+      vi.useFakeTimers();
+      try {
+        session.state.setChannels([channel]);
+
+        const p = session.sendChannelText('ch:Outbound', 'hi there');
+        await vi.advanceTimersByTimeAsync(6_000);
+        const result = await p;
+
+        expect(transport.sent).toHaveLength(1);
+        expect(result.ok).toBe(false);
+        expect(result.timedOut).toBe(true);
+        expect(result.channelHash).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('resolves ok: false as a lost connection, not a rejection, on disconnect mid-send', async () => {
+      session.state.setChannels([channel]);
+
+      const p = session.sendChannelText('ch:Outbound', 'hi there');
+      await Promise.resolve();
+      transport.setState('idle');
+      const result = await p;
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBeUndefined();
+      expect(result.timedOut).toBeUndefined();
+      expect(result.error).toMatch(/connection closed/i);
+      expect(result.error).not.toMatch(/rejected/i);
+    });
+
+    it('refuses text the radio would truncate, without writing a frame', async () => {
+      session.state.setChannels([channel]);
+
+      // No owner known: the full 160-byte MAX_TEXT_LEN budget applies.
+      const result = await session.sendChannelText('ch:Outbound', 'x'.repeat(161));
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/161 bytes, max 160/);
+      expect(transport.sent).toHaveLength(0);
+    });
+
+    it('counts the "<name>: " prefix and multi-byte UTF-8 against the budget', async () => {
+      session.state.setChannels([channel]);
+      session.state.setOwner({ name: 'Node', publicKeyHex: 'ab'.repeat(32), publicKeyShort: 'abab' });
+
+      // "Node: " is 6 bytes, leaving 154; each '€' is 3 bytes in UTF-8.
+      const tooLong = await session.sendChannelText('ch:Outbound', '€'.repeat(52)); // 156 bytes
+      expect(tooLong.ok).toBe(false);
+      expect(tooLong.error).toMatch(/156 bytes, max 154/);
+      expect(transport.sent).toHaveLength(0);
+
+      const p = session.sendChannelText('ch:Outbound', '€'.repeat(51)); // 153 bytes
+      await Promise.resolve();
+      transport.receive(RESP_OK);
+      expect((await p).ok).toBe(true);
+      expect(transport.sent).toHaveLength(1);
     });
   });
 

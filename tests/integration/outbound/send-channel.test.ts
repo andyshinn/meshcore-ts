@@ -3,7 +3,16 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { MeshCoreSession, Transports } from '../../../src/index.js';
 import { channelHashOf } from '../../../src/model/paths.js';
 import type { Channel } from '../../../src/model/types.js';
-import { makeSession } from '../../support/harness.js';
+import { deliver, flush, makeSession } from '../../support/harness.js';
+
+/** Send, then answer RESP_OK as the radio does once the packet is queued
+ *  (sendChannelText waits for that answer). */
+async function sendAcked(session: MeshCoreSession, transport: Transports.Loopback, key: string, text: string) {
+  const p = session.sendChannelText(key, text);
+  await flush();
+  deliver(transport, Uint8Array.from([0x00]));
+  return p;
+}
 
 const channel: Channel = {
   key: 'ch:Outbound',
@@ -18,7 +27,10 @@ describe('outbound channel send', () => {
     const { session, transport } = makeSession();
     session.state.setChannels([channel]);
 
-    const result = await session.sendChannelText('ch:Outbound', 'hi there');
+    const p = session.sendChannelText('ch:Outbound', 'hi there');
+    await Promise.resolve();
+    transport.receive(Uint8Array.from([0x00])); // RESP_OK
+    const result = await p;
     expect(result.ok).toBe(true);
 
     expect(transport.sent).toHaveLength(1);
@@ -60,7 +72,7 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     expect(session.state.getChannels().map((c) => c.key)).toEqual(['ch:Public', 'ch:#ops']);
     expect(emitted.at(-1)?.map((c) => c.key)).toContain('ch:#ops');
 
-    const result = await session.sendChannelText('ch:#ops', 'hi');
+    const result = await sendAcked(session, transport, 'ch:#ops', 'hi');
     expect(result.ok).toBe(true);
     expect(transport.sent).toHaveLength(1);
     expect(Buffer.from(transport.sent[0])[2]).toBe(1);
@@ -73,7 +85,7 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     session.markChannelPresent(ops);
     session.state.setChannels([{ ...ops, idx: 7 }]);
 
-    const result = await session.sendChannelText('ch:#ops', 'hi');
+    const result = await sendAcked(session, transport, 'ch:#ops', 'hi');
     expect(result.ok).toBe(true);
     expect(Buffer.from(transport.sent[0])[2]).toBe(1);
   });
@@ -130,7 +142,7 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
     relaunched.start();
     onTestFinished(() => relaunched.stop());
 
-    const toOps = await relaunched.sendChannelText('ch:#ops', 'hi');
+    const toOps = await sendAcked(relaunched, transport, 'ch:#ops', 'hi');
     expect(toOps.ok).toBe(true);
     expect(Buffer.from(transport.sent[0])[2]).toBe(1);
     const toNew = await relaunched.sendChannelText('ch:#new', 'hi');
@@ -139,13 +151,13 @@ describe('outbound channel send: channel added mid-session (#36)', () => {
   });
 
   it('keeps a persisted secret when markChannelPresent omits it', async () => {
-    const { session } = makeSession();
+    const { session, transport } = makeSession();
     session.state.setChannels([ops]);
 
     session.markChannelPresent({ key: 'ch:#ops', name: '#ops', kind: 'hashtag', idx: 1 });
 
     expect(session.state.getChannels()).toEqual([ops]);
-    const result = await session.sendChannelText('ch:#ops', 'hi');
+    const result = await sendAcked(session, transport, 'ch:#ops', 'hi');
     expect(result.ok).toBe(true);
     expect(result.channelHash).toBe(channelHashOf(ops));
   });
