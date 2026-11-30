@@ -4,6 +4,7 @@ import { ProtocolError } from '../model/errors';
 import {
   ADMIN_REPLY_TIMEOUT_MS,
   ADMIN_SENT_TIMEOUT_MS,
+  CLI_MIN_REPLY_MS,
   CLI_REPLY_TIMEOUT_MS,
   SELF_TELEMETRY_TIMEOUT_MS,
 } from '../model/timeouts';
@@ -80,6 +81,12 @@ interface PendingCli {
   resolve: (text: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** A newer command to the same repeater took the slot. */
+  supersede: () => void;
+  /** Date.now() before which a reply from this repeater cannot be the answer
+   *  to this command (see CLI_MIN_REPLY_MS). Set only while an earlier command
+   *  to the same repeater is still unanswered; 0 otherwise. */
+  staleUntil: number;
 }
 
 /** Per-session admin-correlation state (was the module-level adminSentQueue /
@@ -90,6 +97,12 @@ export interface AdminCorrRuntime {
    *  See claimMeshRequestSlot. */
   meshRequestSlot: ((err: Error) => void) | null;
   pendingCli: Map<string, PendingCli>;
+  /** Per sender prefix: how many reply-expecting CLI commands ended without
+   *  their reply (timed out, aborted, superseded) and whose late reply has not
+   *  turned up yet. Firmware CLI replies carry no request tag, so while this
+   *  is non-zero the next command's reply could be confused with a stale one;
+   *  repeaterSendCli guards against that. */
+  cliUnanswered: Map<string, number>;
   pendingLocalStats: {
     /** The `kind` the reply must carry (the subtype asked for). */
     kind: LocalStats['kind'];
@@ -100,7 +113,13 @@ export interface AdminCorrRuntime {
 }
 
 export function createAdminCorrRuntime(): AdminCorrRuntime {
-  return { adminSentQueue: [], meshRequestSlot: null, pendingCli: new Map(), pendingLocalStats: null };
+  return {
+    adminSentQueue: [],
+    meshRequestSlot: null,
+    pendingCli: new Map(),
+    cliUnanswered: new Map(),
+    pendingLocalStats: null,
+  };
 }
 
 /** Register the directMessages admin-intercept hooks against this session's
@@ -117,14 +136,48 @@ export function registerAdminHooks(ctx: FeatureContext): void {
       head.onSent(sent);
     },
     onCliReply: (prefix, body) => {
-      const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
-      if (!pending) return false;
+      const corr = ctx.rt.adminCorr;
+      const pending = corr.pendingCli.get(prefix);
+      if (!pending) {
+        // Most likely the late answer to a command that already gave up.
+        consumeUnanswered(corr, prefix);
+        return false;
+      }
+      if (Date.now() < pending.staleUntil) {
+        // Too soon to be this command's answer: the repeater holds every CLI
+        // reply back by ~600 ms, so this is the late reply to an earlier
+        // command that timed out / was cancelled. Leave the awaiter armed and
+        // let directMessages surface the frame as `cliUnmatched`.
+        consumeUnanswered(corr, prefix);
+        ctx.log.debug(`dropping stale cli reply from=${prefix} body=${JSON.stringify(body.slice(0, 60))}`);
+        return false;
+      }
       clearTimeout(pending.timer);
       ctx.rt.adminCorr.pendingCli.delete(prefix);
       pending.resolve(body);
       return true;
     },
   });
+}
+
+function consumeUnanswered(corr: AdminCorrRuntime, prefix: string): void {
+  const n = corr.cliUnanswered.get(prefix) ?? 0;
+  if (n <= 1) corr.cliUnanswered.delete(prefix);
+  else corr.cliUnanswered.set(prefix, n - 1);
+}
+
+function markUnanswered(corr: AdminCorrRuntime, prefix: string): void {
+  corr.cliUnanswered.set(prefix, (corr.cliUnanswered.get(prefix) ?? 0) + 1);
+}
+
+/** Take back a markUnanswered for a command that turned out never to have
+ *  left (its write failed). If nothing else is outstanding, the live command
+ *  no longer needs its stale-reply guard. */
+function unmarkUnanswered(corr: AdminCorrRuntime, prefix: string): void {
+  consumeUnanswered(corr, prefix);
+  if (corr.cliUnanswered.has(prefix)) return;
+  const live = corr.pendingCli.get(prefix);
+  if (live) live.staleUntil = 0;
 }
 
 /** The radio tracks ONE outstanding mesh request: every login, binary, anon,
@@ -219,6 +272,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
     entry.reject(new Error(reason));
   }
   corr.pendingCli.clear();
+  corr.cliUnanswered.clear();
   corr.meshRequestSlot = null;
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
@@ -778,7 +832,14 @@ export interface RepeaterCliOptions {
  *  feature routes it back here (onCliReply) by sender prefix.
  *
  *  Only one CLI command may be outstanding per repeater — a second call
- *  supersedes the first. Callers that need queueing own it. */
+ *  supersedes the first. Callers that need queueing own it.
+ *
+ *  Firmware CLI replies carry no request tag. After a command to a repeater
+ *  ends without its reply (timeout, abort, supersede), a reply from that
+ *  repeater arriving less than {@link CLI_MIN_REPLY_MS} after the next command
+ *  was written is taken to be the old command's late answer: it is emitted as
+ *  `cliUnmatched` and the new command keeps waiting. A late reply that arrives
+ *  later than that is still indistinguishable from a genuine one. */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -800,10 +861,16 @@ export async function repeaterSendCli(
   let cleanup = (): void => {};
   let failWait = (_err: Error): void => {};
   let onSendState = (_state: CliSendPhase, _reason?: string): void => {};
+  // Whether the command may have reached the repeater. Assumed until the
+  // transport write fails, in which case nothing went out and no late reply
+  // can follow.
+  let written = true;
+  // This command was counted in cliUnanswered (see giveUp).
+  let marked = false;
   const wait = new Promise<string>((resolve, reject) => {
     let entry: PendingCli | undefined;
     const timer = setTimeout(() => {
-      cleanup();
+      giveUp();
       reject(
         new Error(
           expectReply ? `CLI command timed out after ${timeoutMs}ms` : `CLI send was not confirmed after ${timeoutMs}ms`,
@@ -811,8 +878,19 @@ export async function repeaterSendCli(
       );
     }, timeoutMs);
     const onAbort = (): void => {
-      cleanup();
+      giveUp();
       reject(signal?.reason);
+    };
+    // The command may be on the air and its reply may still come. Remember
+    // that, so the next command to this repeater isn't handed that reply.
+    // Not after a failed write, which never reached the mesh; a write that
+    // fails later takes the mark back (see the writeFrame catch below).
+    const giveUp = (): void => {
+      if (entry && pendingCli.get(prefix) === entry && written && !marked) {
+        markUnanswered(ctx.rt.adminCorr, prefix);
+        marked = true;
+      }
+      cleanup();
     };
     // Drop our awaiter and timers. Deliberately does NOT touch the DM send
     // FIFO: a RESP_SENT may still be in flight and must find its entry, or the
@@ -850,8 +928,9 @@ export async function repeaterSendCli(
 
     const existing = pendingCli.get(prefix);
     if (existing) {
-      clearTimeout(existing.timer);
-      existing.reject(new Error('superseded by newer CLI command'));
+      // Its reply may still arrive; it counts itself in cliUnanswered before
+      // we compute our guard below.
+      existing.supersede();
     }
     entry = {
       pubKeyPrefixHex: prefix,
@@ -863,7 +942,14 @@ export async function repeaterSendCli(
         cleanup();
         reject(err);
       },
+      supersede: () => {
+        giveUp();
+        reject(new Error('superseded by newer CLI command'));
+      },
       timer,
+      // An earlier command's late reply can still land; one that arrives
+      // before a genuine answer could is that stale reply, not ours.
+      staleUntil: ctx.rt.adminCorr.cliUnanswered.has(prefix) ? Date.now() + CLI_MIN_REPLY_MS : 0,
     };
     pendingCli.set(prefix, entry);
   });
@@ -894,6 +980,13 @@ export async function repeaterSendCli(
     // The radio won't reply with RESP_SENT, so pop the entry to keep the FIFO
     // aligned, and settle `wait` with the write error.
     directMessages.dequeueDmSend(ctx, syntheticId);
+    written = false;
+    // Superseded or cancelled while the write was in flight: it was counted as
+    // possibly answering late, but it never went out.
+    if (marked) {
+      marked = false;
+      unmarkUnanswered(ctx.rt.adminCorr, prefix);
+    }
     failWait(err as Error);
   });
   return wait;

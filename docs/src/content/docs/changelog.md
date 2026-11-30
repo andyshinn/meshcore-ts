@@ -7,6 +7,19 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **A late repeater CLI reply is no longer given to the next command.**
+  Firmware CLI replies carry no request tag, so a reply arriving after its
+  command timed out, was aborted or was superseded used to resolve whichever
+  command was pending for that repeater next. Now, while an earlier command is
+  unanswered, a reply arriving less than `Models.CLI_MIN_REPLY_MS` (600 ms,
+  the firmware's own CLI reply delay) after the next command was written is
+  dropped to `cliUnmatched` and the new command keeps waiting.
+  ([#55](https://github.com/andyshinn/meshcore-ts/issues/55))
+
 ## 0.10.0
 
 _Messaging correctness: channel sends report what the radio actually did,

@@ -15,3 +15,13 @@ export const ADMIN_REPLY_TIMEOUT_MS = 20_000;
 /** Default wait for the radio's own telemetry (`requestSelfTelemetry`). The
  *  radio answers at once, without touching the air. */
 export const SELF_TELEMETRY_TIMEOUT_MS = 5_000;
+
+/** Shortest time a genuine CLI reply can take to arrive after we write the
+ *  command. The repeater firmware holds every CLI reply back by
+ *  `CLI_REPLY_DELAY_MILLIS` (600 ms) before transmitting it, and the command's
+ *  own airtime and the reply's come on top. After a CLI command to a repeater
+ *  goes unanswered (timed out, aborted or superseded), a reply from that
+ *  repeater arriving sooner than this after the next command was written must
+ *  be the late answer to the old command, so `repeaterSendCli` drops it rather
+ *  than resolving the new command with it. */
+export const CLI_MIN_REPLY_MS = 600;

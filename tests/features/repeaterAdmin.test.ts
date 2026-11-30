@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { directMessagesFeature, enqueueDmSend, failOldestDmSend, resetDmState } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
 import {
@@ -644,7 +644,12 @@ describe('repeaterAdmin: repeaterSendCli settles without unhandled rejections', 
       const first = repeaterSendCli(ctx, `c:${PK}`, 'ver');
       const second = repeaterSendCli(ctx, `c:${PK}`, 'time'); // supersedes mid-write
       await expect(first).rejects.toThrow(/superseded/);
+      // `ver` may still answer late, so a reply only counts as `time`'s once a
+      // genuine one could have arrived (CLI_MIN_REPLY_MS).
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 600);
       directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, '1700000000'), ctx);
+      vi.useRealTimers();
       await expect(second).resolves.toBe('1700000000');
     });
 
@@ -846,5 +851,104 @@ describe('repeaterAdmin: repeaterSendCli expectReply:false', () => {
       ctx,
     );
     expect(seen.map((s) => s.state)).toEqual(['sent', 'ack']);
+  });
+});
+
+// Issue #55: firmware CLI replies carry no request tag, so a reply that lands
+// after its command timed out must not be handed to the next command.
+describe('repeaterAdmin: late CLI replies after a timeout', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("drops a stale reply that beats the next command's real one", async () => {
+    vi.useFakeTimers();
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    const unmatched: string[] = [];
+    events.on('cliUnmatched', (e) => unmatched.push(e.body));
+
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    const verDone = expect(ver).rejects.toThrow(/timed out after 30000ms/);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await verDone;
+    expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(10_300);
+    const getName = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    // The late `ver` reply lands 300 ms later — sooner than any real answer.
+    await vi.advanceTimersByTimeAsync(300);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'LATE'), ctx);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+    expect(unmatched).toEqual(['LATE']);
+    expect(ctx.rt.adminCorr.cliUnanswered.has(PREFIX)).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(300);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, '-> > hill'), ctx);
+    await expect(getName).resolves.toBe('-> > hill');
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a late reply with nothing pending clears the guard for the next command', async () => {
+    vi.useFakeTimers();
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const ver = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 1_000 });
+    const verDone = expect(ver).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await verDone;
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'LATE'), ctx);
+    expect(ctx.rt.adminCorr.cliUnanswered.has(PREFIX)).toBe(false);
+
+    // No guard any more: an immediate reply is accepted.
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'hill'), ctx);
+    await expect(next).resolves.toBe('hill');
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('guards the command that superseded an unanswered one', async () => {
+    vi.useFakeTimers();
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const first = repeaterSendCli(ctx, `c:${PK}`, 'ver');
+    const firstDone = expect(first).rejects.toThrow(/superseded/);
+    const second = repeaterSendCli(ctx, `c:${PK}`, 'get name');
+    await firstDone;
+    // The first command's reply arriving right away is not the second's.
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.18'), ctx);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(600);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'hill'), ctx);
+    await expect(second).resolves.toBe('hill');
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('a failed write leaves no guard behind', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    ctx.writeFrame = async () => {
+      throw new Error('transport down');
+    };
+    await expect(repeaterSendCli(ctx, `c:${PK}`, 'ver')).rejects.toThrow(/transport down/);
+    expect(ctx.rt.adminCorr.cliUnanswered.has(PREFIX)).toBe(false);
+  });
+
+  it('resetAdmin clears the unanswered bookkeeping', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    await expect(repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 5 })).rejects.toThrow(/timed out/);
+    expect(ctx.rt.adminCorr.cliUnanswered.get(PREFIX)).toBe(1);
+    resetAdmin(ctx, 'stopped');
+    expect(ctx.rt.adminCorr.cliUnanswered.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
   });
 });

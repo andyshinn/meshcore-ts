@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Models } from '../../../src/index.js';
+import { CLI_MIN_REPLY_MS } from '../../../src/model/timeouts';
 import { deliver, flush, makeSession } from '../../support/harness';
 
 const PK = 'aa'.repeat(32);
@@ -242,11 +243,47 @@ describe('repeater administration', () => {
     await expect(p).rejects.toBe(reason);
 
     // A cancel does not poison the session: a follow-up command still registers
-    // and still gets its own reply routed to it.
+    // and still gets its own reply routed to it — once a genuine reply could
+    // have arrived (the cancelled `ver` may still answer late; see #55).
     const next = session.repeaterSendCli(`c:${PK}`, 'time', { timeoutMs: 500 });
     await flush();
-    deliver(transport, cliReply(PREFIX, '1700000000'));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + CLI_MIN_REPLY_MS);
+      deliver(transport, cliReply(PREFIX, '1700000000'));
+    } finally {
+      vi.useRealTimers();
+    }
     await expect(next).resolves.toBe('1700000000');
+  });
+
+  it("does not hand a cancelled command's late reply to the next command (#55)", async () => {
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+    const late: string[] = [];
+    session.events.on('cliUnmatched', (e) => late.push(e.body));
+
+    const ac = new AbortController();
+    const ver = session.repeaterSendCli(`c:${PK}`, 'ver', { signal: ac.signal });
+    await flush();
+    ac.abort(new Error('cancelled'));
+    await expect(ver).rejects.toThrow(/cancelled/);
+
+    const next = session.repeaterSendCli(`c:${PK}`, 'get name', { timeoutMs: 500 });
+    await flush();
+    // The stale `ver` answer lands before any genuine reply could.
+    deliver(transport, cliReply(PREFIX, 'v1.18'));
+    await flush();
+    expect(late).toEqual(['v1.18']);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + CLI_MIN_REPLY_MS);
+      deliver(transport, cliReply(PREFIX, 'hill'));
+    } finally {
+      vi.useRealTimers();
+    }
+    await expect(next).resolves.toBe('hill');
   });
 
   it('surfaces a late reply to a cancelled command on cliUnmatched, not the message store', async () => {
