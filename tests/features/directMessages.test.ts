@@ -12,8 +12,10 @@ import {
   enqueueCliSend,
   enqueueDmSend,
   failOldestDmSend,
+  MAX_DM_TEXT_BYTES,
   resetDmState,
   sendDmText,
+  sendDmTextWithRetry,
   setAdminHooks,
 } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
@@ -193,6 +195,41 @@ describe('directMessages: sendDmText (FIFO enqueue + write)', () => {
     };
     const r = await sendDmText(ctx, `c:${PK}`, 'hi', 'm1');
     expect(r.ok).toBe(false);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('refuses text over the 160-byte budget without writing or enqueuing', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    const r = await sendDmText(ctx, `c:${PK}`, 'x'.repeat(300), 'm1');
+    expect(r).toEqual({ ok: false, error: 'direct message text is 300 bytes, max 160' });
+    expect(writes).toHaveLength(0);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('measures the budget in UTF-8 bytes, not characters', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    // Each '€' is 3 bytes: 54 of them is 162 bytes, 53 is 159.
+    const tooLong = await sendDmText(ctx, `c:${PK}`, '€'.repeat(54), 'm1');
+    expect(tooLong.ok).toBe(false);
+    expect(tooLong.error).toMatch(/162 bytes, max 160/);
+    expect(writes).toHaveLength(0);
+
+    expect((await sendDmText(ctx, `c:${PK}`, '€'.repeat(53), 'm2')).ok).toBe(true);
+    expect((await sendDmText(ctx, `c:${PK}`, 'x'.repeat(MAX_DM_TEXT_BYTES), 'm3')).ok).toBe(true);
+    expect(writes).toHaveLength(2);
+    resetDmState(ctx, 'cleanup');
+  });
+});
+
+describe('directMessages: sendDmTextWithRetry oversize text', () => {
+  it('fails immediately without writing any attempt or resetting the path', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    const r = await sendDmTextWithRetry(ctx, `c:${PK}`, 'x'.repeat(161), 'm1');
+    expect(r).toEqual({ ok: false, error: 'direct message text is 161 bytes, max 160' });
+    expect(writes).toHaveLength(0);
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
   });
 });

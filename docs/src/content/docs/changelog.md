@@ -7,6 +7,18 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **Oversize direct messages are refused up front.** `sendDmText` and
+  `sendDmTextWithRetry` now measure the text's UTF-8 byte length against the
+  firmware's 160-byte DM cap and resolve `ok: false` (`direct message text is
+  300 bytes, max 160`) before writing anything, matching `sendChannelText`.
+  Before, an oversize DM reported ok, never went on air, and sat in `sending`
+  until the ACK wait gave up. The cap is exported as
+  `Features.MAX_DM_TEXT_BYTES`. ([#56](https://github.com/andyshinn/meshcore-ts/issues/56))
+
 ## 0.10.0
 
 _Messaging correctness: channel sends report what the radio actually did,

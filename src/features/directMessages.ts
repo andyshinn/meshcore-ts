@@ -77,6 +77,19 @@ export function createDmRuntime(): DmRuntime {
 
 // ---- Encoder -----------------------------------------------------------
 
+/** Firmware MAX_TEXT_LEN (10 × CIPHER_BLOCK_SIZE): the UTF-8 byte cap on a
+ *  DM body. The firmware adds no prefix to a DM, so the whole cap is the
+ *  caller's. (The companion frame cap, MAX_FRAME_SIZE 176 less the 13-byte
+ *  CMD_SEND_TXT_MSG header, is 163, so this is the tighter limit.) */
+export const MAX_DM_TEXT_BYTES = 160;
+
+/** Error text for a DM body over {@link MAX_DM_TEXT_BYTES}, or undefined when
+ *  it fits. */
+function dmTextTooLong(text: string): string | undefined {
+  const textBytes = Buffer.byteLength(text, 'utf8');
+  return textBytes > MAX_DM_TEXT_BYTES ? `direct message text is ${textBytes} bytes, max ${MAX_DM_TEXT_BYTES}` : undefined;
+}
+
 // CMD_SEND_TXT_MSG payload (firmware: companion_radio/MyMesh.cpp):
 //   [0x02][txt_type 1B][attempt 1B][ts 4B LE][dest pubkey prefix 6B][text UTF-8...]
 // The firmware looks the recipient up by the first 6 bytes of their public key
@@ -266,7 +279,9 @@ export function dequeueDmSend(ctx: FeatureContext, id: string): void {
 
 /** Send a DM to a contact. Returns ok on transport-level write success; the
  *  message state machine continues asynchronously: RESP_SENT flips 'sending'
- *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. */
+ *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
+ *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes is refused (`ok: false`) before
+ *  anything is written. */
 export async function sendDmText(
   ctx: FeatureContext,
   contactKey: string,
@@ -279,6 +294,10 @@ export async function sendDmText(
   if (!contact.publicKeyHex || contact.publicKeyHex.length < 12) {
     return { ok: false, error: `contact ${contactKey} has no usable public key` };
   }
+  // The firmware drops an oversize frame without answering (or refuses the
+  // body), so the send would sit in 'sending' until the ACK wait gave up.
+  const tooLong = dmTextTooLong(text);
+  if (tooLong) return { ok: false, error: tooLong };
 
   const frame = encodeSendDmText({
     destPublicKeyHex: contact.publicKeyHex,
@@ -302,7 +321,9 @@ export async function sendDmText(
  *  then 2 more after a CMD_RESET_PATH so the radio floods. If no path is
  *  known: 3 flood attempts straight away. When a flood attempt succeeds and
  *  the radio (via the next advert) hands us a different out_path, emit a
- *  `pathLearned` event so the renderer can prompt-or-toast. */
+ *  `pathLearned` event so the renderer can prompt-or-toast. Text over
+ *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes is refused up front, like
+ *  {@link sendDmText}. */
 export async function sendDmTextWithRetry(
   ctx: FeatureContext,
   contactKey: string,
@@ -314,6 +335,10 @@ export async function sendDmTextWithRetry(
   if (!initial.publicKeyHex || initial.publicKeyHex.length < 64) {
     return { ok: false, error: `contact ${contactKey} has no full 32B public key` };
   }
+  // Checked here too so an oversize text fails once, immediately, instead of
+  // burning every attempt (and a path reset) on a send that can't go out.
+  const tooLong = dmTextTooLong(text);
+  if (tooLong) return { ok: false, error: tooLong };
   const initialPathHex = initial.outPathHex ?? '';
   const initialManual = initial.pathManual === true;
   const hadPath = initialPathHex.length > 0;
