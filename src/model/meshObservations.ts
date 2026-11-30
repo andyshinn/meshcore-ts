@@ -60,32 +60,67 @@ export class MeshObservations {
   }
 
   /** Return (and remove) every observation matching `channelHash` and
-   *  `hashCount`. When multiple distinct messages match (different
-   *  `payloadFingerprint`), only the freshest fingerprint's group is returned —
-   *  that's the cluster that most likely produced the channel msg the caller
-   *  just received. */
-  consumeMatching(channelHash: number, hashCount: number): MeshObservation[] {
+   *  `hashCount` that belongs to ONE packet (one `payloadFingerprint`).
+   *
+   *  Without `accept`, the freshest fingerprint's group is returned — a guess
+   *  at the cluster that produced the channel msg the caller just received.
+   *  It is wrong whenever two messages on one channel with the same hop count
+   *  were both heard before the sync: the radio's offline queue is FIFO, so
+   *  the older message is drained first and gets the newer one's group.
+   *
+   *  With `accept`, each candidate group is offered (freshest first, one
+   *  representative observation per group) and the first group it accepts is
+   *  returned; when it accepts none, nothing is removed and `[]` is returned.
+   *  Callers holding the channel secret pass a predicate that decrypts the
+   *  representative and compares it with the delivered message. */
+  consumeMatching(
+    channelHash: number,
+    hashCount: number,
+    accept?: (representative: MeshObservation) => boolean,
+  ): MeshObservation[] {
     const now = Date.now();
     this.evict(now);
-    const matches: MeshObservation[] = [];
+    const matches = this.buf.filter((o) => o.channelHash === channelHash && o.hashCount === hashCount);
+    if (matches.length === 0) return [];
+    matches.sort((a, b) => b.recordedAt - a.recordedAt);
+    let chosen: string | null = null;
+    if (!accept) {
+      chosen = matches[0].payloadFingerprint;
+    } else {
+      const tried = new Set<string>();
+      for (const o of matches) {
+        if (tried.has(o.payloadFingerprint)) continue;
+        tried.add(o.payloadFingerprint);
+        if (accept(o)) {
+          chosen = o.payloadFingerprint;
+          break;
+        }
+      }
+      if (chosen === null) return [];
+    }
+    // Freshest first; everything else stays in arrival order.
+    const taken = matches.filter((o) => o.payloadFingerprint === chosen);
+    const takenSet = new Set(taken);
+    const keep = this.buf.filter((o) => !takenSet.has(o));
+    this.buf.length = 0;
+    this.buf.push(...keep);
+    return taken;
+  }
+
+  /** Return (and remove) every observation of one packet — same `channelHash`
+   *  and `payloadFingerprint` — regardless of hop count. `consumeMatching`
+   *  keys on the hop count the firmware reported, so copies of the same flood
+   *  that arrived over a route of a different length before the sync would
+   *  otherwise be stranded here. */
+  consumeByFingerprint(channelHash: number, payloadFingerprint: string): MeshObservation[] {
+    this.evict(Date.now());
+    const taken: MeshObservation[] = [];
     const keep: MeshObservation[] = [];
     for (const o of this.buf) {
-      if (o.channelHash === channelHash && o.hashCount === hashCount) {
-        matches.push(o);
-      } else {
-        keep.push(o);
-      }
-    }
-    if (matches.length === 0) return [];
-    // Pick the freshest fingerprint cluster (multiple GRP_TXT msgs on the same
-    // channel with the same hop count is rare but possible inside the window).
-    matches.sort((a, b) => b.recordedAt - a.recordedAt);
-    const freshest = matches[0].payloadFingerprint;
-    const taken: MeshObservation[] = [];
-    for (const o of matches) {
-      if (o.payloadFingerprint === freshest) taken.push(o);
+      if (o.channelHash === channelHash && o.payloadFingerprint === payloadFingerprint) taken.push(o);
       else keep.push(o);
     }
+    if (taken.length === 0) return [];
     this.buf.length = 0;
     this.buf.push(...keep);
     return taken;

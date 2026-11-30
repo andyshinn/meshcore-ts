@@ -367,6 +367,7 @@ export class MeshCoreSession {
     // otherwise the first relay heard after a restart is credited to whatever
     // stale entry is still sitting in the buffer.
     this.rt.pendingChannelSends.clear();
+    this.rt.recentInboundChannelMsgs.clear();
     this.rt.meshObs.clear();
     this.rt.dmObs.clear();
     this.stopLivenessPoll();
@@ -626,11 +627,17 @@ export class MeshCoreSession {
             // timestamp, which identifies *which* of our sends was relayed.
             encryptedHex: encrypted.toString('hex'),
           };
-          this.rt.meshObs.record(observation);
-          // If this observation is a repeater relaying one of our recent
-          // outgoing channel sends, attribute it back to that message — the
-          // helper broadcasts messagePathHeard with the message id and path.
-          this.rt.pendingChannelSends.attributeObservation(observation, this.state, this.events);
+          // A late copy of an inbound channel message we already delivered
+          // (typically a longer route arriving after the sync) is merged into
+          // that message. It must not also sit in meshObs, where a later
+          // RESP_CHANNEL_MSG_RECV for another message could claim it.
+          if (!this.rt.recentInboundChannelMsgs.attributeObservation(observation, this.state, this.events)) {
+            this.rt.meshObs.record(observation);
+            // If this observation is a repeater relaying one of our recent
+            // outgoing channel sends, attribute it back to that message — the
+            // helper broadcasts messagePathHeard with the message id and path.
+            this.rt.pendingChannelSends.attributeObservation(observation, this.state, this.events);
+          }
         } else if (
           mesh &&
           mesh.payloadType === PAYLOAD_TYPE.TXT_MSG &&
@@ -810,11 +817,12 @@ export class MeshCoreSession {
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
     resetDrain(this.ctx);
-    // Likewise for the two RX-side correlation buffers. Anything we sent
+    // Likewise for the four RX-side correlation buffers. Anything we sent
     // before the link dropped will never be matched to a relay now, and
     // leaving the entries behind lets them claim the first 0x88 frame heard
     // after the reconnect.
     this.rt.pendingChannelSends.clear();
+    this.rt.recentInboundChannelMsgs.clear();
     this.rt.meshObs.clear();
     this.rt.dmObs.clear();
     channels.clearPresence(this.ctx);

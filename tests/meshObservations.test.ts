@@ -80,6 +80,31 @@ describe('MeshObservations.record / consumeMatching', () => {
     expect(leftover.map((o) => o.payloadFingerprint)).toEqual(['fp-old']);
   });
 
+  it('with accept, returns the first accepted group and keeps the rest', () => {
+    const store = new MeshObservations();
+    store.record(obs({ recordedAt: NOW - 2000, payloadFingerprint: 'fp-old', pathHex: 'old1' }));
+    store.record(obs({ recordedAt: NOW - 1000, payloadFingerprint: 'fp-new', pathHex: 'new1' }));
+    store.record(obs({ recordedAt: NOW, payloadFingerprint: 'fp-new', pathHex: 'new2' }));
+
+    const offered: string[] = [];
+    const taken = store.consumeMatching(0x42, 2, (o) => {
+      offered.push(o.payloadFingerprint);
+      return o.payloadFingerprint === 'fp-old';
+    });
+    // One representative per group, freshest first.
+    expect(offered).toEqual(['fp-new', 'fp-old']);
+    expect(taken.map((o) => o.pathHex)).toEqual(['old1']);
+    expect(store.size()).toBe(2);
+  });
+
+  it('with accept, removes nothing when no group is accepted', () => {
+    const store = new MeshObservations();
+    store.record(obs({ payloadFingerprint: 'fp-a' }));
+    store.record(obs({ payloadFingerprint: 'fp-b' }));
+    expect(store.consumeMatching(0x42, 2, () => false)).toEqual([]);
+    expect(store.size()).toBe(2);
+  });
+
   it('evicts observations older than the 60s TTL on record', () => {
     const store = new MeshObservations();
     store.record(obs({ recordedAt: NOW }));

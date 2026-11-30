@@ -54,12 +54,11 @@
 // `attributeObservation` (rather than imported as singletons) to keep this
 // module free of import cycles.
 
-import { Buffer } from 'node:buffer';
 import type { MeshObservation } from '../model/meshObservations';
-import { buildPath, channelHashOf } from '../model/paths';
+import { buildPath } from '../model/paths';
 import type { SessionState } from '../model/state/model';
 import type { MeshCoreEvents } from '../ports/events';
-import { decryptGrpTxt } from '../protocol/channelCrypto';
+import { decryptObservation, secretsForChannelHash } from './channelSecrets';
 
 /** How long a send whose relay we have already heard keeps accepting further
  *  hops of that same packet. Flood rebroadcasts trickle in over a long tail,
@@ -132,15 +131,10 @@ export class PendingChannelSends {
     const secrets = typeof channelSecrets === 'string' ? [channelSecrets] : (channelSecrets ?? []);
     let pool = candidates;
     if (secrets.length > 0 && obs.encryptedHex) {
-      const encrypted = Buffer.from(obs.encryptedHex, 'hex');
       // First secret whose MAC verifies identifies the channel. Trying only one
       // would drop our own relay whenever a different configured channel
       // happened to be checked first.
-      let plain = null;
-      for (const secret of secrets) {
-        plain = decryptGrpTxt(secret, encrypted);
-        if (plain) break;
-      }
+      const plain = decryptObservation(obs, secrets);
       // No secret verified: this packet is not on any channel we can read, just
       // a colliding channel-hash byte. It must not claim an entry, and — just
       // as importantly — must not poison one by locking a stranger's ciphertext
@@ -216,19 +210,4 @@ export class PendingChannelSends {
   clear(): void {
     this.pending.length = 0;
   }
-}
-
-/** Secrets of every known channel whose hash byte is `channelHash`.
- *
- *  Returns all of them, not the first: the hash is a single byte, so two
- *  configured channels collide on it roughly once in 256 (about a 38% chance
- *  that some pair does, across a full 16 slots). Returning only the first would
- *  hand the match a secret whose MAC cannot verify and silently drop a relay of
- *  our own send on the other channel. The MAC picks the right one. */
-function secretsForChannelHash(state: SessionState, channelHash: number): string[] {
-  const secrets: string[] = [];
-  for (const channel of state.getChannels()) {
-    if (channel.secretHex && channelHashOf(channel) === channelHash) secrets.push(channel.secretHex);
-  }
-  return secrets;
 }

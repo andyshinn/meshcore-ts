@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { buildPath, channelHashOf } from '../model/paths';
 import type { Message, MessagePath } from '../model/types';
 import { CMD, RESP } from '../protocol/codes';
+import { decryptObservation } from './channelSecrets';
 import * as channels from './channels';
 import * as drain from './drain';
 import type { AckResult, Feature, FeatureContext } from './feature';
@@ -272,18 +273,36 @@ export const channelMessagesFeature: Feature = {
     // "direct, no flood" — no per-hop bytes to fetch.
     const paths: MessagePath[] = [];
     let finalSnr = parsed.snrDb;
+    const channelHashByte = channelHashOf(channel);
+    let fingerprint: string | null = null;
     if (parsed.pathLen !== 0xff) {
       const hashCount = parsed.pathLen & 0x3f;
-      const channelHashByte = channelHashOf(channel);
-      if (channelHashByte != null) {
-        const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount);
-        for (const obs of observations) {
-          paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, parsed.senderName, owner?.name));
+      // channelHashOf is derived from the secret, so a hash implies a secret.
+      const secret = channel.secretHex;
+      if (channelHashByte != null && secret) {
+        // Several messages on this channel with this hop count can be buffered
+        // at once (the radio's offline queue is FIFO, so the freshest group is
+        // usually NOT the message being drained). Take only the group whose
+        // plaintext is provably this message; when none is, attach no paths
+        // and leave the observations for their own sync.
+        const observations = ctx.rt.meshObs.consumeMatching(channelHashByte, hashCount, (obs) => {
+          const plain = decryptObservation(obs, [secret]);
+          return plain !== null && plain.timestampUnix === parsed.timestampUnix && plain.body === parsed.body;
+        });
+        if (observations.length > 0) {
+          fingerprint = observations[0].payloadFingerprint;
+          // Copies of the same packet over a route of a different length that
+          // also landed before the sync share the fingerprint but not the hop
+          // count — pull them in too rather than stranding them in the buffer.
+          const siblings = ctx.rt.meshObs.consumeByFingerprint(channelHashByte, fingerprint);
+          for (const obs of [...observations, ...siblings]) {
+            paths.push(buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, parsed.senderName, owner?.name));
+          }
+          // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
+          // the one the firmware quoted in 0x11 — they're the same value when the
+          // observation arrived from the same hop, and the mesh one is fresher.
+          finalSnr = observations[0].finalSnr;
         }
-        // Prefer the SNR our radio measured on the LoRa frame (mesh side) over
-        // the one the firmware quoted in 0x11 — they're the same value when the
-        // observation arrived from the same hop, and the mesh one is fresher.
-        if (observations.length > 0) finalSnr = observations[0].finalSnr;
       }
     }
 
@@ -307,6 +326,20 @@ export const channelMessagesFeature: Feature = {
       },
     };
     ctx.state.upsertMessage(message);
+    // Remember the delivery so a copy that arrives later over a longer route
+    // (its 0x88 frame lands after this handler ran) is still merged in.
+    if (channelHashByte != null) {
+      ctx.rt.recentInboundChannelMsgs.register({
+        messageId: id,
+        channelKey: channel.key,
+        channelHash: channelHashByte,
+        senderName: parsed.senderName,
+        timestampUnix: parsed.timestampUnix,
+        body: parsed.body,
+        deliveredAt: Date.now(),
+        fingerprint,
+      });
+    }
     ctx.events.emit('messageUpserted', message);
     ctx.events.emit('messages', channel.key, ctx.state.getMessagesForKey(channel.key));
     ctx.log.debug(

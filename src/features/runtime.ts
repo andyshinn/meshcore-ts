@@ -6,6 +6,7 @@ import { createDmRuntime, type DmRuntime } from './directMessages';
 import { createDrainRuntime, type DrainRuntime } from './drain';
 import { createPathDiagRuntime, type PathDiagRuntime } from './pathDiagnostics';
 import { PendingChannelSends } from './pendingChannelSends';
+import { RecentInboundChannelMessages } from './recentInboundChannelMessages';
 import { type AdminCorrRuntime, createAdminCorrRuntime } from './repeaterAdmin';
 import { createReplyOrderRuntime, type ReplyOrderRuntime } from './replyOrder';
 
@@ -14,6 +15,7 @@ export interface SessionRuntime {
   meshObs: MeshObservations;
   dmObs: DmObservations;
   pendingChannelSends: PendingChannelSends;
+  recentInboundChannelMsgs: RecentInboundChannelMessages;
   deviceAdmin: DeviceAdminRuntime;
   drain: DrainRuntime;
   channels: ChannelsRuntime;
@@ -31,6 +33,7 @@ export function createSessionRuntime(): SessionRuntime {
     meshObs: new MeshObservations(),
     dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),
+    recentInboundChannelMsgs: new RecentInboundChannelMessages(),
     deviceAdmin: createDeviceAdminRuntime(),
     drain: createDrainRuntime(),
     channels: createChannelsRuntime(),
