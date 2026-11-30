@@ -5,9 +5,11 @@ import {
   ADMIN_REPLY_TIMEOUT_MS,
   ADMIN_SENT_TIMEOUT_MS,
   CLI_REPLY_TIMEOUT_MS,
+  CLI_STALE_REPLY_GUARD_MS,
+  CLI_STALE_REPLY_WINDOW_MS,
   SELF_TELEMETRY_TIMEOUT_MS,
 } from '../model/timeouts';
-import type { CliSendPhase, Contact } from '../model/types';
+import type { CliSendPhase, Contact, ContactKind } from '../model/types';
 import { ANON_REQ_TYPE, ERR_CODE, PUSH, REQ_TYPE, RESP, STATS_TYPE, TXT_TYPE } from '../protocol/codes';
 import {
   type AclEntry,
@@ -80,6 +82,24 @@ interface PendingCli {
   resolve: (text: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** Wall-clock ms at which the command was written. */
+  sentAt: number;
+  /** While a stale reply is owed (see StaleCliReplies), a reply arriving
+   *  sooner than this after `sentAt` is taken to be that stale reply. */
+  guardMs: number;
+}
+
+// Firmware CLI replies carry no request tag: a reply is matched to whatever
+// command is pending for its sender. So a command abandoned before its reply
+// arrived (timed out, aborted, superseded) leaves that reply in flight, and
+// when it lands it would answer the NEXT command to that repeater. We note the
+// debt here, keyed like pendingCli, and use it to tell the late reply from the
+// real one (see onCliReply).
+interface StaleCliReplies {
+  /** Abandoned commands whose reply hasn't been seen yet. */
+  owed: number;
+  /** Wall-clock ms after which we stop expecting them. */
+  expiresAt: number;
 }
 
 /** Per-session admin-correlation state (was the module-level adminSentQueue /
@@ -90,6 +110,8 @@ export interface AdminCorrRuntime {
    *  See claimMeshRequestSlot. */
   meshRequestSlot: ((err: Error) => void) | null;
   pendingCli: Map<string, PendingCli>;
+  /** Late CLI replies still owed, by 6B sender prefix hex. */
+  staleCli: Map<string, StaleCliReplies>;
   pendingLocalStats: {
     /** The `kind` the reply must carry (the subtype asked for). */
     kind: LocalStats['kind'];
@@ -100,7 +122,40 @@ export interface AdminCorrRuntime {
 }
 
 export function createAdminCorrRuntime(): AdminCorrRuntime {
-  return { adminSentQueue: [], meshRequestSlot: null, pendingCli: new Map(), pendingLocalStats: null };
+  return {
+    adminSentQueue: [],
+    meshRequestSlot: null,
+    pendingCli: new Map(),
+    staleCli: new Map(),
+    pendingLocalStats: null,
+  };
+}
+
+/** Record that an abandoned reply-expecting CLI command's answer may still
+ *  arrive from `prefix`. */
+function noteStaleCliReplyOwed(ctx: FeatureContext, prefix: string): void {
+  const corr = ctx.rt.adminCorr;
+  const now = Date.now();
+  const live = liveStaleCli(ctx, prefix, now);
+  corr.staleCli.set(prefix, { owed: (live?.owed ?? 0) + 1, expiresAt: now + CLI_STALE_REPLY_WINDOW_MS });
+}
+
+/** The unexpired stale-reply debt for `prefix`, dropping an expired one. */
+function liveStaleCli(ctx: FeatureContext, prefix: string, now: number): StaleCliReplies | undefined {
+  const corr = ctx.rt.adminCorr;
+  const entry = corr.staleCli.get(prefix);
+  if (!entry) return undefined;
+  if (now >= entry.expiresAt) {
+    corr.staleCli.delete(prefix);
+    return undefined;
+  }
+  return entry;
+}
+
+/** Settle one owed stale reply for `prefix`. */
+function payStaleCliReply(ctx: FeatureContext, prefix: string, entry: StaleCliReplies): void {
+  entry.owed -= 1;
+  if (entry.owed <= 0) ctx.rt.adminCorr.staleCli.delete(prefix);
 }
 
 /** Register the directMessages admin-intercept hooks against this session's
@@ -118,6 +173,24 @@ export function registerAdminHooks(ctx: FeatureContext): void {
     },
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
+      const now = Date.now();
+      const stale = liveStaleCli(ctx, prefix, now);
+      if (stale) {
+        // An abandoned command's reply is still owed. With nothing pending,
+        // this is it. With a command pending, a reply that beat the firmware's
+        // own reply delay can't be that command's answer, so it's the late one
+        // too. Either way it goes to cliUnmatched, flagged stale.
+        if (!pending || now - pending.sentAt < pending.guardMs) {
+          payStaleCliReply(ctx, prefix, stale);
+          ctx.log.debug(
+            `stale cli reply from=${prefix}${pending ? ` ${now - pending.sentAt}ms after the pending command` : ''}`,
+          );
+          return 'stale';
+        }
+        // Past the guard there's no telling the two apart; take it as the
+        // answer. The debt stays, so if this was the late reply after all, the
+        // real answer that follows still reaches cliUnmatched flagged stale.
+      }
       if (!pending) return false;
       clearTimeout(pending.timer);
       ctx.rt.adminCorr.pendingCli.delete(prefix);
@@ -219,6 +292,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
     entry.reject(new Error(reason));
   }
   corr.pendingCli.clear();
+  corr.staleCli.clear();
   corr.meshRequestSlot = null;
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
@@ -233,13 +307,13 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
 function lookupRepeaterContact(
   ctx: FeatureContext,
   contactKey: string,
-): { ok: true; publicKeyHex: string } | { ok: false; error: string } {
+): { ok: true; publicKeyHex: string; kind: ContactKind } | { ok: false; error: string } {
   const contact = ctx.state.getContact(contactKey);
   if (!contact) return { ok: false, error: `unknown contact ${contactKey}` };
   if (!contact.publicKeyHex || contact.publicKeyHex.length < 64) {
     return { ok: false, error: `contact ${contactKey} has no full 32B public key` };
   }
-  return { ok: true, publicKeyHex: contact.publicKeyHex };
+  return { ok: true, publicKeyHex: contact.publicKeyHex, kind: contact.kind };
 }
 
 /** What the radio reported when it put a request on the air (RESP_SENT). */
@@ -770,6 +844,24 @@ export interface RepeaterCliOptions {
    *  may already be on the air — aborting drops our awaiter and frees the
    *  per-repeater slot, it does not recall the send. */
   signal?: AbortSignal;
+  /** Guard against a late reply to an earlier command being taken as this
+   *  command's answer. Firmware CLI replies carry no request tag, so when an
+   *  earlier reply-expecting command to the same repeater timed out, was
+   *  aborted or was superseded within the last
+   *  {@link CLI_STALE_REPLY_WINDOW_MS} and its reply hasn't arrived yet, a
+   *  reply landing sooner than this many ms after this command was sent is
+   *  taken to be that late reply: it goes to `cliUnmatched` with
+   *  `stale: true` and this command keeps waiting. Has no effect when no late
+   *  reply is owed.
+   *
+   *  Defaults to {@link CLI_STALE_REPLY_GUARD_MS} for the contact's kind
+   *  (500 ms for a repeater), just under the delay the firmware itself waits
+   *  before replying, so a genuine answer is never dropped. Raise it when
+   *  retrying a timed-out command over a slow multi-hop path, where the late
+   *  reply can trail the retry by seconds; a genuine answer that arrives
+   *  inside a raised guard is dropped to `cliUnmatched` and this command times
+   *  out. `0` turns the guard off. */
+  staleReplyGuardMs?: number;
 }
 
 /** Send a remote CLI command (e.g. "setperm <hex> 1", "discover.neighbors")
@@ -778,7 +870,13 @@ export interface RepeaterCliOptions {
  *  feature routes it back here (onCliReply) by sender prefix.
  *
  *  Only one CLI command may be outstanding per repeater — a second call
- *  supersedes the first. Callers that need queueing own it. */
+ *  supersedes the first. Callers that need queueing own it.
+ *
+ *  The reply carries no request tag, so the late reply of a command that
+ *  timed out, was aborted or was superseded could answer the next one. While
+ *  such a reply is owed, a reply that arrives too soon after this command was
+ *  sent to be its answer is diverted to `cliUnmatched` instead (see
+ *  {@link RepeaterCliOptions.staleReplyGuardMs}). */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -794,6 +892,7 @@ export async function repeaterSendCli(
   const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
   const prefix = contact.publicKeyHex.slice(0, 12);
   const pendingCli = ctx.rt.adminCorr.pendingCli;
+  const guardMs = Math.max(0, opts.staleReplyGuardMs ?? CLI_STALE_REPLY_GUARD_MS[contact.kind] ?? 0);
 
   // Hoisted out of the executor (which runs synchronously) so the send path
   // below can settle the promise.
@@ -804,6 +903,8 @@ export async function repeaterSendCli(
     let entry: PendingCli | undefined;
     const timer = setTimeout(() => {
       cleanup();
+      // The command went out; its reply may still turn up.
+      if (expectReply) noteStaleCliReplyOwed(ctx, prefix);
       reject(
         new Error(
           expectReply ? `CLI command timed out after ${timeoutMs}ms` : `CLI send was not confirmed after ${timeoutMs}ms`,
@@ -812,6 +913,7 @@ export async function repeaterSendCli(
     }, timeoutMs);
     const onAbort = (): void => {
       cleanup();
+      if (expectReply) noteStaleCliReplyOwed(ctx, prefix);
       reject(signal?.reason);
     };
     // Drop our awaiter and timers. Deliberately does NOT touch the DM send
@@ -851,6 +953,7 @@ export async function repeaterSendCli(
     const existing = pendingCli.get(prefix);
     if (existing) {
       clearTimeout(existing.timer);
+      noteStaleCliReplyOwed(ctx, prefix);
       existing.reject(new Error('superseded by newer CLI command'));
     }
     entry = {
@@ -864,6 +967,8 @@ export async function repeaterSendCli(
         reject(err);
       },
       timer,
+      sentAt: Date.now(),
+      guardMs,
     };
     pendingCli.set(prefix, entry);
   });

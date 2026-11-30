@@ -33,7 +33,11 @@ export interface DmAdminHooks {
   /** Hand a RESP_SENT to the oldest admin send. Called only when
    *  `sentHeadSeq` reported an admin head older than the DM head. */
   onSent?: (sent: SentAck) => void;
-  onCliReply?: (senderPrefixHex: string, body: string) => boolean;
+  /** Offer a CLI reply to the pending CLI awaiter. `true`: an awaiter took
+   *  it. `false`: nothing matched. `'stale'`: it is taken to be the late reply
+   *  of an abandoned command, and was kept from the pending awaiter (if any).
+   *  Anything but `true` surfaces on `cliUnmatched`. */
+  onCliReply?: (senderPrefixHex: string, body: string) => boolean | 'stale';
 }
 
 /** One outbound DM (or CLI send) waiting for its RESP_SENT. `seq` is its
@@ -509,13 +513,15 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   // CLI reply never enters the message store.
   if (parsed.txtType === TXT_TYPE.CLI_DATA) {
     const senderPrefixHex = parsed.senderPubKeyPrefixHex.toLowerCase();
-    if (!ctx.rt.dm.adminHooks.onCliReply?.(senderPrefixHex, parsed.body)) {
+    const taken = ctx.rt.dm.adminHooks.onCliReply?.(senderPrefixHex, parsed.body) ?? false;
+    if (taken !== true) {
       const known = ctx.state.getContacts().find((c) => c.publicKeyHex.toLowerCase().startsWith(senderPrefixHex));
       ctx.events.emit('cliUnmatched', {
         contactKey: known?.key,
         senderPrefixHex,
         body: parsed.body,
         receivedAt: Date.now(),
+        ...(taken === 'stale' ? { stale: true } : {}),
       });
       ctx.log.debug(`unmatched cli reply from=${senderPrefixHex} body=${JSON.stringify(parsed.body.slice(0, 60))}`);
     }
