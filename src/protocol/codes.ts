@@ -75,7 +75,7 @@ export const CMD = {
 
   // CMD_SET_ADVERT_NAME: [0x08][utf8 name, ≤31B, no null term]. Replies RESP_OK.
   SET_ADVERT_NAME: 0x08,
-  // CMD_SET_RADIO_PARAMS: [0x0b][freq_hz u32 LE][bw_hz u32 LE][sf u8][cr u8]
+  // CMD_SET_RADIO_PARAMS: [0x0b][freq_khz u32 LE][bw_hz u32 LE][sf u8][cr u8]
   //   (+[client_repeat u8] when firmware ver_code ≥ 9). Replies RESP_OK/ERR.
   SET_RADIO_PARAMS: 0x0b,
   // CMD_SET_RADIO_TX_POWER: [0x0c][dBm u8]. Replies RESP_OK/ERR.
