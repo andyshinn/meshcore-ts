@@ -134,3 +134,106 @@ export class MeshObservations {
     this.buf.length = 0;
   }
 }
+
+/** One flood reception of a TXT_MSG (direct message) packet, recorded from
+ *  PUSH_CODE_LOG_RX_DATA (0x88). A TXT_MSG payload opens with
+ *  `[dest_hash 1B][src_hash 1B]` in the clear — the first byte of each party's
+ *  public key — followed by `[MAC 2B][ciphertext]`. */
+export interface DmObservation {
+  recordedAt: number;
+  /** First byte of the recipient's public key. */
+  destHash: number;
+  /** First byte of the sender's public key. */
+  srcHash: number;
+  hashSize: number;
+  hashCount: number;
+  pathHex: string;
+  finalSnr: number;
+  /** Hash of the encrypted bytes after the two hash bytes. Identical across
+   *  multi-path receipts of the same packet. */
+  payloadFingerprint: string;
+}
+
+/** DM receptions expire far sooner than channel ones (`TTL_MS`). The firmware
+ *  logs a packet's 0x88 and queues its message in the same receive pass, then
+ *  pushes PUSH_MSG_WAITING, so the 0x10 that consumes the observation normally
+ *  follows within one sync round trip (well under a second over BLE). 15 s
+ *  leaves room for that sync to sit behind a drain of other queued messages,
+ *  while a TXT_MSG that never yields a DM (one for another node sharing our
+ *  first key byte, or one from a sender the radio has no key for) ages out
+ *  before it can be picked up by an unrelated later DM. */
+const DM_TTL_MS = 15_000;
+
+/** Side-channel buffer of recent TXT_MSG flood receptions. The DM sibling of
+ *  `MeshObservations`: the later RESP_CONTACT_MSG_RECV_V3 (0x10) consumes the
+ *  observations that match its sender, our own key, the hop count and the hash
+ *  size, and they become the DM's `meta.paths`. Pure: no events/state deps.
+ *
+ *  The match is best-effort: the library cannot decrypt a DM, so it only has
+ *  the clear one-byte key hashes and the path shape to go on. Two receptions
+ *  that agree on all of those are told apart by arrival order. */
+export class DmObservations {
+  private readonly buf: DmObservation[] = [];
+  /** Fingerprints already handed to a DM, with when. Flood duplicates of a
+   *  packet keep arriving after its message was synced; recording them would
+   *  leave a cluster behind for the next DM from the same sender to pick up. */
+  private readonly consumed = new Map<string, number>();
+
+  private evict(now: number): void {
+    while (this.buf.length > 0 && now - this.buf[0].recordedAt > DM_TTL_MS) {
+      this.buf.shift();
+    }
+    while (this.buf.length > CAP) {
+      this.buf.shift();
+    }
+    for (const [fingerprint, at] of this.consumed) {
+      if (now - at > DM_TTL_MS) this.consumed.delete(fingerprint);
+    }
+  }
+
+  record(obs: DmObservation): void {
+    this.evict(obs.recordedAt);
+    if (this.consumed.has(obs.payloadFingerprint)) return;
+    this.buf.push(obs);
+  }
+
+  /** Return (and remove) every observation from `srcHash` with `hashCount`
+   *  hops of `hashSize`-byte hashes, addressed to `destHash` when one is given
+   *  (null = our own key is not known yet, so match on the sender alone).
+   *
+   *  When several packets match, the OLDEST `payloadFingerprint` cluster is
+   *  returned. The firmware's offline message queue is FIFO and each packet's
+   *  0x88 precedes its queued message, so the first matching packet heard is
+   *  the one behind the first matching message synced. */
+  consumeMatching(srcHash: number, destHash: number | null, hashCount: number, hashSize: number): DmObservation[] {
+    const now = Date.now();
+    this.evict(now);
+    const matches = (o: DmObservation) =>
+      o.srcHash === srcHash &&
+      o.hashCount === hashCount &&
+      o.hashSize === hashSize &&
+      (destHash == null || o.destHash === destHash);
+    // `buf` is in arrival order, so the first match is the oldest.
+    const oldest = this.buf.find(matches)?.payloadFingerprint;
+    if (oldest === undefined) return [];
+    const taken: DmObservation[] = [];
+    const keep: DmObservation[] = [];
+    for (const o of this.buf) {
+      if (o.payloadFingerprint === oldest && matches(o)) taken.push(o);
+      else keep.push(o);
+    }
+    this.buf.length = 0;
+    this.buf.push(...keep);
+    this.consumed.set(oldest, now);
+    return taken;
+  }
+
+  size(): number {
+    return this.buf.length;
+  }
+
+  clear(): void {
+    this.buf.length = 0;
+    this.consumed.clear();
+  }
+}

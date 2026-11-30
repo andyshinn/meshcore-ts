@@ -1,4 +1,4 @@
-import { MeshObservations } from '../model/meshObservations';
+import { DmObservations, MeshObservations } from '../model/meshObservations';
 import { type ChannelsRuntime, createChannelsRuntime } from './channels';
 import { type ContactsIterRuntime, createContactsIterRuntime } from './contacts';
 import { createDeviceAdminRuntime, type DeviceAdminRuntime } from './deviceAdmin';
@@ -13,6 +13,7 @@ import { createReplyOrderRuntime, type ReplyOrderRuntime } from './replyOrder';
 /** Per-session mutable state, replacing every former module-level global. */
 export interface SessionRuntime {
   meshObs: MeshObservations;
+  dmObs: DmObservations;
   pendingChannelSends: PendingChannelSends;
   recentInboundChannelMsgs: RecentInboundChannelMessages;
   deviceAdmin: DeviceAdminRuntime;
@@ -30,6 +31,7 @@ export interface SessionRuntime {
 export function createSessionRuntime(): SessionRuntime {
   return {
     meshObs: new MeshObservations(),
+    dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),
     recentInboundChannelMsgs: new RecentInboundChannelMessages(),
     deviceAdmin: createDeviceAdminRuntime(),

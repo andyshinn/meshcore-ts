@@ -81,7 +81,7 @@ import type { Transport } from '../ports/transport';
 import { ERR_CODE, RESP, type STATS_TYPE } from '../protocol/codes';
 import { buildReboot, buildSendSelfAdvert } from '../protocol/encode';
 import { parseCompanionFrame } from '../protocol/frame';
-import { PAYLOAD_TYPE, parseMeshPacket } from '../protocol/meshPacket';
+import { PAYLOAD_TYPE, parseMeshPacket, ROUTE_TYPE } from '../protocol/meshPacket';
 import type {
   AclEntry,
   AvgMinMaxResult,
@@ -369,6 +369,7 @@ export class MeshCoreSession {
     this.rt.pendingChannelSends.clear();
     this.rt.recentInboundChannelMsgs.clear();
     this.rt.meshObs.clear();
+    this.rt.dmObs.clear();
     this.stopLivenessPoll();
     this.started = false;
     // Tear the live connection down before forgetting the edge. Clearing
@@ -637,6 +638,25 @@ export class MeshCoreSession {
             // helper broadcasts messagePathHeard with the message id and path.
             this.rt.pendingChannelSends.attributeObservation(observation, this.state, this.events);
           }
+        } else if (
+          mesh &&
+          mesh.payloadType === PAYLOAD_TYPE.TXT_MSG &&
+          (mesh.routeType === ROUTE_TYPE.FLOOD || mesh.routeType === ROUTE_TYPE.TRANSPORT_FLOOD) &&
+          mesh.payload.length >= 2
+        ) {
+          // A flooded DM. The firmware reports a direct-routed arrival as
+          // path_len 0xFF with no path, so only flood receptions are worth
+          // keeping for RESP_CONTACT_MSG_RECV_V3 to correlate against.
+          this.rt.dmObs.record({
+            recordedAt: Date.now(),
+            destHash: mesh.payload[0],
+            srcHash: mesh.payload[1],
+            hashSize: mesh.hashSize,
+            hashCount: mesh.hashCount,
+            pathHex: mesh.pathHex,
+            finalSnr: parsed.snr,
+            payloadFingerprint: createHash('sha1').update(mesh.payload.subarray(2)).digest('hex').slice(0, 16),
+          });
         }
       }
       // Mesh frames are not routed through onPacket — the donor's onPacket
@@ -797,13 +817,14 @@ export class MeshCoreSession {
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
     resetDrain(this.ctx);
-    // Likewise for the three RX-side correlation buffers. Anything we sent
+    // Likewise for the four RX-side correlation buffers. Anything we sent
     // before the link dropped will never be matched to a relay now, and
     // leaving the entries behind lets them claim the first 0x88 frame heard
     // after the reconnect.
     this.rt.pendingChannelSends.clear();
     this.rt.recentInboundChannelMsgs.clear();
     this.rt.meshObs.clear();
+    this.rt.dmObs.clear();
     channels.clearPresence(this.ctx);
     this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
     // Fail any typed-reply awaiters (ctx.request with `expect`) so feature GETs
