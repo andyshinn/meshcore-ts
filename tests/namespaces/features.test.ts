@@ -10,8 +10,9 @@ describe('Features namespace barrel', () => {
     expect(Features).toBeTypeOf('object');
   });
 
-  it('exposes only the channel text budget helpers as values', () => {
-    expect(Object.keys(Features).sort()).toEqual(['MAX_CHANNEL_TEXT_BYTES', 'channelTextBudget']);
+  it('exposes only the text budget helpers as values', () => {
+    expect(Object.keys(Features).sort()).toEqual(['MAX_CHANNEL_TEXT_BYTES', 'MAX_DM_TEXT_BYTES', 'channelTextBudget']);
+    expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(Features.channelTextBudget).toBeTypeOf('function');
   });

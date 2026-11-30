@@ -1239,7 +1239,9 @@ export class MeshCoreSession {
 
   /** Send a DM to a contact. Returns ok on transport-level write success; the
    *  message state machine continues asynchronously: RESP_SENT flips 'sending'
-   *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. */
+   *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
+   *  `Features.MAX_DM_TEXT_BYTES` UTF-8 bytes (2 fewer when `opts.attempt` > 3)
+   *  is refused before writing. */
   async sendDmText(
     contactKey: string,
     text: string,
@@ -1250,7 +1252,7 @@ export class MeshCoreSession {
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
-   *  behavior. */
+   *  behavior. Oversize text is refused up front, as for sendDmText. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
     return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
   }

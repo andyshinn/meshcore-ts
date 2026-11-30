@@ -32,6 +32,7 @@ describe('public surface — top-level', () => {
     expect(pkg.Ports.noopLogger).toBeDefined();
     expect(pkg.Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(pkg.Features.channelTextBudget('Node')).toBe(154);
+    expect(pkg.Features.MAX_DM_TEXT_BYTES).toBe(160);
     // Named-constant maps reachable via their namespaces.
     expect(pkg.Protocol.PayloadKind.GRP_TXT).toBe('grpTxt');
     expect(pkg.Ports.EventName.RAW_PACKET).toBe('rawPacket');

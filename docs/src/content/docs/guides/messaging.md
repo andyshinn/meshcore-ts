@@ -27,6 +27,15 @@ Need retries? Use `sendDmTextWithRetry`:
 await session.sendDmTextWithRetry('c:<pubkeyhex>', 'are you there?', 'msg-2');
 ```
 
+Both refuse text longer than one packet can carry up front, resolving
+`ok: false` without writing anything: the firmware caps a DM body at 160 UTF-8
+bytes (`Features.MAX_DM_TEXT_BYTES`). Unlike a channel message, no prefix is
+added, so the whole 160 bytes is yours. The retry variant fails once, straight
+away, rather than spending its attempts. One wrinkle: from attempt 4 on the
+firmware appends the attempt number after the text, leaving 158 bytes, so
+`sendDmText` with `attempt` above 3 is held to that, and a 159–160-byte text
+sent with `sendDmTextWithRetry` gets four attempts instead of five.
+
 ## Channel messages
 
 ```ts
