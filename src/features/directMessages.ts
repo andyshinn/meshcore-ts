@@ -80,14 +80,24 @@ export function createDmRuntime(): DmRuntime {
 /** Firmware MAX_TEXT_LEN (10 × CIPHER_BLOCK_SIZE): the UTF-8 byte cap on a
  *  DM body. The firmware adds no prefix to a DM, so the whole cap is the
  *  caller's. (The companion frame cap, MAX_FRAME_SIZE 176 less the 13-byte
- *  CMD_SEND_TXT_MSG header, is 163, so this is the tighter limit.) */
+ *  CMD_SEND_TXT_MSG header, is 163, so this is the tighter limit.) An attempt
+ *  number above 3 costs 2 bytes of it; see dmTextBudget. */
 export const MAX_DM_TEXT_BYTES = 160;
 
-/** Error text for a DM body over {@link MAX_DM_TEXT_BYTES}, or undefined when
+/** UTF-8 bytes a DM body may use on a given attempt. Only 2 bits of the
+ *  attempt fit in the packet's flags byte, so for attempt > 3 the firmware
+ *  (BaseChatMesh::composeMsgPacket) appends [0x00][attempt] after the text
+ *  and refuses a body over MAX_TEXT_LEN − 2. */
+function dmTextBudget(attempt: number | undefined): number {
+  return (attempt ?? 0) > 3 ? MAX_DM_TEXT_BYTES - 2 : MAX_DM_TEXT_BYTES;
+}
+
+/** Error text for a DM body over the budget for `attempt`, or undefined when
  *  it fits. */
-function dmTextTooLong(text: string): string | undefined {
+function dmTextTooLong(text: string, attempt?: number): string | undefined {
+  const budget = dmTextBudget(attempt);
   const textBytes = Buffer.byteLength(text, 'utf8');
-  return textBytes > MAX_DM_TEXT_BYTES ? `direct message text is ${textBytes} bytes, max ${MAX_DM_TEXT_BYTES}` : undefined;
+  return textBytes > budget ? `direct message text is ${textBytes} bytes, max ${budget}` : undefined;
 }
 
 // CMD_SEND_TXT_MSG payload (firmware: companion_radio/MyMesh.cpp):
@@ -280,8 +290,8 @@ export function dequeueDmSend(ctx: FeatureContext, id: string): void {
 /** Send a DM to a contact. Returns ok on transport-level write success; the
  *  message state machine continues asynchronously: RESP_SENT flips 'sending'
  *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
- *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes is refused (`ok: false`) before
- *  anything is written. */
+ *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes (2 fewer when `attempt` > 3) is
+ *  refused (`ok: false`) before anything is written. */
 export async function sendDmText(
   ctx: FeatureContext,
   contactKey: string,
@@ -294,9 +304,10 @@ export async function sendDmText(
   if (!contact.publicKeyHex || contact.publicKeyHex.length < 12) {
     return { ok: false, error: `contact ${contactKey} has no usable public key` };
   }
-  // The firmware drops an oversize frame without answering (or refuses the
-  // body), so the send would sit in 'sending' until the ACK wait gave up.
-  const tooLong = dmTextTooLong(text);
+  // The firmware discards a frame over MAX_FRAME_SIZE without answering, so
+  // the send would sit in 'sending' until the ACK wait gave up; a body that
+  // fits the frame but not MAX_TEXT_LEN gets RESP_ERR (TABLE_FULL) instead.
+  const tooLong = dmTextTooLong(text, opts.attempt);
   if (tooLong) return { ok: false, error: tooLong };
 
   const frame = encodeSendDmText({
@@ -337,6 +348,9 @@ export async function sendDmTextWithRetry(
   }
   // Checked here too so an oversize text fails once, immediately, instead of
   // burning every attempt (and a path reset) on a send that can't go out.
+  // A 159–160-byte text still fits attempts 0–3; sendDmText refuses it for
+  // attempt 4 (the fifth, made only when the contact had a path), which then
+  // ends the retry without writing that attempt.
   const tooLong = dmTextTooLong(text);
   if (tooLong) return { ok: false, error: tooLong };
   const initialPathHex = initial.outPathHex ?? '';

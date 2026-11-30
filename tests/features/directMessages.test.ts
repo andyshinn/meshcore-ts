@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { upsertOnRadioContact } from '../../src/features/contacts';
 import {
   decodeContactMsgV1,
@@ -221,16 +221,46 @@ describe('directMessages: sendDmText (FIFO enqueue + write)', () => {
     expect(writes).toHaveLength(2);
     resetDmState(ctx, 'cleanup');
   });
+
+  it('allows 2 fewer bytes on attempt > 3, where the firmware appends the attempt after the text', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    const r = await sendDmText(ctx, `c:${PK}`, 'x'.repeat(159), 'm1', { attempt: 4 });
+    expect(r).toEqual({ ok: false, error: 'direct message text is 159 bytes, max 158' });
+    expect(writes).toHaveLength(0);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+
+    expect((await sendDmText(ctx, `c:${PK}`, 'x'.repeat(158), 'm2', { attempt: 4 })).ok).toBe(true);
+    expect((await sendDmText(ctx, `c:${PK}`, 'x'.repeat(160), 'm3', { attempt: 3 })).ok).toBe(true);
+    expect(writes).toHaveLength(2);
+    resetDmState(ctx, 'cleanup');
+  });
 });
 
 describe('directMessages: sendDmTextWithRetry oversize text', () => {
   it('fails immediately without writing any attempt or resetting the path', async () => {
     const { ctx, state, writes } = makeCtx();
-    addContact(state);
+    addContact(state, { outPathHex: 'aabb' });
     const r = await sendDmTextWithRetry(ctx, `c:${PK}`, 'x'.repeat(161), 'm1');
     expect(r).toEqual({ ok: false, error: 'direct message text is 161 bytes, max 160' });
     expect(writes).toHaveLength(0);
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('skips the fifth attempt (attempt 4) for a 160-byte text rather than writing a frame the radio refuses', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, writes } = makeCtx();
+      addContact(state, { outPathHex: 'aabb' });
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'x'.repeat(160), 'm1');
+      await vi.advanceTimersByTimeAsync(5 * 30_000);
+      expect(await pending).toEqual({ ok: false, error: 'all retry attempts failed' });
+      const dmAttempts = writes.filter((w) => w[0] === 0x02).map((w) => w[2]);
+      expect(dmAttempts).toEqual([0, 1, 2, 3]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

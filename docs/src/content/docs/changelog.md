@@ -17,7 +17,8 @@ carry behaviour changes.
   300 bytes, max 160`) before writing anything, matching `sendChannelText`.
   Before, an oversize DM reported ok, never went on air, and sat in `sending`
   until the ACK wait gave up. The cap is exported as
-  `Features.MAX_DM_TEXT_BYTES`. ([#56](https://github.com/andyshinn/meshcore-ts/issues/56))
+  `Features.MAX_DM_TEXT_BYTES`; from attempt 4 on it is 158, since the
+  firmware appends the attempt number after the text. ([#56](https://github.com/andyshinn/meshcore-ts/issues/56))
 
 ## 0.10.0
 
