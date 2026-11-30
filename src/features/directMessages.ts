@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import type { CliSendPhase, Contact, Message, MessageState } from '../model/types';
+import type { DmObservation } from '../model/meshObservations';
+import { buildPath } from '../model/paths';
+import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
@@ -478,6 +480,10 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
       });
       ctx.log.debug(`unmatched cli reply from=${senderPrefixHex} body=${JSON.stringify(parsed.body.slice(0, 60))}`);
     }
+    // A CLI reply is a TXT_MSG too, so a flooded one was teed into dmObs by
+    // its 0x88 receptions. Drop them here so they can't later be misread as
+    // the route of a DM from a sender sharing the same first key byte.
+    takeDmObservations(parsed, senderPrefixHex, ctx);
     // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
     // pulling until NO_MORE_MESSAGES. Must run on BOTH branches — this return
     // now short-circuits the pump at the end of the function.
@@ -502,20 +508,25 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     ctx.log.debug(`synth contact for unknown sender prefix=${prefix}`);
   }
 
+  const id = inboundDmId(parsed);
+  // Always build the incoming meta, even for a retry: it consumes this copy's
+  // buffered RX-log receptions so they can't be lent to a later DM.
+  const incomingMeta = contactMsgMeta(parsed, code === RESP.CONTACT_MSG_RECV_V3, contact, ctx);
+  const existing = ctx.state.getMessage(id);
   const message: Message = {
-    id: inboundDmId(parsed),
+    id,
     key: contact.key,
     ts: parsed.timestampUnix * 1000,
     fromPublicKeyHex: contact.publicKeyHex,
     body: parsed.body,
     state: 'received',
-    meta: { snr: parsed.snrDb },
+    meta: existing ? retryMeta(existing.meta, incomingMeta) : incomingMeta,
   };
   // A retry of a DM we already stored (the sender didn't hear our ACK) lands
   // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
   // first attempt was stored under a placeholder contact that has since been
   // reconciled, the merge moves the row to the real contact's key.
-  const previousKey = ctx.state.getMessage(message.id)?.key;
+  const previousKey = existing?.key;
   ctx.state.upsertMessage(message);
   const stored = ctx.state.getMessage(message.id) ?? message;
   ctx.events.emit('messageUpserted', stored);
@@ -530,6 +541,68 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
   // pulling until NO_MORE_MESSAGES.
   if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
+}
+
+/** Build an inbound DM's meta from the firmware path_len byte. The firmware
+ *  writes `isRouteDirect() ? 0xFF : path_len`: 0xFF for a direct-routed
+ *  arrival (its path was consumed in transit, so no hop count), otherwise the
+ *  packed flood path_len (bits 0..5 hop count, bits 6..7 hashSize-1). For a
+ *  flood arrival, the TXT_MSG observations teed from the preceding 0x88
+ *  RX-log pushes supply the route(s), the same way channel messages get
+ *  theirs — but by best-effort correlation, since a DM can't be decrypted
+ *  here to confirm which packet it came from (see `DmObservations`).
+ *
+ *  `snr` stays the frame's own value when it carries one (V3): that is the
+ *  copy the firmware decoded, while the observations may include later
+ *  duplicates. Only a V1 frame, which has no SNR, takes it from the RX log. */
+function contactMsgMeta(parsed: ContactMsgV3, frameHasSnr: boolean, contact: Contact, ctx: FeatureContext): MessageMeta {
+  if (parsed.pathLen === 0xff) return { snr: parsed.snrDb, direct: true };
+  const hops = parsed.pathLen & 0x3f;
+  const observations = takeDmObservations(parsed, contact.publicKeyHex, ctx);
+  const owner = ctx.state.getOwner();
+  const senderName = contact.name === `(${contact.publicKeyHex})` ? null : contact.name;
+  const paths: MessagePath[] = observations.map((obs) =>
+    buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name),
+  );
+  const snr = !frameHasSnr && observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
+  return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
+}
+
+/** Meta to hand upsertMessage for a retry of an already-stored DM. upsertMessage
+ *  spreads the incoming meta over the stored one, which on its own would mix
+ *  receptions: a flood first arrival `{hops: 3}` plus a direct retry
+ *  `{direct: true}` would claim both. For DMs:
+ *  - `hops` / `direct` describe the first reception: the stored row's values
+ *    win and the retry's are dropped, so a row never carries both.
+ *  - `paths` is the union of every copy's routes (upsertMessage dedupes by id).
+ *  - `snr` is the newest copy's, and `timesHeard` is bumped, as for any merge. */
+function retryMeta(stored: MessageMeta | undefined, incoming: MessageMeta): MessageMeta {
+  const { hops, direct, ...rest } = incoming;
+  // Every stored DM row has one of the two; fall back to the retry's only if
+  // the stored row somehow has neither.
+  const first = stored?.direct === true || stored?.hops != null ? stored : { hops, direct };
+  return {
+    ...rest,
+    ...(first.direct === true ? { direct: true } : first.hops != null ? { hops: first.hops } : {}),
+  };
+}
+
+/** Consume the buffered flood receptions of the TXT_MSG behind `parsed`:
+ *  sender = first byte of `senderKeyHex`, recipient = our own first key byte
+ *  when known, same hop count and hash size. Direct-routed arrivals (0xFF)
+ *  have none. */
+function takeDmObservations(parsed: ContactMsgV3, senderKeyHex: string, ctx: FeatureContext): DmObservation[] {
+  if (parsed.pathLen === 0xff) return [];
+  const srcHash = Number.parseInt(senderKeyHex.slice(0, 2), 16);
+  if (Number.isNaN(srcHash)) return [];
+  const ownerKey = ctx.state.getOwner()?.publicKeyHex;
+  const destHash = ownerKey ? Number.parseInt(ownerKey.slice(0, 2), 16) : Number.NaN;
+  return ctx.rt.dmObs.consumeMatching(
+    srcHash,
+    Number.isNaN(destHash) ? null : destHash,
+    parsed.pathLen & 0x3f,
+    (parsed.pathLen >> 6) + 1,
+  );
 }
 
 function handleSent(frame: Buffer, ctx: FeatureContext): void {
