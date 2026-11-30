@@ -7,9 +7,34 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
-## Unreleased
+## 0.10.0
+
+_Messaging correctness: channel sends report what the radio actually did,
+channels added mid-session can be sent to right away, DM retries collapse into
+one message, inbound DMs carry their hop count, late copies of channel messages
+add their routes, and the handshake sets the radio clock. Several of these
+change behaviour; see **Changed**._
 
 ### Added
+
+- **`session.watchRadioSettings({ intervalMs? })`** polls
+  `CMD_GET_CUSTOM_VARS` for settings changed on the radio itself (the firmware
+  never pushes them, e.g. the GPS button on a companion's screen). It is off
+  unless you subscribe and returns an idempotent stop function. All
+  subscribers share one timer at the shortest requested interval (default
+  60 s, minimum 10 s). `customVars` is emitted on every reply, `gpsConfig`
+  only when it changed. Ticks are skipped while the handshake or another
+  device sync is running, and the timer stops on disconnect and resumes on
+  reconnect while subscribers remain. ([#34](https://github.com/andyshinn/meshcore-ts/issues/34))
+
+- **`Features.MAX_CHANNEL_TEXT_BYTES` and `Features.channelTextBudget(name)`.**
+  The firmware caps channel text at 160 bytes including the `"<node name>: "`
+  prefix it adds, and silently truncates the rest. `channelTextBudget` returns
+  the UTF-8 byte budget left for a given node name (an empty name still costs
+  the 2-byte `": "`; an unknown name gets the full 160), so a UI can show a
+  byte counter. `Features` now exports these runtime values as well as types.
+
+- **`SessionState.getMessage(id)`** returns one stored message by id.
 
 - **Inbound DMs carry their hop count.** `RESP_CONTACT_MSG_RECV_V3` reports
   `path_len`, which the library decoded and then dropped. A DM that arrived by
@@ -50,6 +75,70 @@ carry behaviour changes.
   command waits up to 5 s, so a radio that answers neither adds up to 10 s.
   Pass `syncTimeOnConnect: false` to `MeshCoreSession` to manage the clock
   yourself. ([#42](https://github.com/andyshinn/meshcore-ts/issues/42))
+
+- **`sendChannelText` waits for the radio's answer.** It used to resolve
+  `ok: true` as soon as the frame was written. It now resolves after the
+  radio's `RESP_OK` (packet queued for TX), and resolves `ok: false` on a
+  `RESP_ERR` (with `errorCode`), on no answer within 5 s (`timedOut: true`),
+  or when the link drops before an answer. Text over the byte budget (see
+  `channelTextBudget` above) is refused before anything is written instead of
+  being truncated by the firmware. The result type is
+  `Features.SendChannelTextResult`; it only gains fields. Two limits remain:
+  the protocol's replies carry no request id, so a reply that arrives after
+  the timeout can be credited to the next command waiting on one
+  ([#52](https://github.com/andyshinn/meshcore-ts/issues/52)); and a
+  timed-out send may still have gone on air (it has `timestampUnix` but no
+  `channelHash`), so retrying it can post twice.
+  ([#37](https://github.com/andyshinn/meshcore-ts/issues/37))
+
+- **Channels added mid-session are sendable straight away.**
+  `markChannelPresent` now also writes the channel to `session.state` (merged
+  over any saved entry, so an omitted `secretHex` is kept) and emits
+  `channels`. `sendChannelText` looks the slot up in the live slot map first,
+  so a channel written to the radio this session no longer fails with
+  "unknown channel". When a channel takes a slot, any other saved channel
+  claiming that slot loses its `idx`, and `markChannelAbsent` clears the
+  deleted channel's `idx`, so two saved channels never share a slot across a
+  restart. A send whose saved slot now holds a different channel is refused
+  (`slot N for <key> is now held by <key>`) instead of posting on the wrong
+  channel. ([#36](https://github.com/andyshinn/meshcore-ts/issues/36))
+
+- **`pickFreeSlot` uses the radio's channel count.** It scanned a hard-coded
+  16 slots, so a radio with 40 slots and 16 in use was told it was full. It
+  now scans `DEVICE_INFO`'s `max_group_channels` (16 before `DEVICE_INFO`
+  arrives or when it reports 0), capped at the 40 slots the session
+  enumerates. A radio reporting fewer than 16 slots now gets `null` once those
+  are full. ([#41](https://github.com/andyshinn/meshcore-ts/issues/41))
+
+- **DM retries merge into one message.** When an ACK is lost the sender
+  retries with the same timestamp and text, and each retry used to be stored
+  as a new message. Inbound DMs now get a deterministic id,
+  `dm-<senderPrefix>-<senderTs>-<txtType>-[<authorPrefix>-]<bodyHash>`
+  (replacing `radio-<time>-<random>`), and a retry merges into the first
+  message: `meta.timesHeard` goes up and `messageUpserted` fires again with the
+  same id. A retry that arrives after its placeholder sender (`c:<prefix>`)
+  was reconciled moves the message to the real contact. Identical text from
+  the same sender within the same second now collapses to one message, since
+  the frame carries nothing else to tell them apart.
+  ([#38](https://github.com/andyshinn/meshcore-ts/issues/38))
+
+- **Late RX-log copies merge into delivered channel messages.** A longer route
+  heard on `PUSH_CODE_LOG_RX_DATA` after the message was synced used to be
+  dropped. Inbound channel messages are now remembered for 60 s, and a late
+  copy (matched by payload fingerprint, or by decrypting it and comparing
+  timestamp and text) adds its path, raises `timesHeard`, and re-emits
+  `messageUpserted` and `messages`. At delivery, the observation group is
+  chosen by decrypting each candidate and matching the message, which also
+  fixes two messages on one channel with the same hop count swapping routes.
+  ([#40](https://github.com/andyshinn/meshcore-ts/issues/40))
+
+- **`messageUpserted` can fire several times for one message id**: DM retries,
+  room-server re-pushes and late channel-message routes all re-emit the merged
+  row. Consumers that notify on it should de-duplicate by id.
+
+- **`meta.timesHeard` starts at the path count.** A new message delivered with
+  several paths now starts at that count instead of 1, and the field also
+  counts DM retries.
 
 ## 0.9.0
 
