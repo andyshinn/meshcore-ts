@@ -19,6 +19,12 @@ carry behaviour changes.
   until the ACK wait gave up. The cap is exported as
   `Features.MAX_DM_TEXT_BYTES`; from attempt 4 on it is 158, since the
   firmware appends the attempt number after the text. ([#56](https://github.com/andyshinn/meshcore-ts/issues/56))
+- **`setRadioParams` sends the frequency in kHz.** `CMD_SET_RADIO_PARAMS`
+  wrote `frequencyHz` straight into the frame, but the firmware reads that
+  field in kHz (300000–2500000, the same unit `SELF_INFO` reports) and refused
+  every call with `ERR_CODE_ILLEGAL_ARG`, whatever field changed. The encoder
+  now writes `Math.round(frequencyHz / 1000)`; bandwidth stays in Hz. The
+  `frequencyHz` option is unchanged. ([#60](https://github.com/andyshinn/meshcore-ts/issues/60))
 
 ## 0.10.0
 
