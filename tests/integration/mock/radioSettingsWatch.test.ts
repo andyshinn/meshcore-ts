@@ -1,0 +1,131 @@
+import type { MockRadio } from '@andyshinn/meshcore-mock-radio';
+import { describe, expect } from 'vitest';
+import { advanceUntil, connect, settle, test } from './support/mockRadio';
+import { ReconnectableTransport } from './support/reconnectable';
+
+// watchRadioSettings(): a GET_CUSTOM_VARS poll for settings that change on
+// the device itself (the GPS toggle on the radio's screen), which firmware
+// never pushes. Off unless subscribed; one shared timer at the shortest
+// subscribed interval (floor 10 s, default 60 s).
+
+const GPS_RADIO = { customVars: { gps: '0', gps_interval: '900' } };
+
+/** Fake-clock times (ms after `since`, exclusive) of the GET_CUSTOM_VARS polls the radio saw. */
+function pollTimes(radio: MockRadio, since: number): number[] {
+  return radio.frameLog
+    .ofType('GET_CUSTOM_VARS', 'in')
+    .map((f) => f.at - since)
+    .filter((t) => t > 0);
+}
+
+describe('on a radio with GPS settings', () => {
+  test.override({ mockRadioOptions: { radio: GPS_RADIO } });
+
+  test('nothing is polled without a subscriber', async ({ radio, transport }) => {
+    await connect({ radio, transport });
+    await settle(300_000);
+    expect(radio).not.toHaveReceivedCommand('GET_CUSTOM_VARS');
+  });
+
+  test('polls on the interval and reports a change made on the device', async ({ radio, transport }) => {
+    const { session, events } = await connect({ radio, transport });
+    events.clear();
+    const t0 = Date.now();
+    const stop = session.watchRadioSettings({ intervalMs: 15_000 });
+
+    await settle(30_000);
+    expect(pollTimes(radio, t0)).toEqual([15_000, 30_000]);
+    expect(events.of('customVars')).toEqual([[{ gps: '0', gps_interval: '900' }], [{ gps: '0', gps_interval: '900' }]]);
+    // gpsConfig fires when the reading differs from what the session holds,
+    // and stays quiet while it does not.
+    expect(events.of('gpsConfig')).toEqual([[{ enabled: false, intervalSec: 900 }]]);
+
+    // Someone turns GPS on at the radio.
+    radio.state.customVars.set('gps', '1');
+    await settle(15_000);
+    expect(events.of('gpsConfig').at(-1)).toEqual([{ enabled: true, intervalSec: 900 }]);
+    expect(session.state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 900 });
+
+    stop();
+    stop(); // a second call is a no-op
+    const polls = radio.frameLog.ofType('GET_CUSTOM_VARS', 'in').length;
+    await settle(120_000);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(polls);
+  });
+
+  test('defaults to 60 s and never polls faster than every 10 s', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const t0 = Date.now();
+    const stopDefault = session.watchRadioSettings();
+    await settle(120_000);
+    expect(pollTimes(radio, t0)).toEqual([60_000, 120_000]);
+    stopDefault();
+
+    const t1 = Date.now();
+    const stopFast = session.watchRadioSettings({ intervalMs: 1_000 });
+    await settle(30_000);
+    expect(pollTimes(radio, t1)).toEqual([10_000, 20_000, 30_000]);
+    stopFast();
+  });
+
+  test('subscribers share one timer at the shortest interval', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const t0 = Date.now();
+    const stopSlow = session.watchRadioSettings({ intervalMs: 40_000 });
+    const stopFast = session.watchRadioSettings({ intervalMs: 20_000 });
+    await settle(40_000);
+    expect(pollTimes(radio, t0)).toEqual([20_000, 40_000]);
+
+    stopFast();
+    const t1 = Date.now();
+    await settle(80_000);
+    expect(pollTimes(radio, t1)).toEqual([40_000, 80_000]);
+
+    stopSlow();
+    const t2 = Date.now();
+    await settle(80_000);
+    expect(pollTimes(radio, t2)).toEqual([]);
+  });
+
+  test('a poll whose reply is lost is skipped; the next tick polls again', async ({ radio, transport }) => {
+    const { session, events, logs } = await connect({ radio, transport });
+    events.clear();
+    session.watchRadioSettings({ intervalMs: 10_000 });
+
+    await settle(9_000);
+    transport.faults.dropNext = 1; // the CUSTOM_VARS reply to the first poll
+    await settle(11_000);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(2);
+    expect(events.of('customVars')).toHaveLength(1);
+    expect(logs).toContainEqual({ level: 'debug', message: 'settings poll failed: timeout waiting for frame 0x15' });
+    expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
+  });
+
+  test('stops while disconnected and resumes after a reconnect', async ({ radio }) => {
+    const transport = new ReconnectableTransport(radio);
+    const { session } = await connect({ radio, transport });
+    session.watchRadioSettings({ intervalMs: 10_000 });
+    await settle(10_000);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
+
+    transport.disconnect();
+    await settle(60_000);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
+
+    transport.reconnect();
+    const t0 = Date.now();
+    await advanceUntil(() => pollTimes(radio, t0).length >= 2, { what: 'two polls after the reconnect' });
+    expect(pollTimes(radio, t0)).toEqual([10_000, 20_000]);
+  });
+});
+
+describe('on a radio with no sensor settings', () => {
+  test('each poll reports {} and no gpsConfig', async ({ radio, transport }) => {
+    const { session, events } = await connect({ radio, transport });
+    events.clear();
+    session.watchRadioSettings({ intervalMs: 10_000 });
+    await settle(20_000);
+    expect(events.of('customVars')).toEqual([[{}], [{}]]);
+    expect(events.of('gpsConfig')).toEqual([]);
+  });
+});
