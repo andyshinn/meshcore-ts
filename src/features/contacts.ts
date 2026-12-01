@@ -350,7 +350,14 @@ function armBulkWatchdog(ctx: FeatureContext): void {
   rt.bulkWatchdog = setTimeout(() => {
     rt.bulkWatchdog = null;
     ctx.log.warn('contacts bulk window timed out — flushing coalesced snapshots');
-    closeContactsBulk(ctx);
+    // Detached from any consumer call, so a throwing listener here would be an
+    // uncaught exception in a timer callback. Log it instead, like the other
+    // timers in this file.
+    try {
+      closeContactsBulk(ctx);
+    } catch (err) {
+      ctx.log.warn(`contacts bulk flush failed: ${(err as Error).message}`);
+    }
   }, CONTACTS_BULK_IDLE_MS);
 }
 
@@ -366,7 +373,11 @@ function openContactsBulk(ctx: FeatureContext): void {
 
 /** Close the coalescing window and flush whatever it suppressed. Safe to call
  *  when no window is open. Never emits `contactsSynced` — only a real
- *  RESP_END_OF_CONTACTS reports a completed iteration. */
+ *  RESP_END_OF_CONTACTS reports a completed iteration.
+ *
+ *  Each snapshot is flushed independently: a listener that throws on
+ *  `contacts` must not cost `discovered` listeners their snapshot. The error
+ *  still propagates once both have run, so synchronous callers see it. */
 export function closeContactsBulk(ctx: FeatureContext): void {
   const rt = ctx.rt.contactsIter;
   if (rt.bulkWatchdog) {
@@ -378,8 +389,11 @@ export function closeContactsBulk(ctx: FeatureContext): void {
   const { pendingContacts, pendingDiscovered } = rt;
   rt.pendingContacts = false;
   rt.pendingDiscovered = false;
-  if (pendingContacts) emitContacts(ctx);
-  if (pendingDiscovered) emitDiscovered(ctx);
+  try {
+    if (pendingContacts) emitContacts(ctx);
+  } finally {
+    if (pendingDiscovered) emitDiscovered(ctx);
+  }
 }
 
 /** Commit a contact and broadcast it: the `contactUpserted` delta plus the
@@ -507,10 +521,9 @@ export function scheduleContactRefresh(ctx: FeatureContext, publicKeyHex: string
 
 /** Upsert a contact from a RESP_CONTACT / PUSH_NEW_ADVERT frame. When the
  *  contact matches an existing placeholder (`c:<6-byte-prefix>`), the
- *  placeholder is removed; messages already keyed to the placeholder stay
- *  there (cheap to leave — future cleanup can migrate them). A later retry of
- *  one of those DMs does move its row to the real contact (see
- *  `SessionState.upsertMessage`). */
+ *  placeholder is removed and the messages keyed to it move to the real
+ *  contact (see `SessionState.rekeyMessages`): `messageUpserted` fires for
+ *  each moved row, then a `messages` snapshot for both keys. */
 export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord, opts?: { heardLiveMs?: number }): void {
   const fullKey = `c:${record.publicKeyHex}`;
   const prefix6 = record.publicKeyHex.slice(0, 12);
@@ -582,12 +595,26 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
   // sender we hadn't seen an advert for yet. Done BEFORE the upsert so
   // consumers never observe the placeholder and the real contact at once.
   const placeholderKey = `c:${prefix6}`;
-  if (placeholderKey !== fullKey && ctx.state.getContact(placeholderKey) !== null) {
+  const reconciling = placeholderKey !== fullKey && ctx.state.getContact(placeholderKey) !== null;
+  if (reconciling) {
     removeContact(ctx, placeholderKey);
     ctx.log.debug(`reconciled placeholder ${placeholderKey} → ${fullKey}`);
   }
 
   upsertContact(ctx, contact);
+
+  // Move the DMs filed under the placeholder to the real contact. Done after
+  // the upsert so the contact already exists when consumers re-render. Each
+  // moved row is announced on `messageUpserted` (its key changed) so
+  // consumers that persist by id see the move, as on the retry-merge path.
+  if (reconciling) {
+    const moved = ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex);
+    if (moved.length > 0) {
+      for (const m of moved) ctx.events.emit('messageUpserted', m);
+      ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
+      ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
+    }
+  }
 }
 
 /** Upsert a contact heard from RESP_CONTACT (sync, on-radio) or

@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { DmObservation } from '../model/meshObservations';
+import { firstReceptionMeta, routingFromPathLen } from '../model/messageMeta';
 import { buildPath } from '../model/paths';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
@@ -565,12 +566,13 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     fromPublicKeyHex: contact.publicKeyHex,
     body: parsed.body,
     state: 'received',
-    meta: existing ? retryMeta(existing.meta, incomingMeta) : incomingMeta,
+    meta: existing ? firstReceptionMeta(existing.meta, incomingMeta) : incomingMeta,
   };
   // A retry of a DM we already stored (the sender didn't hear our ACK) lands
   // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
-  // first attempt was stored under a placeholder contact that has since been
-  // reconciled, the merge moves the row to the real contact's key.
+  // first attempt is still keyed to a placeholder contact (reconciliation
+  // normally moves it first — see upsertOnRadioContact), the merge moves the
+  // row to this contact's key.
   const previousKey = existing?.key;
   ctx.state.upsertMessage(message);
   const stored = ctx.state.getMessage(message.id) ?? message;
@@ -601,8 +603,8 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
  *  copy the firmware decoded, while the observations may include later
  *  duplicates. Only a V1 frame, which has no SNR, takes it from the RX log. */
 function contactMsgMeta(parsed: ContactMsgV3, frameHasSnr: boolean, contact: Contact, ctx: FeatureContext): MessageMeta {
-  if (parsed.pathLen === 0xff) return { snr: parsed.snrDb, direct: true };
-  const hops = parsed.pathLen & 0x3f;
+  const routing = routingFromPathLen(parsed.pathLen);
+  if (routing.direct) return { snr: parsed.snrDb, ...routing };
   const observations = takeDmObservations(parsed, contact.publicKeyHex, ctx);
   const owner = ctx.state.getOwner();
   const senderName = contact.name === `(${contact.publicKeyHex})` ? null : contact.name;
@@ -610,26 +612,7 @@ function contactMsgMeta(parsed: ContactMsgV3, frameHasSnr: boolean, contact: Con
     buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, senderName, owner?.name),
   );
   const snr = !frameHasSnr && observations.length > 0 ? observations[0].finalSnr : parsed.snrDb;
-  return { snr, hops, ...(paths.length > 0 ? { paths } : {}) };
-}
-
-/** Meta to hand upsertMessage for a retry of an already-stored DM. upsertMessage
- *  spreads the incoming meta over the stored one, which on its own would mix
- *  receptions: a flood first arrival `{hops: 3}` plus a direct retry
- *  `{direct: true}` would claim both. For DMs:
- *  - `hops` / `direct` describe the first reception: the stored row's values
- *    win and the retry's are dropped, so a row never carries both.
- *  - `paths` is the union of every copy's routes (upsertMessage dedupes by id).
- *  - `snr` is the newest copy's, and `timesHeard` is bumped, as for any merge. */
-function retryMeta(stored: MessageMeta | undefined, incoming: MessageMeta): MessageMeta {
-  const { hops, direct, ...rest } = incoming;
-  // Every stored DM row has one of the two; fall back to the retry's only if
-  // the stored row somehow has neither.
-  const first = stored?.direct === true || stored?.hops != null ? stored : { hops, direct };
-  return {
-    ...rest,
-    ...(first.direct === true ? { direct: true } : first.hops != null ? { hops: first.hops } : {}),
-  };
+  return { snr, ...routing, ...(paths.length > 0 ? { paths } : {}) };
 }
 
 /** Consume the buffered flood receptions of the TXT_MSG behind `parsed`:

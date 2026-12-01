@@ -483,18 +483,8 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
     expect(ids[0]).toMatch(/^dm-aabbccddeeff-42-0-[0-9a-f]{12}$/);
   });
 
-  it('moves a placeholder DM to the real contact when a retry lands after reconciliation', () => {
-    const { ctx, state, events } = makeCtx();
-    const upserted: Array<{ key: string; from?: string }> = [];
-    const snapshots: Array<{ key: string; count: number }> = [];
-    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
-    events.on('messages', (key, rows) => snapshots.push({ key, count: rows.length }));
-
-    // First attempt: the sender isn't a contact yet, so it lands on a placeholder.
-    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 4), ctx);
-    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(1);
-
-    // The contact sync reconciles the sender and removes the placeholder.
+  /** Reconcile the `aabbccddeeff` placeholder to the full PK via a contact sync. */
+  function reconcileAlice(ctx: FeatureContext): void {
     upsertOnRadioContact(ctx, {
       publicKeyHex: PK,
       type: 1,
@@ -507,11 +497,74 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
       gpsLon: 0,
       lastmod: 0,
     });
+  }
+
+  it('moves placeholder DMs to the real contact when the contact is reconciled (#50)', () => {
+    const { ctx, state, events } = makeCtx();
+    // The sender isn't a contact yet, so both DMs land on a placeholder.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 4), ctx);
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 78, 'again', 4), ctx);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(2);
+
+    const order: string[] = [];
+    const snapshots: Array<{ key: string; count: number }> = [];
+    const upserted: Array<{ key: string; from?: string }> = [];
+    events.on('contacts', () => order.push('contacts'));
+    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
+    events.on('messages', (key, rows) => {
+      order.push(`messages:${key}`);
+      snapshots.push({ key, count: rows.length });
+    });
+
+    // The contact sync reconciles the sender. No retry follows.
+    reconcileAlice(ctx);
+
+    expect(state.getContact('c:aabbccddeeff')).toBeNull();
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toEqual([]);
+    const real = state.getMessagesForKey(`c:${PK}`);
+    expect(real.map((m) => m.body)).toEqual(['hello', 'again']);
+    expect(real.every((m) => m.fromPublicKeyHex === PK)).toBe(true);
+    expect(upserted).toEqual([
+      { key: `c:${PK}`, from: PK },
+      { key: `c:${PK}`, from: PK },
+    ]);
+    expect(snapshots).toEqual([
+      { key: 'c:aabbccddeeff', count: 0 },
+      { key: `c:${PK}`, count: 2 },
+    ]);
+    // The real contact is in place before the messages snapshot lands.
+    expect(order.lastIndexOf('contacts')).toBeLessThan(order.indexOf(`messages:c:${PK}`));
+  });
+
+  it('emits no messages snapshot when the reconciled placeholder had no DMs', () => {
+    const { ctx, state, events } = makeCtx();
+    state.upsertContact({ key: 'c:aabbccddeeff', publicKeyHex: 'aabbccddeeff', name: '(aabbccddeeff)', kind: 'chat' });
+    const keys: string[] = [];
+    events.on('messages', (key) => keys.push(key));
+    events.on('messageUpserted', (m) => keys.push(m.id));
+    reconcileAlice(ctx);
+    expect(state.getContact('c:aabbccddeeff')).toBeNull();
+    expect(keys).toEqual([]);
+  });
+
+  it('merges a retry that lands after reconciliation into the moved row', () => {
+    const { ctx, state, events } = makeCtx();
+    const upserted: Array<{ key: string; from?: string }> = [];
+    const snapshots: Array<{ key: string; count: number }> = [];
+    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
+    events.on('messages', (key, rows) => snapshots.push({ key, count: rows.length }));
+
+    // First attempt: the sender isn't a contact yet, so it lands on a placeholder.
+    directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 4), ctx);
+    expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(1);
+
+    // The contact sync reconciles the sender, removes the placeholder and moves the DM.
+    reconcileAlice(ctx);
     expect(state.getContact('c:aabbccddeeff')).toBeNull();
     upserted.length = 0;
     snapshots.length = 0;
 
-    // A retry of the same DM now arrives and merges into the existing row.
+    // A retry of the same DM now arrives and merges into the moved row.
     directMessagesFeature.handle(0x10, dmFrame('aabbccddeeff', 77, 'hello', 8), ctx);
 
     const real = state.getMessagesForKey(`c:${PK}`);
@@ -520,10 +573,7 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
     expect(real[0].meta?.timesHeard).toBe(2);
     expect(state.getMessagesForKey('c:aabbccddeeff')).toHaveLength(0);
     expect(upserted).toEqual([{ key: `c:${PK}`, from: PK }]);
-    expect(snapshots).toEqual([
-      { key: 'c:aabbccddeeff', count: 0 },
-      { key: `c:${PK}`, count: 1 },
-    ]);
+    expect(snapshots).toEqual([{ key: `c:${PK}`, count: 1 }]);
   });
 
   it('keeps distinct DMs apart: different text, timestamp, sender or txt type', () => {

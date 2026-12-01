@@ -9,7 +9,31 @@ carry behaviour changes.
 
 ## Unreleased
 
+### Changed
+
+- **Inbound channel messages carry their hop count.** Channel messages now set
+  `meta.hops` and `meta.direct` from the frame's `path_len` byte, by the same
+  rule as DMs: a flood arrival sets `hops` (`0` = heard straight from the
+  sender), and a non-flood arrival (`path_len` `0xFF`) sets `direct: true`
+  with no `hops`. When a channel message is merged again, through a
+  re-delivery or a late RX-log copy, `hops`/`direct` keep describing the
+  first reception and the copy's routes still join `paths`. Consumers that
+  assumed these fields only appear on DMs will now see them on channel
+  messages too. ([#51](https://github.com/andyshinn/meshcore-ts/issues/51))
+
 ### Fixed
+
+- **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
+  replies carry no request id, so the session matches them to commands in
+  write order. A command that timed out used to drop out of that queue, and
+  its reply, if it came late, settled the next command instead: a late
+  `RESP_OK` to a timed-out `sendChannelText` reported the next send as sent,
+  and a late `RESP_ERR` could fail an unrelated getter. A timed-out command now
+  keeps its place for 5 s, and its late reply (or, for a typed request, its
+  late typed reply) is dropped there. If the reply was lost instead, the next
+  command sent in that window can time out in its place; that command leaves
+  no placeholder, so commands after it get their own replies.
+  ([#52](https://github.com/andyshinn/meshcore-ts/issues/52))
 
 - **`setRadioParams` sends the frequency in kHz.** `CMD_SET_RADIO_PARAMS`
   wrote `frequencyHz` straight into the frame, but the firmware reads that
@@ -25,6 +49,23 @@ carry behaviour changes.
   handler threw with an unhandled rejection and the bot never advertised. Both
   now call a shared `syncClockAndAdvert` helper that logs the refused sync and
   still sends the advert. ([#53](https://github.com/andyshinn/meshcore-ts/issues/53))
+- **A throwing listener no longer crashes the process from the contacts
+  bulk-sync watchdog.** When a contact sync stalls, the idle watchdog flushes
+  the coalesced `contacts` / `discovered` snapshots from a timer, so a listener
+  that threw became an uncaught exception, which ends the process under Node's
+  defaults, with a stack trace pointing only at the timer. The watchdog now
+  logs the failure (`contacts bulk flush failed: …`) instead. A listener that
+  throws on `contacts` also no longer stops the `discovered` snapshot from
+  being flushed. ([#8](https://github.com/andyshinn/meshcore-ts/issues/8))
+- **DMs from a new sender follow the sender's contact once it is known.** A
+  DM from a sender not yet in the contact list is filed under a placeholder
+  contact, `c:<6-byte-prefix>`. When the real contact later arrived (contact
+  sync or advert), the placeholder was removed but its messages stayed behind,
+  so `getMessagesForKey('c:<fullPubKey>')` missed them unless the sender
+  happened to retry. Reconciling the contact now moves those messages to the
+  real contact's key, widens a prefix-only `fromPublicKeyHex` to the full key,
+  emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
+  `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
 
 ## 0.10.1
 

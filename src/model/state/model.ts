@@ -262,6 +262,26 @@ export class SessionState {
     this.messages.set(merged.id, merged);
   }
 
+  /** Move every message keyed `fromKey` to `toKey`. Used when a placeholder
+   *  contact (`c:<prefix>`) is reconciled to the real contact. A
+   *  `fromPublicKeyHex` that holds only a prefix of `publicKeyHex` is widened to
+   *  the full key; any other value (including an omitted owner sender) is kept.
+   *  Returns the moved messages, as stored after the move. */
+  rekeyMessages(fromKey: string, toKey: string, publicKeyHex: string): Message[] {
+    if (fromKey === toKey) return [];
+    const fullHex = publicKeyHex.toLowerCase();
+    const moved: Message[] = [];
+    for (const [id, m] of this.messages) {
+      if (m.key !== fromKey) continue;
+      const from = m.fromPublicKeyHex;
+      const widen = from !== undefined && from.length < fullHex.length && fullHex.startsWith(from.toLowerCase());
+      const next: Message = { ...m, key: toKey, ...(widen ? { fromPublicKeyHex: publicKeyHex } : {}) };
+      this.messages.set(id, next);
+      moved.push(next);
+    }
+    return moved;
+  }
+
   setMessageState(id: string, state: MessageState): void {
     const existing = this.messages.get(id);
     if (existing) this.messages.set(id, { ...existing, state });
