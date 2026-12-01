@@ -90,6 +90,10 @@ carry behaviour changes.
   before its leading bytes were sent and the radio reported the name with a
   trailing `U+FFFD`.
 
+- **`setDevicePin` updates `DeviceInfo.blePin`.** The firmware stores the PIN
+  and acks, but the session kept the old `blePin` until the next
+  `DEVICE_QUERY`. On success it now sets `blePin` and emits `deviceInfo`.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a

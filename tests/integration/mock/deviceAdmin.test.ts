@@ -121,12 +121,11 @@ describe('setDevicePin', () => {
     expect(radio.state.prefs.blePin).toBe(0);
   });
 
-  // Library bug (minor). DeviceInfo.blePin is the session's copy of
-  // `_prefs.ble_pin`, which firmware stores and acks
-  // (upstream examples/companion_radio/MyMesh.cpp:1839-1852), but
-  // `setDevicePin` does not update it on RESP_OK, so state and the
-  // `deviceInfo` event lag until the next DEVICE_QUERY.
-  test.fails('updates DeviceInfo.blePin on success', async ({ radio, transport }) => {
+  // DeviceInfo.blePin is the session's copy of `_prefs.ble_pin`, which
+  // firmware stores and acks (upstream
+  // examples/companion_radio/MyMesh.cpp:1839-1852), so `setDevicePin` updates
+  // it on RESP_OK rather than waiting for the next DEVICE_QUERY.
+  test('updates DeviceInfo.blePin on success', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
     await drive(session.setDevicePin(246810));

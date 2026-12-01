@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createDeviceAdminRuntime,
   type DeviceAdminRuntime,
@@ -15,6 +15,8 @@ import {
 import type { FeatureContext } from '../../src/features/feature';
 import { createReplyOrderRuntime } from '../../src/features/replyOrder';
 import { FeatureDisabledError } from '../../src/model/errors';
+import type { DeviceInfo } from '../../src/model/types';
+import { makeSession } from '../support/harness';
 
 const hex = (b: Buffer) => b.toString('hex');
 const KEY = 'ab'.repeat(64); // 64-byte ed25519 expanded private key
@@ -158,5 +160,42 @@ describe('deviceAdmin: export FIFO + dual-reply correlation (rt-relocated)', () 
     await expect(a).rejects.toThrow('disconnected');
     await expect(b).rejects.toThrow('disconnected');
     expect(rt.pendingExports).toHaveLength(0);
+  });
+});
+
+describe('deviceAdmin: setDevicePin', () => {
+  /** A connected session with the handshake's writes cleared. */
+  function connected() {
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    transport.sent.length = 0;
+    const sentPin = (): boolean => transport.sent.some((f) => f[0] === 0x25);
+    return { session, transport, sentPin };
+  }
+
+  it('updates DeviceInfo.blePin and emits deviceInfo once the radio acks', async () => {
+    const { session, transport, sentPin } = connected();
+    const seen: DeviceInfo[] = [];
+    session.events.on('deviceInfo', (d) => seen.push(d));
+
+    const p = session.setDevicePin(246810);
+    await vi.waitFor(() => expect(sentPin()).toBe(true));
+    transport.receive(Uint8Array.from([0x00])); // RESP_OK
+    await p;
+
+    expect(session.state.getDeviceInfo().blePin).toBe(246810);
+    expect(seen.map((d) => d.blePin)).toEqual([246810]);
+  });
+
+  it('leaves DeviceInfo.blePin alone when the radio refuses', async () => {
+    const { session, transport, sentPin } = connected();
+    const before = session.state.getDeviceInfo().blePin;
+
+    const p = session.setDevicePin(246810);
+    await vi.waitFor(() => expect(sentPin()).toBe(true));
+    transport.receive(Uint8Array.from([0x01, 0x06])); // RESP_ERR ILLEGAL_ARG
+    await expect(p).rejects.toThrow();
+
+    expect(session.state.getDeviceInfo().blePin).toBe(before);
   });
 });
