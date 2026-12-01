@@ -154,6 +154,24 @@ describe('ack FIFO tombstones', () => {
     expect((await c).ok).toBe(true);
   });
 
+  it('removes the tombstone of a typed request whose write fails after its timeout', async () => {
+    // The write hangs past the 5 s timeout and then fails, so the frame never
+    // reached the radio and no late answer is coming for its tombstone.
+    vi.spyOn(transport, 'send').mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error('write failed')), 6_000)),
+    );
+    const t = session.getDeviceTime().catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await t).toBeInstanceOf(Error);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const { p: b } = await send('b');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG); // B's own answer, not dropped
+    const rb = await b;
+    expect(rb.ok).toBe(false);
+    expect(rb.errorCode).toBe(0x06);
+  });
+
   it('removes tombstones on disconnect', async () => {
     const { p: a } = await send('a');
     await vi.advanceTimersByTimeAsync(5_000);
