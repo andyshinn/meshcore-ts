@@ -81,6 +81,42 @@ carry behaviour changes.
   emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
   `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
 
+- **Repeat mode is read back from the radio.** Firmware 9+ reports client
+  repeat in `RESP_DEVICE_INFO` (byte 80), but the session never copied it into
+  `RadioSettings.repeatMode`, so a fresh session said repeat was off on a radio
+  that repeats, and an app that saved radio params from that state turned it
+  off. `DEVICE_INFO` now sets `repeatMode` (and emits `radioSettings` when it
+  changes), the same way it already set `pathHashMode`.
+
+- **A refused TX power no longer leaves stale radio settings.** The firmware
+  saves and applies the modulation (frequency, bandwidth, SF, CR, repeat) as
+  soon as it acks `CMD_SET_RADIO_PARAMS`, before the TX power frame is sent.
+  When the TX power was then refused, `setRadioParams` returned `false` and
+  kept the old modulation in `RadioSettings` while the radio ran the new one.
+  It still returns `false`, but `RadioSettings` now takes the acked modulation
+  (keeping the old TX power) and `radioSettings` is emitted.
+
+- **`setAdvertName` stores the name the radio keeps.** The firmware keeps at
+  most 31 bytes of the advert name. The session stored the full string in
+  `DeviceIdentity.name` and `Owner.name` until the next handshake. It now
+  stores the cut name. The cut also moves back to a character boundary: a
+  multi-byte character that would straddle byte 31 is dropped whole, where
+  before its leading bytes were sent and the radio reported the name with a
+  trailing `U+FFFD`.
+
+- **`setDevicePin` updates `DeviceInfo.blePin`.** The firmware stores the PIN
+  and acks, but the session kept the old `blePin` until the next
+  `DEVICE_QUERY`. On success it now sets `blePin` and emits `deviceInfo`.
+
+- **`DeviceCapabilities.identityKeyIO` is set on firmware that has the
+  commands.** It was gated on firmware version code 25, which no firmware
+  reports (1.17.1 is 13, 1.18.0 is 14), so it was always `false`.
+  `CMD_EXPORT_PRIVATE_KEY` / `CMD_IMPORT_PRIVATE_KEY` are in every build from
+  version code 2 (companion v1.0.0), so the flag is now `true` from 2. It means
+  the firmware version knows the commands: a build can still compile either
+  out, and then `exportPrivateKey` / `importPrivateKey` reject with
+  `FeatureDisabledError`, as before.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a

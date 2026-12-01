@@ -1,12 +1,38 @@
-import type { Buffer } from 'node:buffer';
+import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { encodeSetAdvertLatLon, encodeSetAdvertName, encodeSetOtherParams } from '../../src/features/advert';
+import {
+  encodeSetAdvertLatLon,
+  encodeSetAdvertName,
+  encodeSetOtherParams,
+  truncateAdvertName,
+} from '../../src/features/advert';
 
 const hex = (b: Buffer) => b.toString('hex');
 
 describe('advert encode', () => {
   it('encodeSetAdvertName appends the UTF-8 name', () => {
     expect(hex(encodeSetAdvertName('Hand'))).toBe('0848616e64');
+  });
+
+  it('encodeSetAdvertName cuts the name to the 31 bytes firmware keeps', () => {
+    const out = encodeSetAdvertName('Summit Relay Station North Ridge 7'); // 34 bytes
+    expect(out.length).toBe(1 + 31);
+    expect(out.subarray(1).toString('utf8')).toBe('Summit Relay Station North Ridg');
+  });
+
+  it('encodeSetAdvertName never splits a multi-byte character', () => {
+    // 29 ASCII bytes + '€' (3 bytes) = 32: the euro sign would straddle byte 31.
+    const out = encodeSetAdvertName(`${'a'.repeat(29)}€`);
+    expect(hex(out.subarray(1))).toBe(Buffer.from('a'.repeat(29)).toString('hex'));
+  });
+
+  it('truncateAdvertName keeps names within 31 bytes and cuts longer ones on a character boundary', () => {
+    expect(truncateAdvertName('Hand')).toBe('Hand');
+    expect(truncateAdvertName('a'.repeat(31))).toBe('a'.repeat(31));
+    expect(truncateAdvertName('a'.repeat(32))).toBe('a'.repeat(31));
+    expect(truncateAdvertName(`${'a'.repeat(28)}€x`)).toBe(`${'a'.repeat(28)}€`); // exactly 31 bytes
+    expect(truncateAdvertName(`${'a'.repeat(29)}€`)).toBe('a'.repeat(29));
+    expect(truncateAdvertName(`${'a'.repeat(28)}🙂`)).toBe('a'.repeat(28)); // 4-byte character
   });
 
   it('encodeSetAdvertLatLon writes signed micro-degrees (9-byte form)', () => {
