@@ -5,6 +5,7 @@ import type { FeatureContext } from '../../src/features/feature';
 import {
   buildAnonReplyPath,
   createAdminCorrRuntime,
+  failOldestAdminSend,
   registerAdminHooks,
   repeaterAdminFeature,
   repeaterLogin,
@@ -14,10 +15,11 @@ import {
   resetAdmin,
   sendAnonReq,
   sendBinaryReq,
+  sendStatusReq,
   sendTelemetryReq,
 } from '../../src/features/repeaterAdmin';
 import type { SessionState } from '../../src/model/state/model';
-import { CLI_STALE_REPLY_GUARD_MS, CLI_STALE_REPLY_WINDOW_MS } from '../../src/model/timeouts';
+import { ADMIN_SENT_TIMEOUT_MS, CLI_STALE_REPLY_GUARD_MS, CLI_STALE_REPLY_WINDOW_MS } from '../../src/model/timeouts';
 import type { Contact } from '../../src/model/types';
 import { PUSH, TXT_TYPE } from '../../src/protocol/codes';
 import { addContact as addFixtureContact, makeFeatureCtx as makeCtx, PK } from '../support/featureCtx';
@@ -270,6 +272,90 @@ describe('repeaterAdmin: sendBinaryReq (generic)', () => {
     repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, resp, ctx);
 
     await expect(p.then((b) => b.toString('hex'))).resolves.toBe('abcd');
+  });
+});
+
+// RESP_SENT / RESP_ERR carry no request id, so admin sends are paired with
+// them in write order. A send whose RESP_SENT wait times out keeps its slot as
+// a tombstone, so its late reply is dropped instead of being credited to the
+// next send (the #52 scheme, for the admin queue).
+describe('repeaterAdmin: admin RESP_SENT tombstones', () => {
+  function setup() {
+    vi.useFakeTimers();
+    const h = makeCtx();
+    addContact(h.state);
+    registerAdminHooks(h.ctx);
+    return h;
+  }
+  const req = Buffer.from([0x05, 0x00, 0x00]);
+
+  it("does not give a timed-out send's late RESP_SENT to the next send", async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    const b = sendBinaryReq(ctx, `c:${PK}`, req);
+    directMessagesFeature.handle(0x06, sentTag('11111111'), ctx); // the status request's late RESP_SENT
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx); // B's own
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('22222222', Buffer.from([0xab])), ctx);
+    await expect(b.then((r) => r.toString('hex'))).resolves.toBe('ab');
+  });
+
+  it("drops a timed-out send's late RESP_ERR", async () => {
+    const { ctx } = setup();
+    const a = sendBinaryReq(ctx, `c:${PK}`, req).catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await a).toMatchObject({ message: expect.stringMatching(/RESP_SENT timed out/) });
+
+    const b = sendBinaryReq(ctx, `c:${PK}`, req);
+    failOldestAdminSend(ctx, 0x03); // A's late RESP_ERR
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('22222222', Buffer.from([0xcd])), ctx);
+    await expect(b.then((r) => r.toString('hex'))).resolves.toBe('cd');
+  });
+
+  it('lets later sends get their own reply once the tombstone of a lost reply expires', async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    // The status request's RESP_SENT never comes.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
+
+    const b = sendBinaryReq(ctx, `c:${PK}`, req);
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('22222222', Buffer.from([0xef])), ctx);
+    await expect(b.then((r) => r.toString('hex'))).resolves.toBe('ef');
+  });
+
+  it('does not chain tombstones when a lost reply makes the next send time out', async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    // The status request's RESP_SENT was lost, so its tombstone takes B's and
+    // B times out.
+    const b = sendBinaryReq(ctx, `c:${PK}`, req).catch((err: Error) => err);
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await b).toMatchObject({ message: expect.stringMatching(/RESP_SENT timed out/) });
+
+    // B's RESP_SENT may have been the one the tombstone took, so B leaves no
+    // tombstone: C, sent straight away, gets its own.
+    expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
+    const c = sendBinaryReq(ctx, `c:${PK}`, req);
+    directMessagesFeature.handle(0x06, sentTag('33333333'), ctx);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('33333333', Buffer.from([0x01])), ctx);
+    await expect(c.then((r) => r.toString('hex'))).resolves.toBe('01');
+  });
+
+  it('removes tombstones on reset', async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(ctx.rt.adminCorr.adminSentQueue).toHaveLength(1);
+    resetAdmin(ctx, 'disconnected');
+    expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
   });
 });
 

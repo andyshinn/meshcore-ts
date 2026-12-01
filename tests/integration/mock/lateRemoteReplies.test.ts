@@ -130,16 +130,17 @@ describe('tag-matched responses', () => {
     expect(events.of('repeaterTelemetry')).toEqual([[expect.objectContaining({ contactKey: key })]]);
   });
 
-  // Library bug. The ADMIN RESP_SENT queue has the #52 problem that #68 fixed
-  // for RESP_OK / RESP_ERR: a send that times out waiting for RESP_SENT
-  // (ADMIN_SENT_TIMEOUT_MS, 5 s) is dropped from the queue, so its late
-  // RESP_SENT is credited to the next admin send. A binary request takes its
-  // response tag from that RESP_SENT, so it waits on the wrong tag, drops its
-  // own response, and times out after 20 s. Firmware answers every
+  // Regression. The admin RESP_SENT queue had the #52 problem that #68 fixed
+  // for RESP_OK / RESP_ERR: a send that timed out waiting for RESP_SENT
+  // (ADMIN_SENT_TIMEOUT_MS, 5 s) was dropped from the queue, so its late
+  // RESP_SENT was credited to the next admin send. A binary request takes its
+  // response tag from that RESP_SENT, so it waited on the wrong tag, dropped
+  // its own response, and timed out after 20 s. Firmware answers every
   // CMD_SEND_STATUS_REQ / CMD_SEND_BINARY_REQ with RESP_CODE_SENT or RESP_ERR
   // (companion_radio MyMesh.cpp, the CMD_SEND_STATUS_REQ branch), so the
-  // RESP_SENT is late, not lost.
-  test.fails("a timed-out status request's late RESP_SENT does not give the next binary request its tag", async ({
+  // RESP_SENT is late, not lost; the timed-out slot now stays queued as a
+  // tombstone that drops it.
+  test("a timed-out status request's late RESP_SENT does not give the next binary request its tag", async ({
     world,
     radio,
     transport,

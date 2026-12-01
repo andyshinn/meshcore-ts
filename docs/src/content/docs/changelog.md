@@ -23,6 +23,18 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A late admin `RESP_SENT` no longer goes to the next admin send.** Logins,
+  status requests, traces and binary / anon requests are paired with the
+  radio's `RESP_SENT` / `RESP_ERR` in write order. A send that waited longer
+  than `Models.ADMIN_SENT_TIMEOUT_MS` (5 s) for it used to drop out of that
+  queue, so its late `RESP_SENT` was credited to the next admin send. A
+  `sendBinaryRequest` that got it waited on the wrong tag, dropped its own
+  response and timed out after 20 s. The timed-out send now keeps its place
+  for another 5 s and its late reply is dropped there, as #52 does for
+  `RESP_OK` / `RESP_ERR`. If the reply was lost rather than late, the next
+  admin send in that window can time out in its place; that send leaves no
+  placeholder, so sends after it get their own replies.
+
 - **`repeaterRequestAvgMinMax` no longer reports padding as series.** The
   firmware hands the reply over zero-padded to the 16-byte cipher block, and
   `parseAvgMinMax` decoded that tail as extra channel-0 "Digital input"
