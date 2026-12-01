@@ -18,7 +18,7 @@ describe('radioParams encode', () => {
     });
     expect(base.length).toBe(11);
     expect(base[0]).toBe(0x0b);
-    expect(base.readUInt32LE(1)).toBe(915_000_000);
+    expect(base.readUInt32LE(1)).toBe(915_000); // kHz on the wire
     expect(base.readUInt32LE(5)).toBe(250_000);
     expect(base[9]).toBe(11);
     expect(base[10]).toBe(5);
@@ -32,5 +32,16 @@ describe('radioParams encode', () => {
     });
     expect(withRepeat.length).toBe(12);
     expect(withRepeat[11]).toBe(1);
+  });
+
+  it('encodeSetRadioParams writes freq in kHz, rounding sub-kHz remainders', () => {
+    const frame = encodeSetRadioParams({
+      frequencyHz: 910_525_400,
+      bandwidthHz: 62_500,
+      spreadingFactor: 7,
+      codingRate: 5,
+    });
+    expect(frame.readUInt32LE(1)).toBe(910_525);
+    expect(frame.readUInt32LE(5)).toBe(62_500);
   });
 });
