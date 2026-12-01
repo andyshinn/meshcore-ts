@@ -107,6 +107,38 @@ carry behaviour changes.
   `parseAvgMinMax` decoded that tail as extra channel-0 "Digital input"
   entries; a sensor with no series answered one or two of them. The parser now
   stops at an all-zero tail, as the telemetry parser already did.
+- **A command answered `RESP_OK` / `RESP_ERR` no longer reports a timeout or a
+  dropped link as a radio error.** Commands such as `setDeviceTime`,
+  `setTuningParams`, `setDevicePin`, `shareContact`, `importContact`,
+  `setFloodScopeKey`, `signData` and the raw-data sends used to reject with an
+  `Errors.ProtocolError` with no `errorCode` when the radio did not answer or
+  the link dropped, which looked the same as a `RESP_ERR` without an error
+  byte (the handshake logged a timed-out clock set as "radio returned an
+  error"). They now reject `Errors.ProtocolTimeoutError` on a timeout and a
+  plain `Error` naming the reason (`transport disconnected`, `session
+  stopped`) when the link goes first, as typed requests already did.
+  `ProtocolError` now always means the radio refused the command. Code that
+  caught `ProtocolError` to handle every failure should catch these too.
+
+- **The connect handshake reads the radio's auto-add config.** Until the app
+  called `requestAutoAddConfig()`, the session assumed every contact type
+  auto-adds with overwrite-oldest on, while firmware defaults to none
+  (`autoadd_config = 0`). On a radio set to manual add, every advert from a
+  type the radio refused made the session walk the whole contact table, and
+  `getAutoAddConfig()` reported `overwriteOldest: true`. The handshake now
+  sends `CMD_GET_AUTOADD_CONFIG` right after `APP_START`, so `autoAddConfig`
+  is emitted and state follows the radio from the start of each connection.
+  Firmware before v1.12.0 has no such command and answers `RESP_ERR`; the
+  handshake carries on and keeps the library defaults, as before.
+
+- **A link drop cancels the connect handshake.** The handshake used to keep
+  running after a disconnect: on a dead link it went on reporting
+  `syncProgress` up to `done 40/40`, and on a reconnect within about 2 s the
+  old and new handshakes both ran on the new link (two channel enumerations,
+  two battery / clock / drain rounds, progress jumping between the two). A
+  handshake now stops at its next step once its connection is torn down, so
+  the teardown's reset to `idle` is the last progress it reports and a
+  reconnect runs exactly one handshake.
 
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in

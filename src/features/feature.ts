@@ -55,8 +55,9 @@ export interface FeatureContext {
   writeExpectingReply(frame: Buffer, replyCode: number, onErr?: (ack: AckResult) => void): Promise<void>;
   /** Send a frame and await its reply. With `expect`, resolves the next inbound
    *  frame whose code === expect (a typed GET reply). Without `expect`, awaits
-   *  the next RESP_OK/RESP_ERR and rejects with ProtocolError on RESP_ERR;
-   *  with `orDisabled`, a RESP_DISABLED in its place (a build-gated command
+   *  the next RESP_OK/RESP_ERR and rejects with ProtocolError on RESP_ERR,
+   *  ProtocolTimeoutError when neither arrives in time, and a plain Error
+   *  naming the reason when the link drops first; with `orDisabled`, a RESP_DISABLED in its place (a build-gated command
    *  compiled out) rejects FeatureDisabledError. */
   request(frame: Buffer, opts?: { expect?: number; timeoutMs?: number; orDisabled?: boolean }): Promise<Buffer>;
   /** Send a frame and await either its typed reply (code === expect) OR a

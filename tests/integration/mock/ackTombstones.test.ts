@@ -81,9 +81,8 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
     faultReplyTo(radio, transport.faults, 'SET_DEVICE_TIME', { delayMs: LATE_MS });
     const a = track(session.setDeviceTime(PAST_SECS));
     await settle(REQUEST_TIMEOUT_MS);
-    // A timeout surfaces as a ProtocolError with no error code (session.ts `request`).
-    expect(a.error).toBeInstanceOf(Errors.ProtocolError);
-    expect(a.error).toMatchObject({ errorCode: undefined });
+    // A timeout rejects ProtocolTimeoutError, not a ProtocolError a bare RESP_ERR would.
+    expect(a.error).toBeInstanceOf(Errors.ProtocolTimeoutError);
 
     // A's late RESP_ERR arrives first, then B's own RESP_OK.
     const b = track(session.sendChannelText(pub, 'b'));
@@ -145,7 +144,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
       });
       // The handshake's SET_DEVICE_TIME times out; the handshake logs it and goes on.
       await settle(REQUEST_TIMEOUT_MS);
-      expect(logs.map((l) => l.message)).toContain('radio clock sync not applied: radio returned an error');
+      expect(logs.map((l) => l.message)).toContain('radio clock sync not applied: timeout waiting for frame 0x00');
 
       // The user's own clock set, which the radio refuses, is answered right
       // behind the handshake's late RESP_OK.

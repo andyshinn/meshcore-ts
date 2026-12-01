@@ -225,7 +225,7 @@ export async function setChannel(ctx: FeatureContext, idx: number, name: string,
   try {
     // ctx.request (no `expect`) wraps the session's RESP_OK/ERR ack FIFO with
     // the same timeout the old awaitAck(SET_CHANNEL_TIMEOUT_MS) used; it throws
-    // ProtocolError on RESP_ERR/timeout, which the catch maps to false.
+    // on RESP_ERR, timeout or disconnect, which the catch maps to false.
     await ctx.request(encodeSetChannel(idx, name, secretHex), {
       timeoutMs: SET_CHANNEL_TIMEOUT_MS,
     });

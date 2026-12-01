@@ -7,6 +7,7 @@ const CMD_SET_DEVICE_TIME = 0x06;
 const CMD_GET_NEXT_MSG = 0x0a; // the handshake's last step, the inbox drain
 const CMD_GET_CHANNEL = 0x1f;
 const RESP_CONTACTS_START = 0x02;
+const RESP_AUTOADD_CONFIG = 0x19;
 const RESP_END_OF_CONTACTS = 0x04;
 const HOST_EPOCH = 1_800_000_000;
 
@@ -22,6 +23,8 @@ async function connectThroughContacts(opts?: { syncTimeOnConnect?: boolean }) {
   const { session, transport } = makeSession(opts);
   transport.setState('connected');
   await vi.advanceTimersByTimeAsync(200);
+  deliver(transport, Buffer.from([RESP_AUTOADD_CONFIG, 0x00, 0x00]));
+  await vi.advanceTimersByTimeAsync(100);
   deliver(transport, Buffer.from([RESP_CONTACTS_START, ...u32le(0)]));
   deliver(transport, Buffer.from([RESP_END_OF_CONTACTS, ...u32le(0)]));
   // 40 channel slots × 50 ms write gap, plus the batt/storage write.
