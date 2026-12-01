@@ -85,8 +85,8 @@ Radio params, tuning params, advert name and location, other params, custom vars
 (key, region, default), battery and storage, device time, device PIN, private key export and import, `signData`
 (signature verified against `radio.publicKey`), reboot, allowed repeat frequencies, local stats.
 
-GPS and factory reset: the mock lists GPS / OTA hardware commands as not implemented. Check each; where the mock
-has no behaviour, leave the unit test as the only cover and list the gap in the suite README.
+GPS config goes through `SET_CUSTOM_VAR` and factory reset has a mock handler, so both are testable (phase 0
+checked `setGpsConfig` with `radio: { customVars: { gps: '0', gps_interval: '900' } }`).
 
 ### 5. Remote admin
 
@@ -121,6 +121,23 @@ The scenarios the unit tests for #46, #48 and #52 simulate, now with the mock pr
 Suite README (how to run, how to read a transcript, known mock gaps), a short contributor note in the docs site,
 changelog entry.
 
+## Phase 0 outcome
+
+The gate passed (`f669c06`). What later phases must know:
+
+- Helpers live in `tests/integration/mock/support/mockRadio.ts`: `test`, `connect({ radio, transport }, opts)`,
+  `advanceUntil(predicate, opts)`, `settle(ms)`, `keyOf(node)`, `START_TIME`.
+- `connect()` waits until the post-handshake drain is answered (`until: 'idle'`), not just `phase === 'done'`, so
+  no `GET_DEVICE_TIME` / `SET_DEVICE_TIME` is in flight when it returns.
+- The mock's `expectCommand` / `waitForPush` do not advance a `'vitest'` clock; use `settle` / `advanceUntil`.
+- Strict mode is on, and the fixture fails any test that ends with `world.warnings` non-empty.
+- The clock starts at a fixed `START_TIME`; set a node's `rtc` to skew a radio clock.
+- `test.override({ mockRadioOptions })` replaces the whole options object.
+- `connect()` needs fake timers, so the TCP tests need a real-clock variant.
+- `tests/integration/inbound`, `outbound` and `transport` already hold 34 Loopback-based tests that are not part
+  of this suite. Mock-based tests go in `tests/integration/mock/` to keep the two apart.
+- Phase 6 depends on PR #68 (ack tombstones), which is not on `main` yet.
+
 ## When a test fails
 
 Upstream firmware `main` is the authority, not either TypeScript project.
@@ -142,7 +159,13 @@ Upstream firmware `main` is the authority, not either TypeScript project.
   `expectCommand` / `waitForPush` advance a `'vitest'` clock) would remove hard-coded durations.
 - **Stale meshcore-ts dev dependency.** The mock dev-depends on `@andyshinn/meshcore-ts@^0.9.0`, which excludes
   0.10.x, so its own client tests do not run against the current session.
-- **GPS commands.** Not implemented, so `setGpsConfig` cannot be integration-tested.
+- **Repeater CLI gaps.** `gps …`, `start ota` and `erase` are not implemented (companion-side GPS works).
+- **Strict-mode errors are swallowed by the client.** A fixture option such as `failOnWarnings` would replace
+  our `noMockWarnings` fixture.
+- **Frames dropped by a fault look delivered** in the frame log and transcript.
+- **Fake-timer start time** defaults to real now; a `startTime` option would make transcripts deterministic.
+- **Transcript header** can show real time while frames show fake time.
+- **`frameLog.format()`** has no `collapse` option.
 
 ## Risks
 

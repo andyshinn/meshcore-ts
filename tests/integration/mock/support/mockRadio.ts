@@ -1,7 +1,7 @@
 import { type MockRadio, toHex } from '@andyshinn/meshcore-mock-radio';
 import { createMockRadioTest, DEFAULT_FAKE_TIMERS } from '@andyshinn/meshcore-mock-radio/vitest';
 import { expect, onTestFinished, vi } from 'vitest';
-import { MeshCoreSession, type MeshCoreSessionOptions, Ports } from '../../../src/index.js';
+import { MeshCoreSession, type MeshCoreSessionOptions, Ports } from '../../../../src/index.js';
 
 /**
  * Fake-clock start for every test: a fixed instant so timestamps (and so the
