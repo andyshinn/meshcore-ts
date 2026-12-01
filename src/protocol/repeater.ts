@@ -563,8 +563,9 @@ const STATUS_FIELDS: StatDescriptor[] = [
 
 // Decode as much of the status blob as the payload actually carries. Truncated
 // and legacy (pre-v1.12.0) frames are prefixes of the same struct, so stopping at
-// the first field that doesn't fit yields every field that is present.
-function decodeStatusFields(b: Buffer): StatusField[] {
+// the first field that doesn't fit yields every field that is present. `b` is
+// the status blob alone (a PUSH_STATUS_RESPONSE payload past its 6-byte prefix).
+export function decodeStatusFields(b: Buffer): StatusField[] {
   const fields: StatusField[] = [];
   for (const f of STATUS_FIELDS) {
     if (b.length < f.offset + f.size) break;

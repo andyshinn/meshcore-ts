@@ -22,6 +22,7 @@ import {
   buildSendSelfTelemetryReq,
   buildSendStatusReq,
   buildSendTracePath,
+  decodeStatusFields,
   type LocalStats,
   type LoginSuccess,
   type NeighboursPage,
@@ -126,6 +127,9 @@ export interface AdminCorrRuntime {
   pendingCli: Map<string, PendingCli>;
   /** Late CLI replies still owed, by 6B sender prefix hex. */
   staleCli: Map<string, StaleCliReplies>;
+  /** The RESP_SENT tag of the newest status request to each contact, by
+   *  contact key, while its reply may still arrive by tag. See awaitStatusByTag. */
+  statusTags: Map<string, string>;
   pendingLocalStats: {
     /** The `kind` the reply must carry (the subtype asked for). */
     kind: LocalStats['kind'];
@@ -141,6 +145,7 @@ export function createAdminCorrRuntime(): AdminCorrRuntime {
     meshRequestSlot: null,
     pendingCli: new Map(),
     staleCli: new Map(),
+    statusTags: new Map(),
     pendingLocalStats: null,
   };
 }
@@ -334,6 +339,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
   }
   corr.pendingCli.clear();
   corr.staleCli.clear();
+  corr.statusTags.clear();
   corr.meshRequestSlot = null;
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
@@ -612,7 +618,10 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
   const slot = parkAdminSent(ctx, 'status request', {
     // Nothing waits on a status reply here (it surfaces as an event), but the
     // request still takes the radio's one mesh-request slot.
-    onSent: () => claimMeshRequestSlot(ctx, () => {}),
+    onSent: (sent) => {
+      claimMeshRequestSlot(ctx, () => {});
+      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
+    },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
     },
@@ -624,6 +633,37 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     unparkAdminSent(ctx, slot);
     return { ok: false, error: (err as Error).message };
   }
+}
+
+/** The firmware matches a status reply to the pending status request by the
+ *  repeater's key alone, and hands any reply it doesn't match over as an
+ *  unmatched PUSH_BINARY_RESPONSE carrying the tag from the request's RESP_SENT
+ *  (companion MyMesh.cpp onContactResponse). A status request's own reply goes
+ *  that way when an older request's late reply took the key match first, or
+ *  when a newer mesh request cleared the radio's pending status. Wait on the
+ *  tag too, so that reply is still reported. Only the newest status request to
+ *  a contact waits: an older one's reply would report a stale snapshot. */
+function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string): void {
+  const tags = ctx.rt.adminCorr.statusTags;
+  const previous = tags.get(contactKey);
+  if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
+  tags.set(contactKey, tagHex);
+  const release = (): void => {
+    if (tags.get(contactKey) === tagHex) tags.delete(contactKey);
+  };
+  ctx.admin
+    .awaitTag<Buffer>(tagHex, ADMIN_REPLY_TIMEOUT_MS)
+    .then((payload) => {
+      release();
+      ctx.log.debug(`status response for ${contactKey} matched by tag ${tagHex}`);
+      ctx.events.emit('repeaterStatus', {
+        contactKey,
+        receivedAt: Date.now(),
+        payloadHex: payload.toString('hex'),
+        fields: decodeStatusFields(payload),
+      });
+    }, release)
+    .catch((err) => ctx.log.debug(`status response for ${contactKey}: ${(err as Error).message}`));
 }
 
 /** Request a CayenneLPP telemetry blob from a contact. Returns `ok` once the

@@ -23,6 +23,21 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A status request's own reply is reported when it arrives by tag.** The
+  firmware matches a status reply to the pending status request by the
+  repeater's key alone. When an older request's late reply takes that match,
+  or a newer mesh request clears it, the radio hands the request's own reply
+  over as an unmatched `PUSH_BINARY_RESPONSE` carrying the tag from its
+  `RESP_SENT`, and the session dropped it, so the newest snapshot was lost.
+  `sendStatusReq` now also waits on that tag (for
+  `Models.ADMIN_REPLY_TIMEOUT_MS`, 20 s) and emits the reply as
+  `repeaterStatus`. Only the newest status request to a contact waits this
+  way, so an older request's reply is never reported after a newer one's. A
+  late reply to an older request can still be reported as a newer request's,
+  as before (nothing in that push says which request it answers); the newer
+  request's own snapshot now follows it. `Protocol.decodeStatusFields`, which
+  decodes a bare status blob, is now exported.
+
 - **A late admin `RESP_SENT` no longer goes to the next admin send.** Logins,
   status requests, traces and binary / anon requests are paired with the
   radio's `RESP_SENT` / `RESP_ERR` in write order. A send that waited longer

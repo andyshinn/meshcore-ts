@@ -19,7 +19,12 @@ import {
   sendTelemetryReq,
 } from '../../src/features/repeaterAdmin';
 import type { SessionState } from '../../src/model/state/model';
-import { ADMIN_SENT_TIMEOUT_MS, CLI_STALE_REPLY_GUARD_MS, CLI_STALE_REPLY_WINDOW_MS } from '../../src/model/timeouts';
+import {
+  ADMIN_REPLY_TIMEOUT_MS,
+  ADMIN_SENT_TIMEOUT_MS,
+  CLI_STALE_REPLY_GUARD_MS,
+  CLI_STALE_REPLY_WINDOW_MS,
+} from '../../src/model/timeouts';
 import type { Contact } from '../../src/model/types';
 import { PUSH, TXT_TYPE } from '../../src/protocol/codes';
 import { addContact as addFixtureContact, makeFeatureCtx as makeCtx, PK } from '../support/featureCtx';
@@ -356,6 +361,67 @@ describe('repeaterAdmin: admin RESP_SENT tombstones', () => {
     expect(ctx.rt.adminCorr.adminSentQueue).toHaveLength(1);
     resetAdmin(ctx, 'disconnected');
     expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
+  });
+});
+
+// Firmware matches a status reply to the pending status request by the
+// repeater's key only; a reply it doesn't match (an older request's late reply
+// took the match, or a newer mesh request cleared it) comes as an unmatched
+// PUSH_BINARY_RESPONSE carrying the tag from the request's RESP_SENT.
+describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
+  function statusBlob(battMv: number): Buffer {
+    const b = Buffer.alloc(56);
+    b.writeUInt16LE(battMv, 0);
+    return b;
+  }
+  function setup() {
+    const h = makeCtx();
+    addContact(h.state);
+    registerAdminHooks(h.ctx);
+    const seen: Array<{ contactKey: string; payloadHex: string; fields: unknown[] }> = [];
+    h.events.on('repeaterStatus', (snap) => seen.push(snap));
+    return { ...h, seen };
+  }
+
+  it("reports a status reply that arrives as a PUSH_BINARY_RESPONSE with the request's tag", async () => {
+    const { ctx, seen } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', statusBlob(4200)), ctx);
+    await flush();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].contactKey).toBe(`c:${PK}`);
+    expect(seen[0].payloadHex).toBe(statusBlob(4200).toString('hex'));
+    expect(seen[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2, unit: 'V' });
+  });
+
+  it("drops an older status request's tag-matched reply once a newer one is sent", async () => {
+    const { ctx, seen } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('52525252'), ctx);
+
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', statusBlob(3900)), ctx);
+    await flush();
+    expect(seen).toEqual([]);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('52525252', statusBlob(4100)), ctx);
+    await flush();
+    expect(seen.map((s) => s.payloadHex)).toEqual([statusBlob(4100).toString('hex')]);
+  });
+
+  it('stops waiting on the tag after the reply timeout', async () => {
+    vi.useFakeTimers();
+    const { ctx, seen } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', statusBlob(4200)), ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toEqual([]);
+    expect(ctx.rt.adminCorr.statusTags.size).toBe(0);
   });
 });
 
