@@ -569,8 +569,9 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   };
   // A retry of a DM we already stored (the sender didn't hear our ACK) lands
   // on the same id; upsertMessage merges it and bumps meta.timesHeard. If the
-  // first attempt was stored under a placeholder contact that has since been
-  // reconciled, the merge moves the row to the real contact's key.
+  // first attempt is still keyed to a placeholder contact (reconciliation
+  // normally moves it first — see upsertOnRadioContact), the merge moves the
+  // row to this contact's key.
   const previousKey = existing?.key;
   ctx.state.upsertMessage(message);
   const stored = ctx.state.getMessage(message.id) ?? message;
