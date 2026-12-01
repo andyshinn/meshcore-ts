@@ -223,6 +223,41 @@ describe('TcpTransport (createSocket seam)', () => {
     expect(t.getState()).toBe('connected');
   });
 
+  it('drops a buffered partial frame on a remote close so the next connection is not spliced into it', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    const frames: number[][] = [];
+    t.onData((f) => frames.push([...f]));
+    const first = await connectWith(t, sockets);
+
+    // A truncated frame left in the buffer when the device hangs up: the header
+    // is valid (0x3e, 16 payload bytes) but only 2 payload bytes arrived, so
+    // push() buffers it rather than resyncing past it.
+    first.emit('data', Uint8Array.from([0x3e, 0x10, 0x00, 0xaa, 0xbb]));
+    first.destroy();
+
+    // The first frame on the new connection must arrive intact, not glued onto
+    // the stale 5-byte tail.
+    const second = await connectWith(t, sockets);
+    second.emit('data', wire([1, 2, 3]));
+    expect(frames).toEqual([[1, 2, 3]]);
+  });
+
+  it('drops a buffered partial frame on close() so the next connection is not spliced into it', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    const frames: number[][] = [];
+    t.onData((f) => frames.push([...f]));
+    const first = await connectWith(t, sockets);
+
+    first.emit('data', Uint8Array.from([0x3e, 0x10, 0x00, 0xaa, 0xbb]));
+    await t.close();
+
+    const second = await connectWith(t, sockets);
+    second.emit('data', wire([1, 2, 3]));
+    expect(frames).toEqual([[1, 2, 3]]);
+  });
+
   it('createTcpTransport returns a connectable TcpTransport', () => {
     const t = createTcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => new FakeSocket() });
     expect(t).toBeInstanceOf(TcpTransport);

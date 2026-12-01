@@ -163,6 +163,13 @@ export class TcpTransport implements Transport {
   private release(socket: SocketLike): boolean {
     if (this.socket !== socket) return false;
     this.socket = undefined;
+    // The byte stream ended, so any buffered partial frame is now garbage.
+    // Without this the stale tail splices itself into the first bytes of the
+    // next connection: push() only resyncs on an INVALID header, and a partial
+    // frame's header is valid, so it fabricates one bogus frame and swallows
+    // the real frames behind it. (Firmware likewise forgets its received frame
+    // header when it switches to a new client.)
+    this.deframer.reset();
     return true;
   }
 

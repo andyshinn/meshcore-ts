@@ -31,6 +31,11 @@ carry behaviour changes.
   `close()` while a connect is still dialing now rejects that `connect()` at
   once instead of leaving it to the connect timeout, which used to set the
   transport to `error` later, even if a newer connection was up by then.
+- **`Transports.Tcp` no longer splices a cut-off frame into the next
+  connection.** A partial frame buffered when the socket closed stayed in the
+  de-framer, so after a reconnect the first frames from the device were glued
+  onto it and lost. The buffer is now dropped when the socket closes, as
+  `Transports.Serial` already does.
 
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
