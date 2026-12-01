@@ -166,17 +166,20 @@ export interface MessagePath {
 
 export interface MessageMeta {
   /** Radio hop count: the number of repeaters that relayed the message, from
-   *  the firmware's path_len byte. Set on inbound DMs that arrived by flood
-   *  (0 = heard straight from the sender). Absent when the hop count is not
-   *  known — notably for a direct-routed arrival, see `direct`. */
+   *  the firmware's path_len byte. Set on inbound DMs and channel messages
+   *  that arrived by flood (0 = heard straight from the sender). Absent when
+   *  the hop count is not known — notably for a direct-routed arrival, see
+   *  `direct`. */
   hops?: number;
-  /** `true` when an inbound DM arrived direct-routed (firmware path_len 0xFF).
-   *  A direct-routed packet consumes its path on the way, so the hop count is
-   *  not recoverable and `hops` is left off — this is NOT "zero hops".
+  /** `true` when an inbound DM or channel message arrived direct-routed
+   *  (firmware path_len 0xFF). A direct-routed packet consumes its path on the
+   *  way, so the hop count is not recoverable and `hops` is left off — this is
+   *  NOT "zero hops".
    *
-   *  `hops` and `direct` describe a DM's first reception: when a sender retry
-   *  merges into the row, the retry's routing is ignored (its routes still
-   *  join `paths`), so a row carries at most one of the two. */
+   *  `hops` and `direct` describe a message's first reception: when a later
+   *  copy merges into the row (a DM retry, a channel message re-delivered, or
+   *  a channel message's late RX-log copy), the copy's routing is ignored (its
+   *  routes still join `paths`), so a row carries at most one of the two. */
   direct?: boolean;
   /** Per-message RSSI. **Nothing populates this yet.** The V3 message frames
    *  carry SNR but no RSSI — their bytes 2-3 are firmware `reserved1`/
