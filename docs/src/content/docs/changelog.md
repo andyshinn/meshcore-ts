@@ -24,7 +24,7 @@ carry behaviour changes.
   so `getMessagesForKey('c:<fullPubKey>')` missed them unless the sender
   happened to retry. Reconciling the contact now moves those messages to the
   real contact's key, widens a prefix-only `fromPublicKeyHex` to the full key,
-  and emits `messages` for both keys. The move is done by the new
+  emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
   `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
 
 ## 0.10.1

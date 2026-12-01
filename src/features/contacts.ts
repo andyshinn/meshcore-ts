@@ -508,8 +508,8 @@ export function scheduleContactRefresh(ctx: FeatureContext, publicKeyHex: string
 /** Upsert a contact from a RESP_CONTACT / PUSH_NEW_ADVERT frame. When the
  *  contact matches an existing placeholder (`c:<6-byte-prefix>`), the
  *  placeholder is removed and the messages keyed to it move to the real
- *  contact (see `SessionState.rekeyMessages`), with a `messages` snapshot
- *  emitted for both keys. */
+ *  contact (see `SessionState.rekeyMessages`): `messageUpserted` fires for
+ *  each moved row, then a `messages` snapshot for both keys. */
 export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord, opts?: { heardLiveMs?: number }): void {
   const fullKey = `c:${record.publicKeyHex}`;
   const prefix6 = record.publicKeyHex.slice(0, 12);
@@ -590,10 +590,16 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
   upsertContact(ctx, contact);
 
   // Move the DMs filed under the placeholder to the real contact. Done after
-  // the upsert so the contact already exists when consumers re-render.
-  if (reconciling && ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex) > 0) {
-    ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
-    ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
+  // the upsert so the contact already exists when consumers re-render. Each
+  // moved row is announced on `messageUpserted` (its key changed) so
+  // consumers that persist by id see the move, as on the retry-merge path.
+  if (reconciling) {
+    const moved = ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex);
+    if (moved.length > 0) {
+      for (const m of moved) ctx.events.emit('messageUpserted', m);
+      ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
+      ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
+    }
   }
 }
 

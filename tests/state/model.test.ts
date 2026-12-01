@@ -145,7 +145,7 @@ describe('SessionState.rekeyMessages', () => {
     s.insertMessage(msg({ id: 'c', key: `c:${prefix}`, ts: 3000, state: 'sent' }));
     s.insertMessage(msg({ id: 'x', key: 'ch:Public', fromPublicKeyHex: 'name:Bob', ts: 1500 }));
 
-    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full)).toBe(3);
+    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full).map((m) => m.id)).toEqual(['a', 'b', 'c']);
     expect(s.getMessagesForKey(`c:${prefix}`)).toEqual([]);
     const moved = s.getMessagesForKey(`c:${full}`);
     expect(moved.map((m) => m.id)).toEqual(['a', 'b', 'c']);
@@ -160,10 +160,10 @@ describe('SessionState.rekeyMessages', () => {
     expect(s.getMessage('a')).toMatchObject({ key: `c:${full}`, fromPublicKeyHex: '112233445566' });
   });
 
-  it('returns 0 and changes nothing when no message is on the old key', () => {
+  it('returns [] and changes nothing when no message is on the old key', () => {
     const s = new SessionState();
     s.insertMessage(msg({ id: 'a', key: 'ch:Public' }));
-    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full)).toBe(0);
+    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full)).toEqual([]);
     expect(s.getMessage('a')?.key).toBe('ch:Public');
   });
 });

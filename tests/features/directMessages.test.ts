@@ -508,7 +508,9 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
 
     const order: string[] = [];
     const snapshots: Array<{ key: string; count: number }> = [];
+    const upserted: Array<{ key: string; from?: string }> = [];
     events.on('contacts', () => order.push('contacts'));
+    events.on('messageUpserted', (m) => upserted.push({ key: m.key, from: m.fromPublicKeyHex }));
     events.on('messages', (key, rows) => {
       order.push(`messages:${key}`);
       snapshots.push({ key, count: rows.length });
@@ -522,6 +524,10 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
     const real = state.getMessagesForKey(`c:${PK}`);
     expect(real.map((m) => m.body)).toEqual(['hello', 'again']);
     expect(real.every((m) => m.fromPublicKeyHex === PK)).toBe(true);
+    expect(upserted).toEqual([
+      { key: `c:${PK}`, from: PK },
+      { key: `c:${PK}`, from: PK },
+    ]);
     expect(snapshots).toEqual([
       { key: 'c:aabbccddeeff', count: 0 },
       { key: `c:${PK}`, count: 2 },
@@ -535,6 +541,7 @@ describe('directMessages: inbound DM retries merge into one message (#38)', () =
     state.upsertContact({ key: 'c:aabbccddeeff', publicKeyHex: 'aabbccddeeff', name: '(aabbccddeeff)', kind: 'chat' });
     const keys: string[] = [];
     events.on('messages', (key) => keys.push(key));
+    events.on('messageUpserted', (m) => keys.push(m.id));
     reconcileAlice(ctx);
     expect(state.getContact('c:aabbccddeeff')).toBeNull();
     expect(keys).toEqual([]);

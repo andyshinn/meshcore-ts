@@ -266,17 +266,18 @@ export class SessionState {
    *  contact (`c:<prefix>`) is reconciled to the real contact. A
    *  `fromPublicKeyHex` that holds only a prefix of `publicKeyHex` is widened to
    *  the full key; any other value (including an omitted owner sender) is kept.
-   *  Returns the number of messages moved. */
-  rekeyMessages(fromKey: string, toKey: string, publicKeyHex: string): number {
-    if (fromKey === toKey) return 0;
+   *  Returns the moved messages, as stored after the move. */
+  rekeyMessages(fromKey: string, toKey: string, publicKeyHex: string): Message[] {
+    if (fromKey === toKey) return [];
     const fullHex = publicKeyHex.toLowerCase();
-    let moved = 0;
+    const moved: Message[] = [];
     for (const [id, m] of this.messages) {
       if (m.key !== fromKey) continue;
       const from = m.fromPublicKeyHex;
       const widen = from !== undefined && from.length < fullHex.length && fullHex.startsWith(from.toLowerCase());
-      this.messages.set(id, { ...m, key: toKey, ...(widen ? { fromPublicKeyHex: publicKeyHex } : {}) });
-      moved++;
+      const next: Message = { ...m, key: toKey, ...(widen ? { fromPublicKeyHex: publicKeyHex } : {}) };
+      this.messages.set(id, next);
+      moved.push(next);
     }
     return moved;
   }
