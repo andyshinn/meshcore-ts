@@ -23,6 +23,12 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`repeaterRequestAvgMinMax` no longer reports padding as series.** The
+  firmware hands the reply over zero-padded to the 16-byte cipher block, and
+  `parseAvgMinMax` decoded that tail as extra channel-0 "Digital input"
+  entries; a sensor with no series answered one or two of them. The parser now
+  stops at an all-zero tail, as the telemetry parser already did.
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and
