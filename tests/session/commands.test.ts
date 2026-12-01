@@ -264,6 +264,23 @@ describe('MeshCoreSession command surface', () => {
     });
   });
 
+  describe('setAdvertName', () => {
+    it('stores the name cut the way the radio stores it', async () => {
+      session.state.setOwner({ name: 'Node', publicKeyHex: 'ab'.repeat(32), publicKeyShort: 'abab' });
+      const long = `${'a'.repeat(29)}€ tail`; // the euro sign straddles byte 31
+
+      const promise = session.setAdvertName(long);
+      await vi.waitFor(() => expect(transport.sent.some((f) => f[0] === 0x08)).toBe(true));
+      const frame = Buffer.from(transport.sent.find((f) => f[0] === 0x08) as Uint8Array);
+      expect(frame.subarray(1).toString('utf8')).toBe('a'.repeat(29));
+      transport.receive(RESP_OK);
+
+      await expect(promise).resolves.toBe(true);
+      expect(session.state.getDeviceIdentity().name).toBe('a'.repeat(29));
+      expect(session.state.getOwner()?.name).toBe('a'.repeat(29));
+    });
+  });
+
   describe('setChannel', () => {
     it('resolves true once the radio acks the write with RESP_OK', async () => {
       const promise = session.setChannel(5, 'Outbound', channel.secretHex as string);

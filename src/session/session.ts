@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { type AdminMode, AdminSessionStore } from '../features/adminSessions';
-import { encodeSetAdvertLatLon, encodeSetAdvertName, encodeSetOtherParams } from '../features/advert';
+import { encodeSetAdvertLatLon, encodeSetAdvertName, encodeSetOtherParams, truncateAdvertName } from '../features/advert';
 import { type AutoAddFlagsInput, autoAddFeature, requestAutoAddConfig, setAutoAddConfig } from '../features/autoAdd';
 import { battStorageFeature, encodeGetBattAndStorage } from '../features/battStorage';
 import * as channelMessages from '../features/channelMessages';
@@ -1751,9 +1751,12 @@ export class MeshCoreSession {
     return true;
   }
 
-  /** Push the device's advertised display name. */
-  async setAdvertName(name: string): Promise<boolean> {
+  /** Push the device's advertised display name. The radio keeps at most 31
+   *  UTF-8 bytes, so a longer name is cut (on a character boundary) before it
+   *  is sent, and DeviceIdentity / Owner take the cut name. */
+  async setAdvertName(fullName: string): Promise<boolean> {
     if (!this.isCommandable()) return false;
+    const name = truncateAdvertName(fullName);
     const ack = this.awaitAck();
     try {
       await this.writeFrame(encodeSetAdvertName(name));

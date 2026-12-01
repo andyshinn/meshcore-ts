@@ -82,6 +82,14 @@ carry behaviour changes.
   It still returns `false`, but `RadioSettings` now takes the acked modulation
   (keeping the old TX power) and `radioSettings` is emitted.
 
+- **`setAdvertName` stores the name the radio keeps.** The firmware keeps at
+  most 31 bytes of the advert name. The session stored the full string in
+  `DeviceIdentity.name` and `Owner.name` until the next handshake. It now
+  stores the cut name. The cut also moves back to a character boundary: a
+  multi-byte character that would straddle byte 31 is dropped whole, where
+  before its leading bytes were sent and the radio reported the name with a
+  trailing `U+FFFD`.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a
