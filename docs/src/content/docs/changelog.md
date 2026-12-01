@@ -17,6 +17,14 @@ carry behaviour changes.
   every call with `ERR_CODE_ILLEGAL_ARG`, whatever field changed. The encoder
   now writes `Math.round(frequencyHz / 1000)`; bandwidth stays in Hz. The
   `frequencyHz` option is unchanged. ([#60](https://github.com/andyshinn/meshcore-ts/issues/60))
+- **A throwing listener no longer crashes the process from the contacts
+  bulk-sync watchdog.** When a contact sync stalls, the idle watchdog flushes
+  the coalesced `contacts` / `discovered` snapshots from a timer, so a listener
+  that threw became an uncaught exception, which ends the process under Node's
+  defaults, with a stack trace pointing only at the timer. The watchdog now
+  logs the failure (`contacts bulk flush failed: …`) instead. A listener that
+  throws on `contacts` also no longer stops the `discovered` snapshot from
+  being flushed. ([#8](https://github.com/andyshinn/meshcore-ts/issues/8))
 
 ## 0.10.1
 
