@@ -75,6 +75,38 @@ carry behaviour changes.
   radio's `pathHashMode` and must be a whole number of them (at most 64
   bytes). Older firmware, which reads a byte count, still gets one; there the
   two only agree for 1-byte hashes.
+- **A status request's own reply is reported when it arrives by tag.** The
+  firmware matches a status reply to the pending status request by the
+  repeater's key alone. When an older request's late reply takes that match,
+  or a newer mesh request clears it, the radio hands the request's own reply
+  over as an unmatched `PUSH_BINARY_RESPONSE` carrying the tag from its
+  `RESP_SENT`, and the session dropped it, so the newest snapshot was lost.
+  `sendStatusReq` now also waits on that tag (for
+  `Models.ADMIN_REPLY_TIMEOUT_MS`, 20 s) and emits the reply as
+  `repeaterStatus`. Only the newest status request to a contact waits this
+  way, so an older request's reply is never reported after a newer one's. A
+  late reply to an older request can still be reported as a newer request's,
+  as before (nothing in that push says which request it answers); the newer
+  request's own snapshot now follows it. `Protocol.decodeStatusFields`, which
+  decodes a bare status blob, is now exported.
+
+- **A late admin `RESP_SENT` no longer goes to the next admin send.** Logins,
+  status requests, traces and binary / anon requests are paired with the
+  radio's `RESP_SENT` / `RESP_ERR` in write order. A send that waited longer
+  than `Models.ADMIN_SENT_TIMEOUT_MS` (5 s) for it used to drop out of that
+  queue, so its late `RESP_SENT` was credited to the next admin send. A
+  `sendBinaryRequest` that got it waited on the wrong tag, dropped its own
+  response and timed out after 20 s. The timed-out send now keeps its place
+  for another 5 s and its late reply is dropped there, as #52 does for
+  `RESP_OK` / `RESP_ERR`. If the reply was lost rather than late, the next
+  admin send in that window can time out in its place; that send leaves no
+  placeholder, so sends after it get their own replies.
+
+- **`repeaterRequestAvgMinMax` no longer reports padding as series.** The
+  firmware hands the reply over zero-padded to the 16-byte cipher block, and
+  `parseAvgMinMax` decoded that tail as extra channel-0 "Digital input"
+  entries; a sensor with no series answered one or two of them. The parser now
+  stops at an all-zero tail, as the telemetry parser already did.
 
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in

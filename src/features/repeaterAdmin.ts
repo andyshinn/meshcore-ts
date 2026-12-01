@@ -22,6 +22,7 @@ import {
   buildSendSelfTelemetryReq,
   buildSendStatusReq,
   buildSendTracePath,
+  decodeStatusFields,
   type LocalStats,
   type LoginSuccess,
   type NeighboursPage,
@@ -72,7 +73,21 @@ interface PendingAdminSent {
    *  RESP_SENT timeout or teardown. */
   fail: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** The RESP_SENT wait timed out. The slot holds its place in the queue so
+   *  the late RESP_SENT / RESP_ERR is dropped here instead of being credited
+   *  to the next send (see retireAdminSent). */
+  tombstone?: boolean;
+  /** A tombstone ahead of this send dropped a reply that would otherwise have
+   *  been this send's. If it times out, that reply may have been its own (the
+   *  tombstone's was lost), so it leaves no tombstone behind. */
+  replyMaybeTaken?: boolean;
 }
+
+// How long a send whose RESP_SENT timed out keeps its slot as a tombstone. The
+// firmware answers every admin send with RESP_SENT or RESP_ERR, so a missing
+// one is usually just late; if it was lost, the tombstone expires after this
+// long so later sends get their own. Same scheme as the session's ack FIFO.
+const ADMIN_SENT_TOMBSTONE_MS = 5_000;
 
 // Awaiter for an out-of-band CLI reply (RESP_CONTACT_MSG_RECV with txt_type=1)
 // from a specific remote pubkey, keyed by 6B sender pubkey prefix hex. The
@@ -112,6 +127,9 @@ export interface AdminCorrRuntime {
   pendingCli: Map<string, PendingCli>;
   /** Late CLI replies still owed, by 6B sender prefix hex. */
   staleCli: Map<string, StaleCliReplies>;
+  /** The RESP_SENT tag of the newest status request to each contact, by
+   *  contact key, while its reply may still arrive by tag. See awaitStatusByTag. */
+  statusTags: Map<string, string>;
   pendingLocalStats: {
     /** The `kind` the reply must carry (the subtype asked for). */
     kind: LocalStats['kind'];
@@ -127,6 +145,7 @@ export function createAdminCorrRuntime(): AdminCorrRuntime {
     meshRequestSlot: null,
     pendingCli: new Map(),
     staleCli: new Map(),
+    statusTags: new Map(),
     pendingLocalStats: null,
   };
 }
@@ -165,12 +184,7 @@ function payStaleCliReply(ctx: FeatureContext, prefix: string, entry: StaleCliRe
 export function registerAdminHooks(ctx: FeatureContext): void {
   directMessages.setAdminHooks(ctx, {
     sentHeadSeq: () => adminSentHeadSeq(ctx),
-    onSent: (sent) => {
-      const head = ctx.rt.adminCorr.adminSentQueue.shift();
-      if (!head) return;
-      clearTimeout(head.timer);
-      head.onSent(sent);
-    },
+    onSent: (sent) => takeAdminSent(ctx)?.onSent(sent),
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
       const now = Date.now();
@@ -240,16 +254,47 @@ export function describeErrCode(errorCode: number | undefined): string {
 
 /** Fail the oldest admin send with the RESP_ERR the session routed to it. */
 export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | undefined): void {
-  const head = ctx.rt.adminCorr.adminSentQueue.shift();
+  const head = takeAdminSent(ctx);
   if (!head) return;
-  clearTimeout(head.timer);
   head.fail(new ProtocolError(errorCode, `${head.label} rejected by radio: ${describeErrCode(errorCode)}`));
+}
+
+/** Remove the oldest admin slot for the RESP_SENT / RESP_ERR in hand and
+ *  return it. A tombstone drops the reply instead (returns undefined); the
+ *  next live send would have received it otherwise, so that send is marked
+ *  `replyMaybeTaken`. */
+function takeAdminSent(ctx: FeatureContext): PendingAdminSent | undefined {
+  const queue = ctx.rt.adminCorr.adminSentQueue;
+  const head = queue.shift();
+  if (!head) return undefined;
+  clearTimeout(head.timer);
+  if (!head.tombstone) return head;
+  ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
+  const next = queue.find((e) => !e.replyMaybeTaken);
+  if (next && !next.tombstone) next.replyMaybeTaken = true;
+  return undefined;
+}
+
+/** An admin send's RESP_SENT wait timed out. The firmware answers in order, so
+ *  the reply is most likely late rather than lost: leave the slot in place as
+ *  a tombstone that drops it, so it can't be credited to the send behind. The
+ *  tombstone expires after ADMIN_SENT_TOMBSTONE_MS in case the reply was lost.
+ *  A send marked `replyMaybeTaken` is removed outright: its own reply may
+ *  already have gone to a tombstone, and a second tombstone would take the
+ *  next send's reply too. */
+function retireAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
+  if (entry.replyMaybeTaken) {
+    unparkAdminSent(ctx, entry);
+    return;
+  }
+  entry.tombstone = true;
+  entry.timer = setTimeout(() => unparkAdminSent(ctx, entry), ADMIN_SENT_TOMBSTONE_MS);
 }
 
 /** Queue an admin send's RESP_SENT slot. Call it in the same synchronous turn
  *  as the writeFrame() it stands for, so its write-order stamp is right. If no
- *  RESP_SENT or RESP_ERR arrives within ADMIN_SENT_TIMEOUT_MS the slot is
- *  dropped and `fail` gets a plain Error. */
+ *  RESP_SENT or RESP_ERR arrives within ADMIN_SENT_TIMEOUT_MS, `fail` gets a
+ *  plain Error and the slot is retired as a tombstone (see retireAdminSent). */
 function parkAdminSent(
   ctx: FeatureContext,
   label: string,
@@ -261,7 +306,7 @@ function parkAdminSent(
     onSent: handlers.onSent,
     fail: handlers.fail,
     timer: setTimeout(() => {
-      unparkAdminSent(ctx, entry);
+      retireAdminSent(ctx, entry);
       handlers.fail(new Error(`admin RESP_SENT timed out after ${ADMIN_SENT_TIMEOUT_MS}ms`));
     }, ADMIN_SENT_TIMEOUT_MS),
   };
@@ -269,7 +314,8 @@ function parkAdminSent(
   return entry;
 }
 
-/** Drop a parked slot whose write failed (no reply will come for it). */
+/** Drop a parked slot (or its tombstone) whose write failed, so no reply will
+ *  come for it. */
 function unparkAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
   const queue = ctx.rt.adminCorr.adminSentQueue;
   const i = queue.indexOf(entry);
@@ -293,6 +339,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
   }
   corr.pendingCli.clear();
   corr.staleCli.clear();
+  corr.statusTags.clear();
   corr.meshRequestSlot = null;
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
@@ -571,7 +618,10 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
   const slot = parkAdminSent(ctx, 'status request', {
     // Nothing waits on a status reply here (it surfaces as an event), but the
     // request still takes the radio's one mesh-request slot.
-    onSent: () => claimMeshRequestSlot(ctx, () => {}),
+    onSent: (sent) => {
+      claimMeshRequestSlot(ctx, () => {});
+      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
+    },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
     },
@@ -583,6 +633,37 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     unparkAdminSent(ctx, slot);
     return { ok: false, error: (err as Error).message };
   }
+}
+
+/** The firmware matches a status reply to the pending status request by the
+ *  repeater's key alone, and hands any reply it doesn't match over as an
+ *  unmatched PUSH_BINARY_RESPONSE carrying the tag from the request's RESP_SENT
+ *  (companion MyMesh.cpp onContactResponse). A status request's own reply goes
+ *  that way when an older request's late reply took the key match first, or
+ *  when a newer mesh request cleared the radio's pending status. Wait on the
+ *  tag too, so that reply is still reported. Only the newest status request to
+ *  a contact waits: an older one's reply would report a stale snapshot. */
+function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string): void {
+  const tags = ctx.rt.adminCorr.statusTags;
+  const previous = tags.get(contactKey);
+  if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
+  tags.set(contactKey, tagHex);
+  const release = (): void => {
+    if (tags.get(contactKey) === tagHex) tags.delete(contactKey);
+  };
+  ctx.admin
+    .awaitTag<Buffer>(tagHex, ADMIN_REPLY_TIMEOUT_MS)
+    .then((payload) => {
+      release();
+      ctx.log.debug(`status response for ${contactKey} matched by tag ${tagHex}`);
+      ctx.events.emit('repeaterStatus', {
+        contactKey,
+        receivedAt: Date.now(),
+        payloadHex: payload.toString('hex'),
+        fields: decodeStatusFields(payload),
+      });
+    }, release)
+    .catch((err) => ctx.log.debug(`status response for ${contactKey}: ${(err as Error).message}`));
 }
 
 /** Request a CayenneLPP telemetry blob from a contact. Returns `ok` once the

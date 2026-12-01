@@ -130,16 +130,17 @@ describe('tag-matched responses', () => {
     expect(events.of('repeaterTelemetry')).toEqual([[expect.objectContaining({ contactKey: key })]]);
   });
 
-  // Library bug. The ADMIN RESP_SENT queue has the #52 problem that #68 fixed
-  // for RESP_OK / RESP_ERR: a send that times out waiting for RESP_SENT
-  // (ADMIN_SENT_TIMEOUT_MS, 5 s) is dropped from the queue, so its late
-  // RESP_SENT is credited to the next admin send. A binary request takes its
-  // response tag from that RESP_SENT, so it waits on the wrong tag, drops its
-  // own response, and times out after 20 s. Firmware answers every
+  // Regression. The admin RESP_SENT queue had the #52 problem that #68 fixed
+  // for RESP_OK / RESP_ERR: a send that timed out waiting for RESP_SENT
+  // (ADMIN_SENT_TIMEOUT_MS, 5 s) was dropped from the queue, so its late
+  // RESP_SENT was credited to the next admin send. A binary request takes its
+  // response tag from that RESP_SENT, so it waited on the wrong tag, dropped
+  // its own response, and timed out after 20 s. Firmware answers every
   // CMD_SEND_STATUS_REQ / CMD_SEND_BINARY_REQ with RESP_CODE_SENT or RESP_ERR
   // (companion_radio MyMesh.cpp, the CMD_SEND_STATUS_REQ branch), so the
-  // RESP_SENT is late, not lost.
-  test.fails("a timed-out status request's late RESP_SENT does not give the next binary request its tag", async ({
+  // RESP_SENT is late, not lost; the timed-out slot now stays queued as a
+  // tombstone that drops it.
+  test("a timed-out status request's late RESP_SENT does not give the next binary request its tag", async ({
     world,
     radio,
     transport,
@@ -180,8 +181,9 @@ describe('key-matched responses', () => {
 
   // Recorded behaviour. Firmware matches the first request's late snapshot to
   // the second request by key and pushes it as STATUS_RESPONSE; the session
-  // cannot tell, and reports the older snapshot as the latest. Not a session
-  // bug: nothing in the push says which request it answers.
+  // cannot tell, and reports the older snapshot as the second request's. Not a
+  // session bug: nothing in the push says which request it answers. The second
+  // request's own snapshot follows (see the next test).
   test("a late status snapshot is reported as the newer request's", async ({ world, radio, transport }) => {
     const { session, key, hill, events } = await loggedIn({ world, radio, transport });
     const built = scriptStatus(hill, [10_000, 5_000]);
@@ -190,17 +192,17 @@ describe('key-matched responses', () => {
 
     expect(built).toHaveLength(2);
     const reported = events.of('repeaterStatus').map(([s]) => s);
-    expect(reported).toHaveLength(1);
+    expect(reported).toHaveLength(2);
     expect(reported[0].payloadHex.startsWith(built[0])).toBe(true);
   });
 
-  // Library bug (minor). The second request's own snapshot then reaches the
+  // Regression (minor). The second request's own snapshot then reaches the
   // session too, as the unmatched PUSH_BINARY_RESPONSE at the end of
   // `onContactResponse`, carrying the tag the radio returned in that
   // request's RESP_SENT ("app needs to match this to RESP_CODE_SENT.tag").
-  // The session drops it, so the newest snapshot is lost and the stale one
-  // stands. Matching the status request's RESP_SENT tag would recover it.
-  test.fails("the newer status request's own snapshot is reported too", async ({ world, radio, transport }) => {
+  // The session used to drop it, so the newest snapshot was lost and the
+  // stale one stood. It now matches the status request's RESP_SENT tag.
+  test("the newer status request's own snapshot is reported too", async ({ world, radio, transport }) => {
     const { session, key, hill, events } = await loggedIn({ world, radio, transport });
     const built = scriptStatus(hill, [10_000, 5_000]);
 
@@ -208,7 +210,7 @@ describe('key-matched responses', () => {
 
     expect(radio).toHavePushed('BINARY_RESPONSE');
     const reported = events.of('repeaterStatus').map(([s]) => s.payloadHex);
-    expect(reported.some((hex) => hex.startsWith(built[1]))).toBe(true);
+    expect(reported.at(-1)?.startsWith(built[1])).toBe(true);
   });
 
   // Recorded behaviour. The admin login's success arrives after the session
