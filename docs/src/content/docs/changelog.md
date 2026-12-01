@@ -23,6 +23,18 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
+  replies carry no request id, so the session matches them to commands in
+  write order. A command that timed out used to drop out of that queue, and
+  its reply, if it came late, settled the next command instead: a late
+  `RESP_OK` to a timed-out `sendChannelText` reported the next send as sent,
+  and a late `RESP_ERR` could fail an unrelated getter. A timed-out command now
+  keeps its place for 5 s, and its late reply (or, for a typed request, its
+  late typed reply) is dropped there. If the reply was lost instead, the next
+  command sent in that window can time out in its place; that command leaves
+  no placeholder, so commands after it get their own replies.
+  ([#52](https://github.com/andyshinn/meshcore-ts/issues/52))
+
 - **`setRadioParams` sends the frequency in kHz.** `CMD_SET_RADIO_PARAMS`
   wrote `frequencyHz` straight into the frame, but the firmware reads that
   field in kHz (300000–2500000, the same unit `SELF_INFO` reports) and refused

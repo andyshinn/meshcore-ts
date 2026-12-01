@@ -5,6 +5,7 @@ import { deliver, makeSession } from '../support/harness.js';
 const CMD_GET_DEVICE_TIME = 0x05;
 const CMD_SET_DEVICE_TIME = 0x06;
 const CMD_GET_NEXT_MSG = 0x0a; // the handshake's last step, the inbox drain
+const CMD_GET_CHANNEL = 0x1f;
 const RESP_CONTACTS_START = 0x02;
 const RESP_END_OF_CONTACTS = 0x04;
 const HOST_EPOCH = 1_800_000_000;
@@ -25,6 +26,12 @@ async function connectThroughContacts(opts?: { syncTimeOnConnect?: boolean }) {
   deliver(transport, Buffer.from([RESP_END_OF_CONTACTS, ...u32le(0)]));
   // 40 channel slots × 50 ms write gap, plus the batt/storage write.
   await vi.advanceTimersByTimeAsync(40 * 50 + 500);
+  // Answer every GET_CHANNEL as an empty slot, as the firmware does. Left
+  // unanswered, each would time out into an ack-FIFO tombstone that takes a
+  // later reply.
+  for (const f of transport.sent) {
+    if (f[0] === CMD_GET_CHANNEL) deliver(transport, Buffer.from([0x01, 0x02])); // RESP_ERR NOT_FOUND
+  }
   return { session, transport };
 }
 
@@ -62,10 +69,28 @@ describe('handshake syncs the radio clock', () => {
     await vi.advanceTimersByTimeAsync(1_000); // GET_DEVICE_TIME times out at 5 s
     expect(opcodes(transport.sent)).toContain(CMD_SET_DEVICE_TIME);
     expect(opcodes(transport.sent)).not.toContain(CMD_GET_NEXT_MSG);
-    deliver(transport, Buffer.from([0x01, 0x06])); // RESP_ERR ILLEGAL_ARG
+    deliver(transport, Buffer.from([0x01])); // GET_DEVICE_TIME's late RESP_ERR: dropped
+    await vi.advanceTimersByTimeAsync(300);
+    expect(opcodes(transport.sent)).not.toContain(CMD_GET_NEXT_MSG);
+    deliver(transport, Buffer.from([0x01, 0x06])); // SET_DEVICE_TIME's RESP_ERR ILLEGAL_ARG
     // The handshake carried on: its drain step writes GET_NEXT_MSG.
     await vi.advanceTimersByTimeAsync(300);
     expect(opcodes(transport.sent)).toContain(CMD_GET_NEXT_MSG);
+  });
+
+  it("does not credit SET_DEVICE_TIME's late RESP_OK to a user setDeviceTime", async () => {
+    const { session, transport } = await connectThroughContacts();
+    deliver(transport, currTime(HOST_EPOCH - 400 * 86_400)); // radio behind → SET
+    await vi.advanceTimersByTimeAsync(5_000); // SET_DEVICE_TIME times out
+    const settled = session.setDeviceTime(HOST_EPOCH - 10).then(
+      () => 'resolved',
+      (err: Error) => err.message,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, Buffer.from([0x00])); // the handshake SET's late RESP_OK
+    deliver(transport, Buffer.from([0x01, 0x06])); // the user's RESP_ERR ILLEGAL_ARG
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(settled).resolves.not.toBe('resolved');
   });
 
   it('writes no SET_DEVICE_TIME when the link drops during GET_DEVICE_TIME', async () => {
