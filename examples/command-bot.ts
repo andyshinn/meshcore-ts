@@ -1,5 +1,6 @@
 import { SerialPort } from 'serialport';
 import { MeshCoreSession, Transports } from '@andyshinn/meshcore-ts';
+import { syncClockAndAdvert } from './lib/advert';
 import { requireArg } from './lib/helpers';
 
 const path = requireArg(
@@ -34,11 +35,8 @@ function reply(text: string): string {
 session.events.on('transportState', async (state) => {
   if (state !== 'connected') return;
   console.log('Connected');
-  // The handshake syncs the clock too, but only after the contact and channel
-  // sync. The advert below goes out now, so set the clock first or it carries
-  // a stale timestamp.
-  await session.syncDeviceTime();
-  await session.sendSelfAdvert(true);
+  // Set the clock before advertising; a radio that is ahead keeps its clock.
+  await syncClockAndAdvert(session);
 });
 
 session.events.on('messages', async (key, messages) => {

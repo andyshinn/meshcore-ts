@@ -17,6 +17,14 @@ carry behaviour changes.
   every call with `ERR_CODE_ILLEGAL_ARG`, whatever field changed. The encoder
   now writes `Math.round(frequencyHz / 1000)`; bandwidth stays in Hz. The
   `frequencyHz` option is unchanged. ([#60](https://github.com/andyshinn/meshcore-ts/issues/60))
+- **The echo and command example bots advertise when the radio's clock is
+  ahead.** Their connect handler awaited `syncDeviceTime()` before
+  `sendSelfAdvert(true)`, and firmware answers `SET_DEVICE_TIME` with
+  `ERR_CODE_ILLEGAL_ARG` when the new time is earlier than its own. On a radio
+  ahead of the host (an RTC board, or one another client set forward) the
+  handler threw with an unhandled rejection and the bot never advertised. Both
+  now call a shared `syncClockAndAdvert` helper that logs the refused sync and
+  still sends the advert. ([#53](https://github.com/andyshinn/meshcore-ts/issues/53))
 
 ## 0.10.1
 
