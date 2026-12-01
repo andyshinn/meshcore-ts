@@ -23,6 +23,15 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A link drop cancels the connect handshake.** The handshake used to keep
+  running after a disconnect: on a dead link it went on reporting
+  `syncProgress` up to `done 40/40`, and on a reconnect within about 2 s the
+  old and new handshakes both ran on the new link (two channel enumerations,
+  two battery / clock / drain rounds, progress jumping between the two). A
+  handshake now stops at its next step once its connection is torn down, so
+  the teardown's reset to `idle` is the last progress it reports and a
+  reconnect runs exactly one handshake.
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and

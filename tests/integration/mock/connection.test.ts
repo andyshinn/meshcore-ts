@@ -99,14 +99,10 @@ describe('the radio drops the link', () => {
     });
   });
 
-  // LIBRARY BUG: the handshake is not abandoned when the link drops. The
-  // teardown resets progress to idle, but the handshake's channel loop keeps
-  // running on the dead link: it emits `syncProgress` 'idle 11/40' … 'idle
-  // 40/40', then 'done 40/40' (a finished sync on a disconnected session),
-  // and only returns to 'idle 0/0' when its GET_BATT_AND_STORAGE write fails
-  // ("handshake failed: in-process transport: not connected"). After the drop
-  // the only progress event should be the reset.
-  test.fails('a drop during the handshake reports no further progress', async ({ world, radio, transport }) => {
+  // The handshake is abandoned when the link drops: its channel loop stops at
+  // its next step instead of running on to 'done 40/40' on a dead link. After
+  // the drop the only progress event is the teardown's reset.
+  test('a drop during the handshake reports no further progress', async ({ world, radio, transport }) => {
     radio.knows(world.companion({ name: 'Alice' }));
     const session = new MeshCoreSession({ transport });
     const progress: string[] = [];
@@ -199,15 +195,11 @@ describe('reconnect', () => {
 });
 
 describe('reconnect during the handshake', () => {
-  // LIBRARY BUG: same root cause as 'a drop during the handshake reports no
-  // further progress'. When the link comes back before the abandoned
-  // handshake's channel loop has finished (it takes 40 × 50 ms), both
-  // handshakes run on the new link at once: the radio sees ~70 GET_CHANNEL,
-  // two GET_BATT_AND_STORAGE / GET_DEVICE_TIME / SYNC_NEXT_MESSAGE runs, and
-  // `syncProgress` jumps between the two loops' counters (channels 40 → 27)
-  // and reports 'done' while the new handshake is still at slot 26. A
-  // reconnect should run exactly one handshake.
-  test.fails('runs one handshake, with progress that never moves backwards', async ({ world, radio }) => {
+  // The link comes back before the abandoned handshake's channel loop would
+  // have finished (it takes 40 × 50 ms). The old handshake must not carry on
+  // beside the new one: the radio sees one channel enumeration, one battery /
+  // clock / drain round, and `syncProgress` follows one counter.
+  test('runs one handshake, with progress that never moves backwards', async ({ world, radio }) => {
     radio.knows(world.companion({ name: 'Alice' }));
     const transport = new ReconnectableTransport(radio);
     const session = new MeshCoreSession({ transport });

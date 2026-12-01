@@ -265,6 +265,11 @@ export class MeshCoreSession {
   private settingsTimer: ReturnType<typeof setInterval> | null = null;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
   private syncOps = 0;
+  /** Bumped by every teardown. A handshake records it when it starts and
+   *  abandons itself at its next step once it has moved on, so a handshake
+   *  overtaken by a disconnect neither reports progress on the dead link nor
+   *  keeps writing on the link a reconnect brings up. */
+  private connectionGen = 0;
 
   /** The capability surface handed to feature modules. */
   private readonly ctx: FeatureContext;
@@ -835,6 +840,7 @@ export class MeshCoreSession {
    *  awaiters reject with. */
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
+    this.connectionGen += 1;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -1140,6 +1146,13 @@ export class MeshCoreSession {
   }
 
   private async handshakeInner(): Promise<void> {
+    // Every step below awaits, and the link can drop (or drop and come back)
+    // during any of them. Past that point this handshake belongs to a dead
+    // link: the teardown has already reset progress, so it stops quietly.
+    const gen = this.connectionGen;
+    const live = (): void => {
+      if (gen !== this.connectionGen) throw new HandshakeAbandoned();
+    };
     this.updateSyncProgress({
       phase: 'syncing',
       channels: { done: 0, total: CHANNEL_SLOT_COUNT },
@@ -1152,8 +1165,10 @@ export class MeshCoreSession {
       // side, so APP_START alone is not enough to negotiate V3.
       await this.writeFrame(encodeDeviceQuery());
       await sleep(WRITE_GAP_MS);
+      live();
       await this.writeFrame(encodeAppStart(this.appName, this.appVersion));
       await sleep(WRITE_GAP_MS);
+      live();
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
@@ -1166,6 +1181,7 @@ export class MeshCoreSession {
       });
       await contactsStart;
       await sleep(WRITE_GAP_MS);
+      live();
       // Enumerate channels. Empty slots return RESP_ERR or an all-zero key
       // RESP_CHANNEL_INFO; both are filtered by decodeChannelInfo / channelsFeature.
       for (let i = 0; i < CHANNEL_SLOT_COUNT; i += 1) {
@@ -1176,6 +1192,7 @@ export class MeshCoreSession {
           this.log.debug(`handshake GET_CHANNEL ${i}: ${(err as Error).message}`);
         });
         await sleep(WRITE_GAP_MS);
+        live();
         this.updateSyncProgress({
           channels: { done: i + 1, total: CHANNEL_SLOT_COUNT },
         });
@@ -1184,6 +1201,7 @@ export class MeshCoreSession {
       // before flipping phase, so the UI doesn't show 'done' while contacts
       // are still ticking in.
       await contactsDone;
+      live();
       this.updateSyncProgress({
         phase: 'done',
         channels: { done: CHANNEL_SLOT_COUNT, total: CHANNEL_SLOT_COUNT },
@@ -1192,6 +1210,7 @@ export class MeshCoreSession {
       // immediately on connect; the liveness poll keeps it fresh thereafter.
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
+      live();
       // Set the radio's RTC from the host clock if it is behind (boards
       // without an RTC battery boot with a stale clock, so their adverts are
       // signed with old timestamps peers discard as replays). Awaited inside
@@ -1199,11 +1218,16 @@ export class MeshCoreSession {
       // User writes don't take that lock; the stamped ack FIFO keeps their
       // RESP_OK/ERR apart from this step's in write order.
       if (this.syncTimeOnConnect) await this.syncClockOnConnect();
+      live();
       // Drain any messages queued during the disconnect window. Self-advert
       // is user-initiated only — matching the official mobile clients, which
       // never auto-advertise.
       void scheduleDrain(this.ctx);
     } catch (err) {
+      if (gen !== this.connectionGen) {
+        this.log.debug('handshake abandoned: the connection it ran on is gone');
+        return;
+      }
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
     }
@@ -2270,4 +2294,11 @@ export class MeshCoreSession {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Unwinds a handshake whose connection was torn down while it awaited. */
+class HandshakeAbandoned extends Error {
+  constructor() {
+    super('handshake abandoned: connection torn down');
+  }
 }

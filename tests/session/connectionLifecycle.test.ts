@@ -227,3 +227,61 @@ describe('stop() tears the connection down', () => {
     expect(seen).toEqual([]);
   });
 });
+
+// Regression: the handshake was not abandoned when the link dropped. Its
+// channel loop kept running on the dead link, reporting progress up to
+// 'done 40/40', and a reconnect inside that window ran two handshakes on the
+// new link at once.
+describe('a handshake overtaken by a disconnect', () => {
+  const CMD_GET_CHANNEL = 0x1f;
+  const getChannels = (t: Transports.Loopback): number => t.sent.filter((f) => f[0] === CMD_GET_CHANNEL).length;
+
+  it('reports no progress after the teardown and writes nothing more', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      onTestFinished(() => session.stop());
+      transport.setState('connected');
+      // Past the 3 s contacts-start watchdog and into the channel loop.
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(session.getSyncProgress().channels.done).toBeGreaterThan(0);
+
+      const seen: string[] = [];
+      session.events.on('syncProgress', (p) => seen.push(`${p.phase} ${p.channels.done}/${p.channels.total}`));
+      transport.setState('idle');
+      const sent = transport.sent.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(seen).toEqual(['idle 0/0']);
+      expect(transport.sent).toHaveLength(sent);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a quick reconnect with exactly one handshake', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      onTestFinished(() => session.stop());
+      transport.setState('connected');
+      await vi.advanceTimersByTimeAsync(3_500);
+      transport.setState('idle');
+      transport.setState('connected');
+      const before = getChannels(transport);
+      const queries = deviceQueries(transport);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(deviceQueries(transport)).toBe(queries);
+      expect(getChannels(transport) - before).toBe(40);
+      expect(session.getSyncProgress()).toMatchObject({ phase: 'done', channels: { done: 40, total: 40 } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
