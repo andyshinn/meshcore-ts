@@ -521,10 +521,9 @@ export function scheduleContactRefresh(ctx: FeatureContext, publicKeyHex: string
 
 /** Upsert a contact from a RESP_CONTACT / PUSH_NEW_ADVERT frame. When the
  *  contact matches an existing placeholder (`c:<6-byte-prefix>`), the
- *  placeholder is removed; messages already keyed to the placeholder stay
- *  there (cheap to leave — future cleanup can migrate them). A later retry of
- *  one of those DMs does move its row to the real contact (see
- *  `SessionState.upsertMessage`). */
+ *  placeholder is removed and the messages keyed to it move to the real
+ *  contact (see `SessionState.rekeyMessages`): `messageUpserted` fires for
+ *  each moved row, then a `messages` snapshot for both keys. */
 export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord, opts?: { heardLiveMs?: number }): void {
   const fullKey = `c:${record.publicKeyHex}`;
   const prefix6 = record.publicKeyHex.slice(0, 12);
@@ -596,12 +595,26 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
   // sender we hadn't seen an advert for yet. Done BEFORE the upsert so
   // consumers never observe the placeholder and the real contact at once.
   const placeholderKey = `c:${prefix6}`;
-  if (placeholderKey !== fullKey && ctx.state.getContact(placeholderKey) !== null) {
+  const reconciling = placeholderKey !== fullKey && ctx.state.getContact(placeholderKey) !== null;
+  if (reconciling) {
     removeContact(ctx, placeholderKey);
     ctx.log.debug(`reconciled placeholder ${placeholderKey} → ${fullKey}`);
   }
 
   upsertContact(ctx, contact);
+
+  // Move the DMs filed under the placeholder to the real contact. Done after
+  // the upsert so the contact already exists when consumers re-render. Each
+  // moved row is announced on `messageUpserted` (its key changed) so
+  // consumers that persist by id see the move, as on the retry-merge path.
+  if (reconciling) {
+    const moved = ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex);
+    if (moved.length > 0) {
+      for (const m of moved) ctx.events.emit('messageUpserted', m);
+      ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
+      ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
+    }
+  }
 }
 
 /** Upsert a contact heard from RESP_CONTACT (sync, on-radio) or

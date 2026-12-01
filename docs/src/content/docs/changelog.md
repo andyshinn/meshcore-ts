@@ -33,6 +33,15 @@ carry behaviour changes.
   logs the failure (`contacts bulk flush failed: …`) instead. A listener that
   throws on `contacts` also no longer stops the `discovered` snapshot from
   being flushed. ([#8](https://github.com/andyshinn/meshcore-ts/issues/8))
+- **DMs from a new sender follow the sender's contact once it is known.** A
+  DM from a sender not yet in the contact list is filed under a placeholder
+  contact, `c:<6-byte-prefix>`. When the real contact later arrived (contact
+  sync or advert), the placeholder was removed but its messages stayed behind,
+  so `getMessagesForKey('c:<fullPubKey>')` missed them unless the sender
+  happened to retry. Reconciling the contact now moves those messages to the
+  real contact's key, widens a prefix-only `fromPublicKeyHex` to the full key,
+  emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
+  `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
 
 ## 0.10.1
 

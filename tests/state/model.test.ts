@@ -133,6 +133,41 @@ describe('SessionState messages: insert / recent / byKey ordering', () => {
   });
 });
 
+describe('SessionState.rekeyMessages', () => {
+  const full = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
+  const prefix = full.slice(0, 12);
+
+  it('moves every message on the old key and widens a prefix-only sender', () => {
+    const s = new SessionState();
+    s.insertMessage(msg({ id: 'a', key: `c:${prefix}`, fromPublicKeyHex: prefix, ts: 1000 }));
+    s.insertMessage(msg({ id: 'b', key: `c:${prefix}`, fromPublicKeyHex: prefix.toUpperCase(), ts: 2000 }));
+    // An outgoing DM: no sender, which must stay omitted.
+    s.insertMessage(msg({ id: 'c', key: `c:${prefix}`, ts: 3000, state: 'sent' }));
+    s.insertMessage(msg({ id: 'x', key: 'ch:Public', fromPublicKeyHex: 'name:Bob', ts: 1500 }));
+
+    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full).map((m) => m.id)).toEqual(['a', 'b', 'c']);
+    expect(s.getMessagesForKey(`c:${prefix}`)).toEqual([]);
+    const moved = s.getMessagesForKey(`c:${full}`);
+    expect(moved.map((m) => m.id)).toEqual(['a', 'b', 'c']);
+    expect(moved.map((m) => m.fromPublicKeyHex)).toEqual([full, full, undefined]);
+    expect(s.getMessage('x')?.key).toBe('ch:Public');
+  });
+
+  it('keeps a sender that is not a prefix of the new key', () => {
+    const s = new SessionState();
+    s.insertMessage(msg({ id: 'a', key: `c:${prefix}`, fromPublicKeyHex: '112233445566' }));
+    s.rekeyMessages(`c:${prefix}`, `c:${full}`, full);
+    expect(s.getMessage('a')).toMatchObject({ key: `c:${full}`, fromPublicKeyHex: '112233445566' });
+  });
+
+  it('returns [] and changes nothing when no message is on the old key', () => {
+    const s = new SessionState();
+    s.insertMessage(msg({ id: 'a', key: 'ch:Public' }));
+    expect(s.rekeyMessages(`c:${prefix}`, `c:${full}`, full)).toEqual([]);
+    expect(s.getMessage('a')?.key).toBe('ch:Public');
+  });
+});
+
 describe('SessionState.upsertMessage — merge precedence (ported from donor holder)', () => {
   it('new insert with non-empty paths and no timesHeard sets timesHeard=1', () => {
     const s = new SessionState();
