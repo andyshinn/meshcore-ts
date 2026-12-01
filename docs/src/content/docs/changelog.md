@@ -23,6 +23,15 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`pathLearned` fires when a flood attempt teaches a route.** Firmware
+  pushes `PATH_UPDATED` and then `SEND_CONFIRMED` back to back, but the session
+  only learns the new path from the contact refresh that `PATH_UPDATED`
+  schedules, a round trip after the ACK. `sendDmTextWithRetry` compared paths
+  the moment the ACK landed, so it never saw a new one. It now waits for that
+  refresh (at most about 5.5 s) before comparing, so after a flood that
+  learns a route the send resolves one `GET_CONTACT_BY_KEY` round trip later
+  than before, with `pathLearned` already emitted.
+
 - **`decodeOnAirPacket` decodes PATH packets as encrypted peer datagrams.**
   On air a PATH return is `[dest_hash][src_hash][MAC 2B][ciphertext]`, like a
   `TXT_MSG`, with its path and extra inside the ciphertext. The decoder read

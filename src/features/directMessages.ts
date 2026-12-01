@@ -18,6 +18,9 @@ const ACK_RETENTION_MS = 60_000;
 // is bounded by retention not link speed — pick a value generous enough for a
 // 3-hop round-trip but short enough that 3+2 attempts don't take all day.
 const PER_ATTEMPT_TIMEOUT_MS = 30_000;
+// Upper bound on waiting for a contact refresh that is already scheduled when a
+// flood attempt is ACKed: the 50ms debounce plus GET_CONTACT_BY_KEY's 5s timeout.
+const PATH_REFRESH_WAIT_MS = 5_500;
 
 // ---- Per-session feature state -----------------------------------------
 
@@ -336,8 +339,9 @@ export async function sendDmText(
  *  behavior. If the contact has a known out_path: 3 attempts using the path,
  *  then 2 more after a CMD_RESET_PATH so the radio floods. If no path is
  *  known: 3 flood attempts straight away. When a flood attempt succeeds and
- *  the radio (via the next advert) hands us a different out_path, emit a
- *  `pathLearned` event so the renderer can prompt-or-toast. Text over
+ *  the radio hands us a different out_path (the PUSH_PATH_UPDATED it sends just
+ *  before the ACK), emit a `pathLearned` event so the renderer can
+ *  prompt-or-toast; the send resolves once that path is known. Text over
  *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes is refused up front, like
  *  {@link sendDmText}. */
 export async function sendDmTextWithRetry(
@@ -396,6 +400,10 @@ export async function sendDmTextWithRetry(
     attempt += 1;
     if (!r.ok) continue;
     if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS)) === 'ack') {
+      // Firmware pushes PATH_UPDATED and then SEND_CONFIRMED back to back
+      // (BaseChatMesh::onContactPathRecv); the new path only arrives with the
+      // contact refresh that push scheduled, a round trip after the ACK.
+      await awaitContactRefresh(ctx, initial.publicKeyHex, PATH_REFRESH_WAIT_MS);
       const post = ctx.state.getContact(contactKey);
       const newPath = post?.outPathHex ?? '';
       if (newPath && newPath !== initialPathHex) {
@@ -446,6 +454,32 @@ function awaitDmOutcome(ctx: FeatureContext, messageId: string, timeoutMs: numbe
       clearTimeout(timer);
     };
     ctx.events.on('messageState', handler);
+  });
+}
+
+/** Resolve once no contact refresh is scheduled or in flight for
+ *  `publicKeyHex` (see scheduleContactRefresh), or after `timeoutMs`. A refresh
+ *  retires its entry before ingesting the record, so `contactUpserted` for the
+ *  contact is the signal to look again. */
+function awaitContactRefresh(ctx: FeatureContext, publicKeyHex: string, timeoutMs: number): Promise<void> {
+  const refreshTimers = ctx.rt.contactsIter.refreshTimers;
+  if (!refreshTimers.has(publicKeyHex)) return Promise.resolve();
+  const key = `c:${publicKeyHex}`;
+  return new Promise((resolve) => {
+    const handler = (contact: Contact) => {
+      if (contact.key !== key || refreshTimers.has(publicKeyHex)) return;
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, timeoutMs);
+    const cleanup = () => {
+      ctx.events.off('contactUpserted', handler);
+      clearTimeout(timer);
+    };
+    ctx.events.on('contactUpserted', handler);
   });
 }
 
