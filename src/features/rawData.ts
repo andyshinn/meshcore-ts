@@ -9,8 +9,11 @@ import type { Feature, FeatureContext } from './feature';
 // the inbound frames are decoded and logged — there is no app consumer yet, so
 // no bus event is emitted (that would be IPC/UI scope).
 
-// MAX_CHANNEL_DATA_LENGTH = MAX_FRAME_SIZE(176) − 9 (the channel-data header).
-const MAX_CHANNEL_DATA_LENGTH = 167;
+// Firmware MAX_GROUP_DATA_LENGTH = MAX_PACKET_PAYLOAD(184) − CIPHER_BLOCK_SIZE(16)
+// − 3 (the data_type + length header inside the encrypted datagram). Firmware
+// refuses a longer CMD_SEND_CHANNEL_DATA payload: v1.18 up front, v1.17 when it
+// builds the datagram. (MAX_CHANNEL_DATA_LENGTH, 167, bounds the inbound frame.)
+const MAX_CHANNEL_DATA_LENGTH = 165;
 // path_len value meaning "flood" (no explicit path) — firmware OUT_PATH_UNKNOWN.
 const PATH_FLOOD = 0xff;
 // Firmware MAX_PATH_SIZE: the most path bytes an encoded path_len may describe.

@@ -23,6 +23,13 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`sendChannelData` refuses payloads over 165 bytes.** The client-side cap
+  was 167 (`MAX_CHANNEL_DATA_LENGTH`, which bounds the inbound
+  `RESP_CHANNEL_DATA_RECV` frame), but firmware sends at most 165 bytes
+  (`MAX_GROUP_DATA_LENGTH`): v1.18 answers `ERR ILLEGAL_ARG` and v1.17
+  `ERR TABLE_FULL`. A 166- or 167-byte payload now throws `max 165` before
+  anything is written, instead of rejecting with the radio's `ProtocolError`.
+
 - **`sendRawData` works with 2- and 3-byte path hashes.** Firmware v1.18
   (ver code 14) reads `CMD_SEND_RAW_DATA`'s `path_len` as an encoded path
   length (hash size in bits 7-6, hop count in bits 5-0), but the session

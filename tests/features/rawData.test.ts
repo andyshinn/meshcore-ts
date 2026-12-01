@@ -68,7 +68,8 @@ describe('rawData: encodeSendChannelData', () => {
   });
 
   it('rejects a payload over the channel-data limit', () => {
-    expect(() => encodeSendChannelData({ channelIdx: 0, dataType: 1, payload: Buffer.alloc(168) })).toThrow(/167/);
+    expect(() => encodeSendChannelData({ channelIdx: 0, dataType: 1, payload: Buffer.alloc(166) })).toThrow(/max 165/);
+    expect(encodeSendChannelData({ channelIdx: 0, dataType: 1, payload: Buffer.alloc(165) })).toHaveLength(170);
   });
 });
 

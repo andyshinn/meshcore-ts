@@ -196,7 +196,7 @@ export const CMD = {
   //   high bit MUST be set). Sends a zero-hop control datagram. Replies RESP_OK / ERR.
   SEND_CONTROL_DATA: 0x37,
   // CMD_SEND_CHANNEL_DATA: [0x3e][channel_idx u8][path_len u8][path bytes?]
-  //   [data_type u16 LE][payload ≤167B]. path_len 0xFF = flood (no path bytes),
+  //   [data_type u16 LE][payload ≤165B]. path_len 0xFF = flood (no path bytes),
   //   else a compound mesh path. data_type 0 is reserved. Replies RESP_OK / RESP_ERR.
   SEND_CHANNEL_DATA: 0x3e,
   // CMD_SEND_RAW_PACKET: [0x41][priority u8][raw packet bytes ≥2] (≥4B). Parses

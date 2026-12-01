@@ -137,7 +137,7 @@ describe('sendChannelData', () => {
       /reserved/,
     );
     await expect(session.sendChannelData({ channelIdx: 0, dataType: 1, payload: Buffer.alloc(168) })).rejects.toThrow(
-      /max 167/,
+      /max 165/,
     );
     expect(radio).not.toHaveReceivedCommand('SEND_CHANNEL_DATA');
   });
@@ -153,13 +153,10 @@ describe('sendChannelData', () => {
   // Upstream main rejects a CMD_SEND_CHANNEL_DATA payload over
   // MAX_GROUP_DATA_LENGTH (MAX_PACKET_PAYLOAD − CIPHER_BLOCK_SIZE − 3 = 165,
   // src/MeshCore.h:21) with ERR_CODE_ILLEGAL_ARG
-  // (examples/companion_radio/MyMesh.cpp:1230-1232). The session's client-side
-  // cap is MAX_CHANNEL_DATA_LENGTH (MAX_FRAME_SIZE − 9 = 167), the limit
-  // firmware applies to the inbound RESP_CHANNEL_DATA_RECV frame (:603) and
-  // the one companion-v1.17.1 used for sends. So 166–167-byte payloads are
-  // written and come back as a bare RESP_ERR instead of being refused up front
-  // with the limit in the message, like 168.
-  test.fails('refuses a 166-byte payload before writing, like any other over the limit', async ({ radio, transport }) => {
+  // (examples/companion_radio/MyMesh.cpp:1230-1232), so the session refuses a
+  // 166-byte payload up front with the limit in the message. (167,
+  // MAX_CHANNEL_DATA_LENGTH, bounds the inbound RESP_CHANNEL_DATA_RECV frame.)
+  test('refuses a 166-byte payload before writing, like any other over the limit', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
     await expect(session.sendChannelData({ channelIdx: 0, dataType: 1, payload: Buffer.alloc(166) })).rejects.toThrow(
