@@ -90,6 +90,14 @@ describe('deviceInfoFeature', () => {
     expect(settings).toEqual([]);
   });
 
+  it('reports identityKeyIO from ver code 2, the first with private-key export/import', () => {
+    const { session, transport } = makeSession();
+    deliver(transport, Buffer.from([0x0d, 0x01, 0xaf, 0x28]));
+    expect(session.state.getDeviceCapabilities().identityKeyIO).toBe(false);
+    deliver(transport, Buffer.from([0x0d, 0x02, 0xaf, 0x28]));
+    expect(session.state.getDeviceCapabilities().identityKeyIO).toBe(true);
+  });
+
   it('leaves repeatMode alone on a frame too short to carry client_repeat', () => {
     const { session, transport } = makeSession();
     deliver(transport, repeatOn());

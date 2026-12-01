@@ -94,6 +94,15 @@ carry behaviour changes.
   and acks, but the session kept the old `blePin` until the next
   `DEVICE_QUERY`. On success it now sets `blePin` and emits `deviceInfo`.
 
+- **`DeviceCapabilities.identityKeyIO` is set on firmware that has the
+  commands.** It was gated on firmware version code 25, which no firmware
+  reports (1.17.1 is 13, 1.18.0 is 14), so it was always `false`.
+  `CMD_EXPORT_PRIVATE_KEY` / `CMD_IMPORT_PRIVATE_KEY` are in every build from
+  version code 2 (companion v1.0.0), so the flag is now `true` from 2. It means
+  the firmware version knows the commands: a build can still compile either
+  out, and then `exportPrivateKey` / `importPrivateKey` reject with
+  `FeatureDisabledError`, as before.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a

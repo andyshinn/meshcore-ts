@@ -107,14 +107,17 @@ export const deviceInfoFeature: Feature = {
     };
     ctx.state.setDeviceInfo(next);
     ctx.events.emit('deviceInfo', next);
-    // Capabilities follow firmware version codes verbatim — see the
-    // meshcore_protocol.dart firmware-version gates. We treat ver >= 9 as
-    // unlocking the repeat-mode byte; >= 25 (anecdotal, fw 1.7.0) gates the
-    // CLI export/import private-key flow. We pick the conservative cutoff
-    // and refine when we learn the actual ver_code that fw 1.7.0 reports.
+    // Capabilities follow firmware version codes. ver >= 9 unlocks the
+    // repeat-mode byte. CMD_EXPORT_PRIVATE_KEY / CMD_IMPORT_PRIVATE_KEY landed
+    // upstream while the code was still 1 (6af97749, Feb 2025); every build
+    // from ver 2 (45365322, Mar 2025; companion v1.0.0) has them. A build can
+    // still compile either out (ENABLE_PRIVATE_KEY_EXPORT / _IMPORT, on in
+    // upstream's default build flags) and answer RESP_DISABLED; DEVICE_INFO
+    // does not say, so identityKeyIO means "this firmware version knows the
+    // commands", not "this build allows them".
     const caps = {
       repeatMode: parsed.firmwareVerCode >= 9,
-      identityKeyIO: parsed.firmwareVerCode >= 25,
+      identityKeyIO: parsed.firmwareVerCode >= 2,
     };
     ctx.state.setDeviceCapabilities(caps);
     ctx.events.emit('deviceCapabilities', caps);
