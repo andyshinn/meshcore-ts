@@ -16,6 +16,7 @@ import {
 import type { Models, Transports } from '../../src/index';
 import { hashSizeFromOutPathLen, hopsFromOutPathLen } from '../../src/model/contacts';
 import { DEFAULT_AUTO_ADD_CONFIG } from '../../src/model/types';
+import { noopLogger } from '../../src/ports/logger';
 import { ADV_TYPE } from '../../src/protocol/codes';
 import { makeFeatureCtx } from '../support/featureCtx';
 import { deliver, makeSession } from '../support/harness';
@@ -596,6 +597,34 @@ describe('contacts bulk sync: the window always closes', () => {
 
     expect(contacts).toBe(1); // watchdog forced the flush
     expect(synced).toBe(0); // no iteration completed
+  });
+
+  it('a listener throwing from the watchdog flush is logged, not raised from the timer', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const { session, transport } = makeSession({ logger: { ...noopLogger, warn } });
+    let discovered = 0;
+    const throwing = () => {
+      throw new Error('listener boom');
+    };
+    session.events.on('contacts', throwing);
+    session.events.on('discovered', () => {
+      discovered += 1;
+    });
+
+    openPartialSync(transport); // pends both a contacts and a discovered snapshot
+    expect(discovered).toBe(0);
+
+    // Fake timers run the callback inline: an escaping throw rejects here.
+    await expect(vi.advanceTimersByTimeAsync(11_000)).resolves.not.toThrow();
+
+    expect(warn).toHaveBeenCalledWith('contacts bulk flush failed: listener boom');
+    expect(discovered).toBe(1); // the contacts throw didn't swallow discovered
+
+    // The gate isn't latched: a later sync's snapshot isn't coalesced away.
+    session.events.off('contacts', throwing);
+    driveSync(transport, 0);
+    expect(discovered).toBe(2);
   });
 
   it('re-arms the watchdog on every RESP_CONTACT, not just at START', async () => {
