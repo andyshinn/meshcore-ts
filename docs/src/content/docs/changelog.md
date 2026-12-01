@@ -23,6 +23,17 @@ carry behaviour changes.
 
 ### Fixed
 
+- **The connect handshake reads the radio's auto-add config.** Until the app
+  called `requestAutoAddConfig()`, the session assumed every contact type
+  auto-adds with overwrite-oldest on, while firmware defaults to none
+  (`autoadd_config = 0`). On a radio set to manual add, every advert from a
+  type the radio refused made the session walk the whole contact table, and
+  `getAutoAddConfig()` reported `overwriteOldest: true`. The handshake now
+  sends `CMD_GET_AUTOADD_CONFIG` right after `APP_START`, so `autoAddConfig`
+  is emitted and state follows the radio from the start of each connection.
+  Firmware before v1.12.0 has no such command and answers `RESP_ERR`; the
+  handshake carries on and keeps the library defaults, as before.
+
 - **A link drop cancels the connect handshake.** The handshake used to keep
   running after a disconnect: on a dead link it went on reporting
   `syncProgress` up to `done 40/40`, and on a reconnect within about 2 s the

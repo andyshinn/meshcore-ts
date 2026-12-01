@@ -1169,6 +1169,15 @@ export class MeshCoreSession {
       await this.writeFrame(encodeAppStart(this.appName, this.appVersion));
       await sleep(WRITE_GAP_MS);
       live();
+      // Read the per-type auto-add flags before any advert can arrive: they
+      // decide whether an advert for a contact not on the radio was stored
+      // (and so whether to walk the contact table for it). Until the reply
+      // lands the session holds library defaults, not the radio's value.
+      // Firmware before v1.12.0 has no such command and answers RESP_ERR,
+      // which requestAutoAddConfig logs and the handshake goes on.
+      await requestAutoAddConfig(this.ctx);
+      await sleep(WRITE_GAP_MS);
+      live();
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop

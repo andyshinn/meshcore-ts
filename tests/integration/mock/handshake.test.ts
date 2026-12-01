@@ -3,7 +3,7 @@ import { describe, expect } from 'vitest';
 import { connect, keyOf, START_TIME, test } from './support/mockRadio';
 
 // The connect handshake against the mock radio: DEVICE_QUERY, APP_START,
-// GET_CONTACTS, the 40 GET_CHANNEL slots, then battery, clock sync and the
+// GET_AUTOADD_CONFIG, GET_CONTACTS, the 40 GET_CHANNEL slots, then battery, clock sync and the
 // first drain. What the session ends up holding must be what the world was
 // built with.
 
@@ -43,6 +43,15 @@ describe('handshake on an empty radio', () => {
 
     expect(radio).toHaveReceivedCommand('DEVICE_QUERY');
     expect(radio).toHaveReceivedCommand('APP_START', { appName: 'meshcore-ts' });
+    // The radio's auto-add flags, read back so advert handling follows them.
+    expect(radio).toHaveReceivedCommand('GET_AUTOADD_CONFIG');
+    expect(session.state.getAutoAddConfig()).toMatchObject({
+      chat: false,
+      repeater: false,
+      room: false,
+      sensor: false,
+      overwriteOldest: false,
+    });
     expect(radio.frameLog.ofType('GET_CHANNEL', 'in')).toHaveLength(40);
     // The radio's clock already matches the host, so no SET_DEVICE_TIME.
     expect(radio).toHaveReceivedCommand('GET_DEVICE_TIME');
