@@ -11,6 +11,39 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`setRadioParams` sends the frequency in kHz.** `CMD_SET_RADIO_PARAMS`
+  wrote `frequencyHz` straight into the frame, but the firmware reads that
+  field in kHz (300000–2500000, the same unit `SELF_INFO` reports) and refused
+  every call with `ERR_CODE_ILLEGAL_ARG`, whatever field changed. The encoder
+  now writes `Math.round(frequencyHz / 1000)`; bandwidth stays in Hz. The
+  `frequencyHz` option is unchanged. ([#60](https://github.com/andyshinn/meshcore-ts/issues/60))
+
+## 0.10.1
+
+_Two send-path fixes: oversize direct messages fail straight away, and a
+repeater CLI reply that arrives after its command gave up no longer answers
+the next command._
+
+### Fixed
+
+- **A late repeater CLI reply no longer answers the next command.** Firmware
+  CLI replies carry no request tag, so a reply that arrived after its command
+  timed out, was aborted or was superseded resolved whatever command was
+  pending next (`ver` times out, `get name` is sent, and `get name` resolves
+  with the version string). Now, when a reply-expecting command ends without
+  its reply, the library records that the sender still owes one, for
+  `Models.CLI_STALE_REPLY_WINDOW_MS` (60 s). While it does, a reply from that
+  sender is taken to be the late one when nothing is pending or when it
+  arrives sooner after the pending command than the firmware's own reply
+  delay allows. `Models.CLI_STALE_REPLY_GUARD_MS` sets that guard per contact
+  kind (repeater 500 ms, room 200 ms, sensor 900 ms). The late reply goes to
+  `cliUnmatched` with the new `stale: true` flag, and the pending command
+  keeps waiting for its own answer. A late reply that arrives after the guard
+  still can't be told apart from a real one; the new per-call
+  `staleReplyGuardMs` option on `repeaterSendCli` widens the guard for a
+  retry on a slow path (`0` turns it off). Commands that don't follow an
+  unanswered one behave as before. ([#55](https://github.com/andyshinn/meshcore-ts/issues/55))
+
 - **Oversize direct messages are refused up front.** `sendDmText` and
   `sendDmTextWithRetry` now measure the text's UTF-8 byte length against the
   firmware's 160-byte DM cap and resolve `ok: false` (`direct message text is
