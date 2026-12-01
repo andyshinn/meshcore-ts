@@ -127,6 +127,13 @@ const MIN_SETTINGS_POLL_MS = 10_000;
 // Default wait for a typed RESP_* reply to a feature ctx.request({ expect }).
 const REQUEST_TIMEOUT_MS = 5_000;
 
+// How long a timed-out ack waiter keeps its place in the ack FIFO as a
+// tombstone (see retireAck). The firmware answers every command, so a reply
+// that missed its waiter's timeout is usually just late; the tombstone takes
+// it so it can't settle the next waiter. If the reply was lost instead, the
+// tombstone is dropped after this long so later commands get their own.
+const ACK_TOMBSTONE_MS = 5_000;
+
 interface PendingAck {
   resolve: (result: AckResult) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -141,6 +148,15 @@ interface PendingAck {
    *  frame stops there (true) or still goes on to its feature handler. */
   answerOk?: boolean;
   consumeAnswer?: boolean;
+  /** When set, only an `answeredBy` frame this accepts answers the command. */
+  answerMatch?: (frame: Buffer) => boolean;
+  /** The waiter timed out. The entry holds its place in the FIFO so the late
+   *  answer is dropped here instead of settling the next waiter. */
+  tombstone?: boolean;
+  /** A tombstone ahead of this waiter dropped a reply that would otherwise
+   *  have been this waiter's. If it times out, that reply may have been its
+   *  own (the tombstone's was lost), so it leaves no tombstone behind. */
+  replyMaybeTaken?: boolean;
 }
 
 // Awaiter for a solicited typed reply (a GET command's RESP_* frame), keyed by
@@ -218,8 +234,8 @@ export class MeshCoreSession {
   private started = false;
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
-   *  pending awaiter. Only SET_CHANNEL currently uses this; if more writers
-   *  appear we'll need to serialize them through here too. */
+   *  pending awaiter. A waiter that times out stays queued for a while as a
+   *  tombstone (see retireAck) so its late answer can't settle the next one. */
   private readonly pendingAcks: PendingAck[] = [];
   /** High-level handshake progress surfaced to the UI footer. Updated as we
    *  enumerate channel slots (and, later, contacts) during handshake. */
@@ -527,7 +543,12 @@ export class MeshCoreSession {
         if (settled) return;
         settled = true;
         removeTyped();
-        removeAck();
+        // The late answer may be the typed reply or a RESP_ERR. Either one
+        // clears the tombstone; the typed reply then goes on as usual.
+        ackEntry.answeredBy = expect;
+        ackEntry.answerMatch = match;
+        ackEntry.consumeAnswer = false;
+        this.retireAck(ackEntry);
         reject(new ProtocolTimeoutError(expect));
       }, timeoutMs);
       const seq = nextReplySeq(this);
@@ -574,11 +595,13 @@ export class MeshCoreSession {
       queue.push(typedEntry);
       this.pendingTyped.set(expect, queue);
       this.writeFrame(frame).catch((err) => {
+        // A write that fails after the timeout never reached the radio, so no
+        // answer is coming for its tombstone.
+        this.popPendingAck(ackEntry);
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         removeTyped();
-        removeAck();
         reject(err as Error);
       });
     });
@@ -688,15 +711,14 @@ export class MeshCoreSession {
     // (0) A typed frame that also answers a waiting command in the ack FIFO
     //     (writeExpectingReply, request's `orDisabled`) frees that command's
     //     slot, oldest first.
-    const answered = this.pendingAcks.findIndex((e) => e.answeredBy === code);
+    const answers = (e: PendingAck) => e.answeredBy === code && (!e.answerMatch || e.answerMatch(frame));
+    const answered = this.pendingAcks.findIndex(answers);
     // RESP_DISABLED also answers a key export, which has its own queue: an
     // export written before the import owns it.
     const exportSeq = code === RESP.DISABLED ? deviceAdmin.exportHeadSeq(this.ctx) : undefined;
     if (answered !== -1 && (exportSeq === undefined || this.pendingAcks[answered].seq < exportSeq)) {
       const entry = this.pendingAcks[answered];
-      this.pendingAcks.splice(answered, 1);
-      clearTimeout(entry.timer);
-      entry.resolve({ ok: entry.answerOk ?? true, answeredBy: code });
+      this.takeAck(answered, { ok: entry.answerOk ?? true, answeredBy: code }, answers);
       if (entry.consumeAnswer) return;
     }
 
@@ -894,8 +916,7 @@ export class MeshCoreSession {
     let entry!: PendingAck;
     const promise = new Promise<AckResult>((resolve) => {
       const timer = setTimeout(() => {
-        const i = this.pendingAcks.indexOf(entry);
-        if (i !== -1) this.pendingAcks.splice(i, 1);
+        this.retireAck(entry);
         resolve({ ok: false, timedOut: true });
       }, timeoutMs);
       entry = { resolve, timer, seq: nextReplySeq(this) };
@@ -904,9 +925,9 @@ export class MeshCoreSession {
     return { promise, entry };
   }
 
-  /** Pop a still-pending ack entry off the FIFO. Used by setters that fail at
-   *  write time so a never-arriving RESP_OK doesn't permanently shift the FIFO
-   *  off-by-one. */
+  /** Pop a still-pending ack entry (or its tombstone) off the FIFO. Used by
+   *  setters that fail at write time so a never-arriving RESP_OK doesn't
+   *  permanently shift the FIFO off-by-one. */
   private popPendingAck(entry: PendingAck): void {
     const i = this.pendingAcks.indexOf(entry);
     if (i !== -1) this.pendingAcks.splice(i, 1);
@@ -917,13 +938,50 @@ export class MeshCoreSession {
    *  RESP_ERR (routeErr has already checked it is the oldest command), the
    *  oldest non-`errOnly` waiter for a RESP_OK. */
   private resolveNextAck(ok: boolean, errorCode?: number): boolean {
-    const i = ok ? this.pendingAcks.findIndex((e) => !e.errOnly) : 0;
-    const entry = i === -1 ? undefined : this.pendingAcks[i];
-    if (!entry) return false;
-    this.pendingAcks.splice(i, 1);
-    clearTimeout(entry.timer);
-    entry.resolve({ ok, errorCode });
+    const canTake = (e: PendingAck) => !ok || !e.errOnly;
+    const i = this.pendingAcks.findIndex(canTake);
+    if (i === -1) return false;
+    this.takeAck(i, { ok, errorCode }, canTake);
     return true;
+  }
+
+  /** Remove the ack entry at `i` and settle it with `result`. A tombstone
+   *  drops the answer instead; the next waiter that `canTake` it would have
+   *  received it otherwise, so that waiter is marked `replyMaybeTaken`. */
+  private takeAck(i: number, result: AckResult, canTake: (e: PendingAck) => boolean): void {
+    const [entry] = this.pendingAcks.splice(i, 1);
+    clearTimeout(entry.timer);
+    if (entry.tombstone) {
+      this.log.debug('late RESP_OK/RESP_ERR dropped: its command already timed out');
+      const next = this.pendingAcks.slice(i).find((e) => canTake(e) && !e.replyMaybeTaken);
+      if (next && !next.tombstone) next.replyMaybeTaken = true;
+      return;
+    }
+    entry.resolve(result);
+  }
+
+  /** An ack waiter timed out. The firmware answers every command in order, so
+   *  its answer is most likely late rather than lost: leave the entry in place
+   *  as a tombstone that drops the next answer that would have settled it,
+   *  so the late answer can't settle the waiter behind it. The tombstone
+   *  expires after ACK_TOMBSTONE_MS in case the answer was lost. A waiter
+   *  marked `replyMaybeTaken` is removed outright: its own answer may already
+   *  have gone to a tombstone, and a second tombstone would take the next
+   *  waiter's answer too. */
+  private retireAck(entry: PendingAck): void {
+    const i = this.pendingAcks.indexOf(entry);
+    if (i === -1) return;
+    clearTimeout(entry.timer);
+    if (entry.replyMaybeTaken) {
+      this.pendingAcks.splice(i, 1);
+      return;
+    }
+    entry.tombstone = true;
+    entry.resolve = () => {};
+    entry.timer = setTimeout(() => {
+      const j = this.pendingAcks.indexOf(entry);
+      if (j !== -1) this.pendingAcks.splice(j, 1);
+    }, ACK_TOMBSTONE_MS);
   }
 
   /** See FeatureContext.writeExpectingReply. */
@@ -1153,11 +1211,10 @@ export class MeshCoreSession {
 
   /** Handshake step: sync the radio clock when it is behind the host. Never
    *  throws — a refusal or missing reply is logged and the handshake goes on.
-   *  Both commands wait the default REQUEST_TIMEOUT_MS: the RESP_ERR /
-   *  RESP_OK of a command that already timed out is credited to the next
-   *  waiter in the ack FIFO, so a shorter wait here would risk settling a
-   *  user's command with this step's late answer. The radio answers both at
-   *  once, so this only costs time when it answers neither (10 s worst case). */
+   *  Both commands wait the default REQUEST_TIMEOUT_MS, so a slow answer is
+   *  rarely late enough to need the ack FIFO's tombstones (see retireAck).
+   *  The radio answers both at once, so this only costs time when it answers
+   *  neither (10 s worst case). */
   private async syncClockOnConnect(): Promise<void> {
     const r = await syncDeviceTimeIfBehind(this.ctx, { isCommandable: () => this.isCommandable() });
     if (r.action === 'set') {
