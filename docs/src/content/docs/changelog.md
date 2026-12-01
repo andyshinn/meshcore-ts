@@ -23,6 +23,12 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A channel message's `messageUpserted` carries the stored row.** On
+  delivery the event carried the incoming message rather than the row in the
+  store, so it lacked `meta.timesHeard` (and, on a re-delivery, the paths
+  merged in from earlier copies). It now carries the stored row, as a DM's
+  does.
+
 - **`pathLearned` fires when a flood attempt teaches a route.** Firmware
   pushes `PATH_UPDATED` and then `SEND_CONFIRMED` back to back, but the session
   only learns the new path from the contact refresh that `PATH_UPDATED`
