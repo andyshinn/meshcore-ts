@@ -23,6 +23,15 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`decodeOnAirPacket` decodes PATH packets as encrypted peer datagrams.**
+  On air a PATH return is `[dest_hash][src_hash][MAC 2B][ciphertext]`, like a
+  `TXT_MSG`, with its path and extra inside the ciphertext. The decoder read
+  it as plaintext, so real PATH packets came out as garbage `path` fields or
+  as `raw`. **Type change:** the `path` variant of `OnAirPayload` is now
+  `{ kind: 'path'; destHash; srcHash; macHex; cipherLen }`, the same fields as
+  `txtMsg` / `req` / `response`; `pathLen`, `hashSize`, `pathHashesHex`,
+  `extraType` and `extraHex` are gone.
+
 - **`sendChannelData` refuses payloads over 165 bytes.** The client-side cap
   was 167 (`MAX_CHANNEL_DATA_LENGTH`, which bounds the inbound
   `RESP_CHANNEL_DATA_RECV` frame), but firmware sends at most 165 bytes
