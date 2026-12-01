@@ -67,6 +67,13 @@ carry behaviour changes.
   emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
   `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
 
+- **Repeat mode is read back from the radio.** Firmware 9+ reports client
+  repeat in `RESP_DEVICE_INFO` (byte 80), but the session never copied it into
+  `RadioSettings.repeatMode`, so a fresh session said repeat was off on a radio
+  that repeats, and an app that saved radio params from that state turned it
+  off. `DEVICE_INFO` now sets `repeatMode` (and emits `radioSettings` when it
+  changes), the same way it already set `pathHashMode`.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a

@@ -84,7 +84,8 @@ export function decodeDeviceInfo(frame: Buffer): DeviceInfoFrame | null {
 }
 
 // RESP/PUSH handler: fold firmware version + capacity counts into device info,
-// derive capability flags, and sync the radio's path-hash mode into RadioSettings.
+// derive capability flags, and sync the radio's client-repeat flag and path-hash
+// mode into RadioSettings.
 export const deviceInfoFeature: Feature = {
   handles: [RESP.DEVICE_INFO],
   handle: (_code, frame, ctx) => {
@@ -117,17 +118,17 @@ export const deviceInfoFeature: Feature = {
     };
     ctx.state.setDeviceCapabilities(caps);
     ctx.events.emit('deviceCapabilities', caps);
-    // Sync the radio's actual path-hash mode into RadioSettings. Firmware
-    // >= 10 echoes it in DEVICE_INFO; for older firmware leave whatever the
-    // app has stored. The radio is the source of truth when it answers.
-    if (parsed.pathHashMode !== undefined) {
-      const radioSize = pathHashModeToSize(parsed.pathHashMode);
-      const currentRadio = ctx.state.getRadioSettings();
-      if (currentRadio.pathHashMode !== radioSize) {
-        const nextRadio = { ...currentRadio, pathHashMode: radioSize };
-        ctx.state.setRadioSettings(nextRadio);
-        ctx.events.emit('radioSettings', nextRadio);
-      }
+    // Sync the radio's client-repeat flag (firmware >= 9) and path-hash mode
+    // (>= 10) into RadioSettings. Older firmware omits the bytes; leave
+    // whatever the app has stored. The radio is the source of truth when it
+    // answers.
+    const currentRadio = ctx.state.getRadioSettings();
+    const nextRadio = { ...currentRadio };
+    if (parsed.clientRepeat !== undefined) nextRadio.repeatMode = parsed.clientRepeat;
+    if (parsed.pathHashMode !== undefined) nextRadio.pathHashMode = pathHashModeToSize(parsed.pathHashMode);
+    if (nextRadio.repeatMode !== currentRadio.repeatMode || nextRadio.pathHashMode !== currentRadio.pathHashMode) {
+      ctx.state.setRadioSettings(nextRadio);
+      ctx.events.emit('radioSettings', nextRadio);
     }
   },
 };

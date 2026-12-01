@@ -40,14 +40,12 @@ describe('setRadioParams', () => {
     expect(next.state.getRadioSettings()).toMatchObject(modulation);
   });
 
-  // Library bug. Firmware reports client repeat in DEVICE_INFO byte 80 (v9+):
+  // Firmware reports client repeat in DEVICE_INFO byte 80 (v9+):
   // `out_frame[i++] = _prefs.isRepeatEn() ? 1 : 0;` (upstream
-  // examples/companion_radio/MyMesh.cpp:1073), and `decodeDeviceInfo` reads it
-  // into `clientRepeat`, but `deviceInfoFeature` never folds it into
-  // RadioSettings.repeatMode. A fresh session therefore says repeat is off on
-  // a radio that repeats, and an app that saves radio params from that state
-  // turns repeat off.
-  test.fails('a fresh session reads repeat mode back from the radio', async ({ radio, transport }) => {
+  // examples/companion_radio/MyMesh.cpp:1073), and `deviceInfoFeature` folds
+  // it into RadioSettings.repeatMode, so a fresh session does not say repeat
+  // is off on a radio that repeats.
+  test('a fresh session reads repeat mode back from the radio', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.setRadioParams(EU_NARROW))).resolves.toBe(true);
     expect(radio.state.prefs.clientRepeat).toBe(true);

@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import { decodeDeviceInfo, encodeDeviceQuery } from '../../src/features/deviceInfo';
+import type { RadioSettings } from '../../src/model/types';
+import { deliver, makeSession } from '../support/harness';
 
 // De-framed RESP_DEVICE_INFO from a Heltec T114 running firmware v1.15.0
 // (donor fixture connect-session.json → "deviceInfo"). 82 bytes: ver_code 0x0b,
@@ -54,5 +56,44 @@ describe('deviceInfo encode/decode', () => {
 
   it('decodeDeviceInfo returns null for a frame shorter than 4 bytes', () => {
     expect(decodeDeviceInfo(Buffer.from([0x0d, 0x0b]))).toBeNull();
+  });
+});
+
+describe('deviceInfoFeature', () => {
+  // The T114 fixture with client_repeat (byte 80) switched on.
+  const repeatOn = (): Buffer => {
+    const frame = Buffer.from(DEVICE_INFO_HEX, 'hex');
+    frame[80] = 1;
+    return frame;
+  };
+
+  it('folds client_repeat into RadioSettings.repeatMode and emits radioSettings', () => {
+    const { session, transport } = makeSession();
+    const settings: RadioSettings[] = [];
+    session.events.on('radioSettings', (s) => settings.push(s));
+    deliver(transport, repeatOn());
+    expect(session.state.getRadioSettings().repeatMode).toBe(true);
+    expect(settings).toHaveLength(1);
+    expect(settings[0]).toMatchObject({ repeatMode: true, pathHashMode: 2 });
+
+    deliver(transport, DEVICE_INFO_HEX); // client_repeat = 0
+    expect(session.state.getRadioSettings().repeatMode).toBe(false);
+    expect(settings.at(-1)?.repeatMode).toBe(false);
+  });
+
+  it('emits no radioSettings when the radio matches what the session already has', () => {
+    const { session, transport } = makeSession();
+    deliver(transport, repeatOn());
+    const settings: RadioSettings[] = [];
+    session.events.on('radioSettings', (s) => settings.push(s));
+    deliver(transport, repeatOn());
+    expect(settings).toEqual([]);
+  });
+
+  it('leaves repeatMode alone on a frame too short to carry client_repeat', () => {
+    const { session, transport } = makeSession();
+    deliver(transport, repeatOn());
+    deliver(transport, Buffer.from(DEVICE_INFO_HEX, 'hex').subarray(0, 80));
+    expect(session.state.getRadioSettings().repeatMode).toBe(true);
   });
 });
