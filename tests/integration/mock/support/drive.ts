@@ -11,7 +11,10 @@ import { advanceUntil, type Connected, type ConnectOptions, connect } from './mo
  * Candidate for the shared harness: every phase that calls a session method
  * with a timer behind it needs this.
  */
-export async function drive<T>(promise: Promise<T>, opts: { timeoutMs?: number; what?: string } = {}): Promise<T> {
+export async function drive<T>(
+  promise: Promise<T>,
+  opts: { timeoutMs?: number; stepMs?: number; what?: string } = {},
+): Promise<T> {
   let settled = false;
   const tracked = promise.then(
     (v) => {
@@ -26,7 +29,7 @@ export async function drive<T>(promise: Promise<T>, opts: { timeoutMs?: number; 
   // Swallow here so an early rejection is not reported as unhandled; `tracked`
   // is awaited below and rethrows.
   tracked.catch(() => {});
-  await advanceUntil(() => settled, { timeoutMs: opts.timeoutMs ?? 30_000, what: opts.what ?? 'the call to settle' });
+  await advanceUntil(() => settled, { what: 'the call to settle', ...opts });
   return tracked;
 }
 

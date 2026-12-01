@@ -1,8 +1,8 @@
 import { type MockRadio, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Features } from '../../../src/index.js';
+import { drive } from './support/drive';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
-import { advanceUntilSettled } from './support/settled';
 
 // Direct messages between the session and companions in the mock's mesh:
 // sendDmText and its RESP_SENT / PUSH_SEND_CONFIRMED state machine,
@@ -165,7 +165,7 @@ describe('sendDmTextWithRetry', () => {
     radio.knows(alice);
     const { session, events } = await connect({ radio, transport });
 
-    const result = await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'once', 'm1'));
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'once', 'm1'));
 
     expect(result).toEqual({ ok: true });
     expect(dmSends(radio)).toHaveLength(1);
@@ -186,7 +186,7 @@ describe('sendDmTextWithRetry', () => {
     const { session, events } = await connect({ radio, transport });
 
     // Learn the route through Hilltop.
-    await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
+    await drive(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
     await advanceUntil(() => session.state.getContact(keyOf(alice))?.outPathHex === hashOf(hill), {
       what: 'the path through Hilltop',
     });
@@ -196,7 +196,7 @@ describe('sendDmTextWithRetry', () => {
     events.clear();
     const firstSend = dmSends(radio).length;
 
-    const result = await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'moved?', 'm2'), {
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'moved?', 'm2'), {
       timeoutMs: 200_000,
       stepMs: 250,
     });
@@ -238,14 +238,14 @@ describe('sendDmTextWithRetry', () => {
     world.link(radio, dale, { snr: 7, rssi: -85 });
     radio.knows(alice, hill, dale);
     const { session, events } = await connect({ radio, transport });
-    await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
+    await drive(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
     await advanceUntil(() => session.state.getContact(keyOf(alice))?.outPathHex === hashOf(hill), {
       what: 'the path through Hilltop',
     });
     world.unlink(hill, alice);
     world.link(dale, alice, { snr: 5, rssi: -98 });
 
-    await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'moved?', 'm2'), {
+    await drive(session.sendDmTextWithRetry(keyOf(alice), 'moved?', 'm2'), {
       timeoutMs: 200_000,
       stepMs: 250,
     });
@@ -270,7 +270,7 @@ describe('sendDmTextWithRetry', () => {
     radio.knows(alice, hill);
     const { session, events } = await connect({ radio, transport });
 
-    const result = await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'hello?', 'm1'), {
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'hello?', 'm1'), {
       timeoutMs: 200_000,
       stepMs: 250,
     });
@@ -296,14 +296,14 @@ describe('sendDmTextWithRetry', () => {
     world.link(hill, alice, { snr: 4, rssi: -101 });
     radio.knows(alice, hill);
     const { session, events } = await connect({ radio, transport });
-    await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
+    await drive(session.sendDmTextWithRetry(keyOf(alice), 'first', 'm1'));
     await advanceUntil(() => session.state.getContact(keyOf(alice))?.outPathHex === hashOf(hill), {
       what: 'the path through Hilltop',
     });
     world.unlink(hill, alice);
     const firstSend = dmSends(radio).length;
 
-    const result = await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'gone?', 'm2'), {
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'gone?', 'm2'), {
       timeoutMs: 200_000,
       stepMs: 250,
     });
@@ -406,7 +406,7 @@ describe('inbound DMs', () => {
     const { session } = await connect({ radio, transport });
     // A flood DM from the radio teaches both ends a path (PATH return, then
     // the reciprocal path).
-    await advanceUntilSettled(session.sendDmTextWithRetry(keyOf(alice), 'hi', 'm1'));
+    await drive(session.sendDmTextWithRetry(keyOf(alice), 'hi', 'm1'));
     await advanceUntil(() => alice.peer(radio)?.outPathLen === 1, { what: 'Alice to learn a path to the radio' });
 
     const sent = alice.dm(radio, 'direct reply');

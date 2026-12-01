@@ -1,8 +1,8 @@
 import { hashtagChannelSecret, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Features, type MeshCoreSession } from '../../../src/index.js';
+import { drive } from './support/drive';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
-import { advanceUntilSettled } from './support/settled';
 
 // Channel text against the mock's mesh: sendChannelText and what goes on air,
 // inbound channel posts drained from the radio, registerChannelSend matching
@@ -113,7 +113,7 @@ describe('sendChannelText', () => {
     const { session } = await connect({ radio, transport });
     transport.faults.dropNext = 1;
 
-    const result = await advanceUntilSettled(session.sendChannelText(channelKey(session, 'Public'), 'lost ok'));
+    const result = await drive(session.sendChannelText(channelKey(session, 'Public'), 'lost ok'));
 
     expect(result).toMatchObject({ ok: false, timedOut: true });
     // The radio did send it; only its RESP_OK went missing.

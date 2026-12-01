@@ -3,7 +3,7 @@ import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
 import { faultReplyTo } from './support/faults';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
-import { RelinkableTransport } from './support/relink';
+import { ReconnectableTransport } from './support/reconnectable';
 
 // RESP_OK / RESP_ERR carry no request id, so the session pairs them with
 // commands in write order. Here the mock radio produces the late or lost
@@ -227,21 +227,21 @@ describe('disconnect with a tombstone outstanding', () => {
   test('the tombstone does not outlive the link: the first command after a reconnect gets its own reply', async ({
     radio,
   }) => {
-    const link = new RelinkableTransport(radio);
+    const link = new ReconnectableTransport(radio);
     const { session, events } = await connect({ radio, transport: link });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, link.faults, 'SEND_CHANNEL_TXT_MSG', { delayMs: LATE_MS });
+    faultReplyTo(radio, link.current.faults, 'SEND_CHANNEL_TXT_MSG', { delayMs: LATE_MS });
     const a = track(session.sendChannelText(pub, 'a'));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.value).toMatchObject({ ok: false, timedOut: true });
 
     // The radio drops the link with A's reply still owed; A's reply is lost
     // with it. Reconnect at once, well inside the tombstone's 5 s.
-    link.faults.disconnect();
+    link.disconnect();
     expect(events.of('transportState').at(-1)).toEqual(['idle']);
     const linkedAt = Date.now();
-    link.relink();
+    link.reconnect();
     await advanceUntil(() => session.getSyncProgress().phase === 'done', { what: 'the re-sync' });
     expect(Date.now() - linkedAt).toBeLessThan(TOMBSTONE_MS);
 
