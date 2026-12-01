@@ -2126,7 +2126,8 @@ export class MeshCoreSession {
 
   // ---- Raw / control / channel data --------------------------------------
 
-  /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). */
+  /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). On firmware
+   *  ≥ v1.18 `pathHex` is read as hops of the radio's `pathHashMode` bytes. */
   async sendRawData(opts: { pathHex: string; payload: Buffer }): Promise<void> {
     return rawData.sendRawData(this.ctx, opts);
   }

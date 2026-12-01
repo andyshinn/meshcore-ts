@@ -36,6 +36,45 @@ carry behaviour changes.
   de-framer, so after a reconnect the first frames from the device were glued
   onto it and lost. The buffer is now dropped when the socket closes, as
   `Transports.Serial` already does.
+- **A channel message's `messageUpserted` carries the stored row.** On
+  delivery the event carried the incoming message rather than the row in the
+  store, so it lacked `meta.timesHeard` (and, on a re-delivery, the paths
+  merged in from earlier copies). It now carries the stored row, as a DM's
+  does.
+
+- **`pathLearned` fires when a flood attempt teaches a route.** Firmware
+  pushes `PATH_UPDATED` and then `SEND_CONFIRMED` back to back, but the session
+  only learns the new path from the contact refresh that `PATH_UPDATED`
+  schedules, a round trip after the ACK. `sendDmTextWithRetry` compared paths
+  the moment the ACK landed, so it never saw a new one. It now waits for that
+  refresh (at most about 5.5 s) before comparing, so after a flood that
+  learns a route the send resolves one `GET_CONTACT_BY_KEY` round trip later
+  than before, with `pathLearned` already emitted.
+
+- **`decodeOnAirPacket` decodes PATH packets as encrypted peer datagrams.**
+  On air a PATH return is `[dest_hash][src_hash][MAC 2B][ciphertext]`, like a
+  `TXT_MSG`, with its path and extra inside the ciphertext. The decoder read
+  it as plaintext, so real PATH packets came out as garbage `path` fields or
+  as `raw`. **Type change:** the `path` variant of `OnAirPayload` is now
+  `{ kind: 'path'; destHash; srcHash; macHex; cipherLen }`, the same fields as
+  `txtMsg` / `req` / `response`; `pathLen`, `hashSize`, `pathHashesHex`,
+  `extraType` and `extraHex` are gone.
+
+- **`sendChannelData` refuses payloads over 165 bytes.** The client-side cap
+  was 167 (`MAX_CHANNEL_DATA_LENGTH`, which bounds the inbound
+  `RESP_CHANNEL_DATA_RECV` frame), but firmware sends at most 165 bytes
+  (`MAX_GROUP_DATA_LENGTH`): v1.18 answers `ERR ILLEGAL_ARG` and v1.17
+  `ERR TABLE_FULL`. A 166- or 167-byte payload now throws `max 165` before
+  anything is written, instead of rejecting with the radio's `ProtocolError`.
+
+- **`sendRawData` works with 2- and 3-byte path hashes.** Firmware v1.18
+  (ver code 14) reads `CMD_SEND_RAW_DATA`'s `path_len` as an encoded path
+  length (hash size in bits 7-6, hop count in bits 5-0), but the session
+  wrote the path's byte count, so with 2-byte hashes a one-hop path went out
+  as two 1-byte hops. On v1.18 and later `pathHex` is now read as hops of the
+  radio's `pathHashMode` and must be a whole number of them (at most 64
+  bytes). Older firmware, which reads a byte count, still gets one; there the
+  two only agree for 1-byte hashes.
 
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in

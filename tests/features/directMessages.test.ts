@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
-import { upsertOnRadioContact } from '../../src/features/contacts';
+import { contactsFeature, upsertOnRadioContact } from '../../src/features/contacts';
 import {
   decodeContactMsgV1,
   decodeContactMsgV3,
@@ -19,6 +19,7 @@ import {
   setAdminHooks,
 } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
+import { pathDiagnosticsFeature } from '../../src/features/pathDiagnostics';
 import { nextReplySeq } from '../../src/features/replyOrder';
 import { TXT_TYPE } from '../../src/protocol/codes';
 import { addContact, type FeatureCtxHarness, makeFeatureCtx, PK } from '../support/featureCtx';
@@ -261,6 +262,66 @@ describe('directMessages: sendDmTextWithRetry oversize text', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('directMessages: sendDmTextWithRetry pathLearned after a flood', () => {
+  // Firmware pushes PATH_UPDATED then SEND_CONFIRMED back to back; the new
+  // out-path only arrives with the GET_CONTACT_BY_KEY refresh the push schedules.
+  it('waits for the refresh PATH_UPDATED scheduled before comparing paths', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, events, writes } = makeCtx();
+      addContact(state);
+      const learned: unknown[] = [];
+      events.on('pathLearned', (e) => learned.push(e));
+      let settled = false;
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1').then((r) => {
+        settled = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      directMessagesFeature.handle(0x06, sentFrame('deadbeef', true), ctx);
+      pathDiagnosticsFeature.handle(0x81, Buffer.concat([Buffer.from([0x81]), Buffer.from(PK, 'hex')]), ctx);
+      directMessagesFeature.handle(0x82, confirmedFrame('deadbeef'), ctx);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(writes.at(-1)?.[0]).toBe(0x1e); // CMD_GET_CONTACT_BY_KEY
+      expect(settled).toBe(false);
+
+      const contact = Buffer.alloc(148);
+      contact[0] = 0x03; // RESP_CONTACT
+      Buffer.from(PK, 'hex').copy(contact, 1);
+      contact[33] = 1;
+      contact[35] = 0x01; // one 1-byte hop
+      contact[36] = 0x5a;
+      Buffer.from('Bob', 'utf8').copy(contact, 100);
+      contactsFeature.handle(0x03, contact, ctx);
+
+      expect(await pending).toEqual({ ok: true });
+      expect(learned).toEqual([
+        expect.objectContaining({ contactKey: `c:${PK}`, newOutPathHex: '5a', previousOutPathHex: '' }),
+      ]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resolves straight away when no refresh is pending', async () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const learned: unknown[] = [];
+    events.on('pathLearned', (e) => learned.push(e));
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1');
+    await new Promise((r) => setTimeout(r, 0));
+
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef', true), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('deadbeef'), ctx);
+
+    expect(await pending).toEqual({ ok: true });
+    expect(learned).toEqual([]);
+    resetDmState(ctx, 'cleanup');
   });
 });
 

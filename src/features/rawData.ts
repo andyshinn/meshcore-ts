@@ -9,26 +9,50 @@ import type { Feature, FeatureContext } from './feature';
 // the inbound frames are decoded and logged — there is no app consumer yet, so
 // no bus event is emitted (that would be IPC/UI scope).
 
-// MAX_CHANNEL_DATA_LENGTH = MAX_FRAME_SIZE(176) − 9 (the channel-data header).
-const MAX_CHANNEL_DATA_LENGTH = 167;
+// Firmware MAX_GROUP_DATA_LENGTH = MAX_PACKET_PAYLOAD(184) − CIPHER_BLOCK_SIZE(16)
+// − 3 (the data_type + length header inside the encrypted datagram). Firmware
+// refuses a longer CMD_SEND_CHANNEL_DATA payload: v1.18 up front, v1.17 when it
+// builds the datagram. (MAX_CHANNEL_DATA_LENGTH, 167, bounds the inbound frame.)
+const MAX_CHANNEL_DATA_LENGTH = 165;
 // path_len value meaning "flood" (no explicit path) — firmware OUT_PATH_UNKNOWN.
 const PATH_FLOOD = 0xff;
+// Firmware MAX_PATH_SIZE: the most path bytes an encoded path_len may describe.
+const MAX_PATH_SIZE = 64;
+// First FIRMWARE_VER_CODE (v1.18) that reads CMD_SEND_RAW_DATA's path_len as
+// an encoded path length rather than a byte count.
+const ENCODED_RAW_PATH_LEN_VER = 14;
 // data_type 0 is reserved (firmware DATA_TYPE_RESERVED).
 const DATA_TYPE_RESERVED = 0x0000;
 
 // ---- Encoders ----------------------------------------------------------
 
-// CMD_SEND_RAW_DATA: [0x19][path_len u8][path bytes][payload]. path_len is a raw
-// byte count 0..127 (flood is unsupported); payload must be ≥4 bytes.
-export function encodeSendRawData(opts: { pathHex: string; payload: Buffer }): Buffer {
+// CMD_SEND_RAW_DATA: [0x19][path_len u8][path bytes][payload]. payload must be
+// ≥4 bytes; flood is unsupported. With `hashSize` (firmware ≥ v1.18), path_len
+// is the encoded path length — bits 7-6 = hashSize-1, bits 5-0 = hop count —
+// that firmware checks with Packet::isValidPathLen (≤64 path bytes). Without
+// it, path_len is the raw byte count 0..127 that older firmware reads; the two
+// agree for 1-byte hashes.
+export function encodeSendRawData(opts: { pathHex: string; payload: Buffer; hashSize?: 1 | 2 | 3 }): Buffer {
   const path = Buffer.from(opts.pathHex, 'hex');
-  if (path.length > 127) {
-    throw new Error(`raw data path is ${path.length}B, max 127 (flood not supported)`);
+  let pathLen = path.length;
+  if (opts.hashSize === undefined) {
+    if (path.length > 127) {
+      throw new Error(`raw data path is ${path.length}B, max 127 (flood not supported)`);
+    }
+  } else {
+    if (path.length % opts.hashSize !== 0) {
+      throw new Error(`raw data path is ${path.length}B, not a multiple of the ${opts.hashSize}B path hash`);
+    }
+    if (path.length > MAX_PATH_SIZE) {
+      throw new Error(`raw data path is ${path.length}B, max ${MAX_PATH_SIZE} (flood not supported)`);
+    }
+    // An empty (zero-hop) path stays 0, as packOutPathLen writes it.
+    if (path.length > 0) pathLen = ((opts.hashSize - 1) << 6) | (path.length / opts.hashSize);
   }
   if (opts.payload.length < 4) {
     throw new Error(`raw data payload must be ≥4 bytes, got ${opts.payload.length}`);
   }
-  return Buffer.concat([Buffer.from([CMD.SEND_RAW_DATA, path.length]), path, opts.payload]);
+  return Buffer.concat([Buffer.from([CMD.SEND_RAW_DATA, pathLen]), path, opts.payload]);
 }
 
 // CMD_SEND_CONTROL_DATA: [0x37][control_data]. The first data byte's high bit
@@ -144,7 +168,12 @@ export const rawDataFeature: Feature = {
 
 /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). */
 export async function sendRawData(ctx: FeatureContext, opts: { pathHex: string; payload: Buffer }): Promise<void> {
-  await ctx.request(encodeSendRawData(opts));
+  // The path's hops are the radio's path-hash size, as for setContactPath.
+  const hashSize =
+    ctx.state.getDeviceInfo().firmwareVerCode >= ENCODED_RAW_PATH_LEN_VER
+      ? ctx.state.getRadioSettings().pathHashMode
+      : undefined;
+  await ctx.request(encodeSendRawData({ ...opts, hashSize }));
 }
 
 /** Send a zero-hop control datagram (CMD_SEND_CONTROL_DATA). */

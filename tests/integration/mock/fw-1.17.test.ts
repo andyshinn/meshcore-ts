@@ -111,8 +111,9 @@ describe('fw-1.17 device commands', () => {
   // so a 166-byte payload passes the check and the group-data builder refuses
   // it (> MAX_GROUP_DATA_LENGTH 165): ERR TABLE_FULL (upstream
   // companion-v1.17.1 examples/companion_radio/MyMesh.cpp:1183-1189). 1.18
-  // answers ILLEGAL_ARG instead. Either way the session must report the refusal.
-  test('sendChannelData: 165 bytes go out, 166 bytes are refused by the radio', async ({ radio, transport }) => {
+  // answers ILLEGAL_ARG instead. Neither sends it, so the session refuses
+  // anything over 165 bytes before writing, whichever firmware it talks to.
+  test('sendChannelData: 165 bytes go out, 166 bytes are refused before writing', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
     const fits = session.sendChannelData({ channelIdx: 0, dataType: 0xff00, payload: Buffer.alloc(165, 0x41) });
@@ -120,11 +121,10 @@ describe('fw-1.17 device commands', () => {
     await expect(fits).resolves.toBeUndefined();
     expect(radio).toHaveSentOnAir('GRP_DATA');
 
-    const tooLong = session.sendChannelData({ channelIdx: 0, dataType: 0xff00, payload: Buffer.alloc(166, 0x41) });
-    const settled = expect(tooLong).rejects.toThrow();
-    await advanceUntil(() => radio.frames.at(-1)?.type === 'ERR', { what: 'ERR to SEND_CHANNEL_DATA' });
-    await settled;
-    expect(radio.frames.at(-1)?.frame).toMatchObject({ errCode: 3 });
+    await expect(
+      session.sendChannelData({ channelIdx: 0, dataType: 0xff00, payload: Buffer.alloc(166, 0x41) }),
+    ).rejects.toThrow(/max 165/);
+    expect(radio.frameLog.ofType('SEND_CHANNEL_DATA', 'in')).toHaveLength(1);
   });
 });
 
