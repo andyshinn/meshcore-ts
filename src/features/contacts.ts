@@ -350,7 +350,14 @@ function armBulkWatchdog(ctx: FeatureContext): void {
   rt.bulkWatchdog = setTimeout(() => {
     rt.bulkWatchdog = null;
     ctx.log.warn('contacts bulk window timed out — flushing coalesced snapshots');
-    closeContactsBulk(ctx);
+    // Detached from any consumer call, so a throwing listener here would be an
+    // uncaught exception in a timer callback. Log it instead, like the other
+    // timers in this file.
+    try {
+      closeContactsBulk(ctx);
+    } catch (err) {
+      ctx.log.warn(`contacts bulk flush failed: ${(err as Error).message}`);
+    }
   }, CONTACTS_BULK_IDLE_MS);
 }
 
@@ -366,7 +373,11 @@ function openContactsBulk(ctx: FeatureContext): void {
 
 /** Close the coalescing window and flush whatever it suppressed. Safe to call
  *  when no window is open. Never emits `contactsSynced` — only a real
- *  RESP_END_OF_CONTACTS reports a completed iteration. */
+ *  RESP_END_OF_CONTACTS reports a completed iteration.
+ *
+ *  Each snapshot is flushed independently: a listener that throws on
+ *  `contacts` must not cost `discovered` listeners their snapshot. The error
+ *  still propagates once both have run, so synchronous callers see it. */
 export function closeContactsBulk(ctx: FeatureContext): void {
   const rt = ctx.rt.contactsIter;
   if (rt.bulkWatchdog) {
@@ -378,8 +389,11 @@ export function closeContactsBulk(ctx: FeatureContext): void {
   const { pendingContacts, pendingDiscovered } = rt;
   rt.pendingContacts = false;
   rt.pendingDiscovered = false;
-  if (pendingContacts) emitContacts(ctx);
-  if (pendingDiscovered) emitDiscovered(ctx);
+  try {
+    if (pendingContacts) emitContacts(ctx);
+  } finally {
+    if (pendingDiscovered) emitDiscovered(ctx);
+  }
 }
 
 /** Commit a contact and broadcast it: the `contactUpserted` delta plus the

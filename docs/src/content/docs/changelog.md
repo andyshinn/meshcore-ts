@@ -25,6 +25,14 @@ carry behaviour changes.
   handler threw with an unhandled rejection and the bot never advertised. Both
   now call a shared `syncClockAndAdvert` helper that logs the refused sync and
   still sends the advert. ([#53](https://github.com/andyshinn/meshcore-ts/issues/53))
+- **A throwing listener no longer crashes the process from the contacts
+  bulk-sync watchdog.** When a contact sync stalls, the idle watchdog flushes
+  the coalesced `contacts` / `discovered` snapshots from a timer, so a listener
+  that threw became an uncaught exception, which ends the process under Node's
+  defaults, with a stack trace pointing only at the timer. The watchdog now
+  logs the failure (`contacts bulk flush failed: …`) instead. A listener that
+  throws on `contacts` also no longer stops the `discovered` snapshot from
+  being flushed. ([#8](https://github.com/andyshinn/meshcore-ts/issues/8))
 
 ## 0.10.1
 
