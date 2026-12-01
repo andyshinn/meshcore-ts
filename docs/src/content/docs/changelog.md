@@ -74,6 +74,14 @@ carry behaviour changes.
   off. `DEVICE_INFO` now sets `repeatMode` (and emits `radioSettings` when it
   changes), the same way it already set `pathHashMode`.
 
+- **A refused TX power no longer leaves stale radio settings.** The firmware
+  saves and applies the modulation (frequency, bandwidth, SF, CR, repeat) as
+  soon as it acks `CMD_SET_RADIO_PARAMS`, before the TX power frame is sent.
+  When the TX power was then refused, `setRadioParams` returned `false` and
+  kept the old modulation in `RadioSettings` while the radio ran the new one.
+  It still returns `false`, but `RadioSettings` now takes the acked modulation
+  (keeping the old TX power) and `radioSettings` is emitted.
+
 ## 0.10.1
 
 _Two send-path fixes: oversize direct messages fail straight away, and a

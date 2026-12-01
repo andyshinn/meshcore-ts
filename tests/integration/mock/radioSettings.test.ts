@@ -85,14 +85,12 @@ describe('setRadioParams', () => {
     expect(session.state.getRadioSettings()).toEqual(before);
   });
 
-  // Library bug (or at least a state the session cannot recover from without
-  // a reconnect). Firmware handles the two frames independently: SET_RADIO_PARAMS
-  // saves the modulation and answers OK before SET_RADIO_TX_POWER is even sent
-  // (upstream examples/companion_radio/MyMesh.cpp:1441-1454), so a refused
-  // power leaves the radio on the new modulation. `setRadioParams` returns
-  // false and keeps the old modulation in RadioSettings, so the session's
-  // state no longer describes the radio.
-  test.fails('a refused TX power leaves session state describing the radio', async ({ world, radio, transport }) => {
+  // Firmware handles the two frames independently: SET_RADIO_PARAMS saves the
+  // modulation and answers OK before SET_RADIO_TX_POWER is even sent (upstream
+  // examples/companion_radio/MyMesh.cpp:1441-1454), so a refused power leaves
+  // the radio on the new modulation. `setRadioParams` returns false but takes
+  // the acked modulation into RadioSettings, so state still describes the radio.
+  test('a refused TX power leaves session state describing the radio', async ({ world, radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
     const ok = await drive(

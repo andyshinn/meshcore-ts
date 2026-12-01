@@ -1680,7 +1680,13 @@ export class MeshCoreSession {
   /** Push LoRa modulation params (freq/bw/sf/cr) and TX power to the radio.
    *  Sent as two separate frames since the firmware splits them. Includes the
    *  trailing `clientRepeat` byte only when the connected firmware supports it
-   *  (ver_code ≥ 9 — surfaced via DeviceCapabilities.repeatMode). */
+   *  (ver_code ≥ 9 — surfaced via DeviceCapabilities.repeatMode).
+   *
+   *  Resolves true only when both frames are acked. The radio applies the
+   *  modulation as soon as it acks the first frame, so if the TX power is then
+   *  refused (or fails to send) this resolves false but RadioSettings (and a
+   *  `radioSettings` event) still take the new modulation and repeat mode,
+   *  with the old TX power. */
   async setRadioParams(opts: {
     frequencyHz: number;
     bandwidthHz: number;
@@ -1709,6 +1715,23 @@ export class MeshCoreSession {
     }
     const ok1 = (await paramsAck.promise).ok;
     if (!ok1) return false;
+    // The firmware saves and applies the modulation before it answers OK, so
+    // from here on the radio is on the new modulation even if the TX power
+    // frame then fails: state takes the modulation either way, and the TX
+    // power only once the radio acks it.
+    const state = this.state;
+    const modulation = {
+      ...state.getRadioSettings(),
+      frequencyHz: opts.frequencyHz,
+      bandwidthHz: opts.bandwidthHz,
+      spreadingFactor: opts.spreadingFactor,
+      codingRate: opts.codingRate,
+      repeatMode: opts.repeatMode,
+    };
+    const commit = (next: typeof modulation): void => {
+      state.setRadioSettings(next);
+      this.events.emit('radioSettings', next);
+    };
     await sleep(WRITE_GAP_MS);
     const powerAck = this.awaitAck();
     try {
@@ -1716,22 +1739,15 @@ export class MeshCoreSession {
     } catch (err) {
       this.popPendingAck(powerAck.entry);
       this.log.warn(`setRadioTxPower write failed: ${(err as Error).message}`);
+      commit(modulation);
       return false;
     }
     const ok2 = (await powerAck.promise).ok;
-    if (!ok2) return false;
-    const state = this.state;
-    const next = {
-      ...state.getRadioSettings(),
-      frequencyHz: opts.frequencyHz,
-      bandwidthHz: opts.bandwidthHz,
-      spreadingFactor: opts.spreadingFactor,
-      codingRate: opts.codingRate,
-      txPowerDbm: opts.txPowerDbm,
-      repeatMode: opts.repeatMode,
-    };
-    state.setRadioSettings(next);
-    this.events.emit('radioSettings', next);
+    if (!ok2) {
+      commit(modulation);
+      return false;
+    }
+    commit({ ...modulation, txPowerDbm: opts.txPowerDbm });
     return true;
   }
 
