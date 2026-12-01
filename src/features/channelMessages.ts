@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
+import { firstReceptionMeta, routingFromPathLen } from '../model/messageMeta';
 import { buildPath, channelHashOf } from '../model/paths';
 import type { Message, MessagePath } from '../model/types';
 import { CMD, RESP } from '../protocol/codes';
@@ -320,11 +321,14 @@ export const channelMessagesFeature: Feature = {
       fromPublicKeyHex: parsed.senderName ? `name:${parsed.senderName}` : 'unknown',
       body: parsed.cleanBody,
       state: 'received',
-      meta: {
+      meta: firstReceptionMeta(ctx.state.getMessage(id)?.meta, {
         snr: finalSnr,
+        ...routingFromPathLen(parsed.pathLen),
         ...(paths.length > 0 ? { paths } : {}),
-      },
+      }),
     };
+    // A re-delivery of a stored message keeps its first reception's hops /
+    // direct; its paths are unioned in by upsertMessage.
     ctx.state.upsertMessage(message);
     // Remember the delivery so a copy that arrives later over a longer route
     // (its 0x88 frame lands after this handler ran) is still merged in.

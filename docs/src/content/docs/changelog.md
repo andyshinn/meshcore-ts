@@ -9,6 +9,18 @@ carry behaviour changes.
 
 ## Unreleased
 
+### Changed
+
+- **Inbound channel messages carry their hop count.** Channel messages now set
+  `meta.hops` and `meta.direct` from the frame's `path_len` byte, by the same
+  rule as DMs: a flood arrival sets `hops` (`0` = heard straight from the
+  sender), and a non-flood arrival (`path_len` `0xFF`) sets `direct: true`
+  with no `hops`. When a channel message is merged again, through a
+  re-delivery or a late RX-log copy, `hops`/`direct` keep describing the
+  first reception and the copy's routes still join `paths`. Consumers that
+  assumed these fields only appear on DMs will now see them on channel
+  messages too. ([#51](https://github.com/andyshinn/meshcore-ts/issues/51))
+
 ### Fixed
 
 - **`setRadioParams` sends the frequency in kHz.** `CMD_SET_RADIO_PARAMS`
