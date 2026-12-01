@@ -52,13 +52,15 @@ firmware caps a channel message body at 160 UTF-8 bytes, including the
 without saying so. `Features.channelTextBudget(nodeName)` returns the bytes
 left for your text (`Features.MAX_CHANNEL_TEXT_BYTES` is the 160-byte cap).
 
-Known limitations, both because the companion protocol has no correlation id
-on `RESP_OK` / `RESP_ERR`:
+The companion protocol has no correlation id on `RESP_OK` / `RESP_ERR`, so the
+session pairs each reply with the oldest command still waiting for one. A send
+that times out keeps its place for another 5 s, so a reply that arrives late is
+dropped there instead of being credited to the next command. If the radio's
+reply was lost rather than late, a command sent in that window can lose its own
+reply to the timed-out one and time out too; later commands are not affected.
 
-- A reply that arrives after the 5 s timeout can be credited to the next write
-  that waits for an answer.
-- A timed-out send may still have gone on air. It carries `timestampUnix` but no
-  `channelHash`, and retrying it may post the message twice.
+A timed-out send may still have gone on air. It carries `timestampUnix` but no
+`channelHash`, and retrying it may post the message twice.
 
 Optionally attribute heard repeater relays back to your message — this emits the
 `messagePathHeard` event:
