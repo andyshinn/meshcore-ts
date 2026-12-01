@@ -23,6 +23,19 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A command answered `RESP_OK` / `RESP_ERR` no longer reports a timeout or a
+  dropped link as a radio error.** Commands such as `setDeviceTime`,
+  `setTuningParams`, `setDevicePin`, `shareContact`, `importContact`,
+  `setFloodScopeKey`, `signData` and the raw-data sends used to reject with an
+  `Errors.ProtocolError` with no `errorCode` when the radio did not answer or
+  the link dropped, which looked the same as a `RESP_ERR` without an error
+  byte (the handshake logged a timed-out clock set as "radio returned an
+  error"). They now reject `Errors.ProtocolTimeoutError` on a timeout and a
+  plain `Error` naming the reason (`transport disconnected`, `session
+  stopped`) when the link goes first, as typed requests already did.
+  `ProtocolError` now always means the radio refused the command. Code that
+  caught `ProtocolError` to handle every failure should catch these too.
+
 - **The connect handshake reads the radio's auto-add config.** Until the app
   called `requestAutoAddConfig()`, the session assumed every contact type
   auto-adds with overwrite-oldest on, while firmware defaults to none

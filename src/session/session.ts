@@ -265,6 +265,9 @@ export class MeshCoreSession {
   private settingsTimer: ReturnType<typeof setInterval> | null = null;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
   private syncOps = 0;
+  /** Why the last teardown happened: what an ack waiter it settled rejects
+   *  with in request(), matching the typed-reply waiters it rejects directly. */
+  private closeReason = '';
   /** Bumped by every teardown. A handshake records it when it starts and
    *  abandons itself at its next step once it has moved on, so a handshake
    *  overtaken by a disconnect neither reports progress on the dead link nor
@@ -447,8 +450,9 @@ export class MeshCoreSession {
     if (opts?.expect === undefined) {
       // RESP_OK / RESP_ERR path — reuse the shared, correlation-id-less ack FIFO
       // (see the pendingAcks field comment): concurrent OK/ERR writers can
-      // cross-resolve, so callers must serialize. A timeout surfaces here as
-      // ProtocolError(undefined) — indistinguishable from a real bare RESP_ERR.
+      // cross-resolve, so callers must serialize. Only a RESP_ERR rejects
+      // ProtocolError: a timeout rejects ProtocolTimeoutError and a teardown
+      // the teardown's reason, as on the typed-reply path below.
       const { promise, entry } = this.awaitAck(opts?.timeoutMs ?? REQUEST_TIMEOUT_MS);
       if (opts?.orDisabled) {
         entry.answeredBy = RESP.DISABLED;
@@ -463,6 +467,8 @@ export class MeshCoreSession {
       }
       const ack = await promise;
       if (ack.answeredBy === RESP.DISABLED) throw new FeatureDisabledError();
+      if (ack.timedOut) throw new ProtocolTimeoutError(RESP.OK);
+      if (ack.closed) throw new Error(this.closeReason);
       if (!ack.ok) throw new ProtocolError(ack.errorCode);
       return Buffer.alloc(0);
     }
@@ -867,6 +873,7 @@ export class MeshCoreSession {
     }
     this.pendingTyped.clear();
     // Resolve any in-flight acks as failures rather than leaving callers hung.
+    this.closeReason = reason;
     for (const p of this.pendingAcks.splice(0)) {
       clearTimeout(p.timer);
       p.resolve({ ok: false, closed: true });

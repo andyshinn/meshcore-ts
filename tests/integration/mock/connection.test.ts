@@ -64,10 +64,10 @@ describe('the radio drops the link', () => {
     const [t, a, c] = await Promise.all([typed, acked, contacts]);
     expect(Date.now()).toBe(droppedAt);
     expect(t).toEqual({ error: new Error('transport disconnected') });
-    // An ack waiter torn down by the drop surfaces as a bare ProtocolError, the
-    // same as a RESP_ERR without an error byte.
-    expect('error' in a && a.error).toBeInstanceOf(Errors.ProtocolError);
-    expect('error' in a && (a.error as InstanceType<typeof Errors.ProtocolError>).errorCode).toBeUndefined();
+    // An ack waiter torn down by the drop rejects like the typed one, not as a
+    // ProtocolError a RESP_ERR without an error byte would also produce.
+    expect(a).toEqual({ error: new Error('transport disconnected') });
+    expect('error' in a && a.error).not.toBeInstanceOf(Errors.ProtocolError);
     expect(c).toEqual({ value: [] });
   });
 
