@@ -48,11 +48,10 @@ describe('sendRawData', () => {
   // an encoded path length — hop count in bits 0..5, hash size − 1 in bits
   // 6..7 — validated with Packet::isValidPathLen and copied with
   // Packet::writePath (examples/companion_radio/MyMesh.cpp:1557-1576 on
-  // upstream main). The session writes the path's byte count instead, which
-  // only coincides with the encoding for 1-byte hashes. With 2-byte path
-  // hashes a one-hop path [hill:2B] goes out as path_len 2, which firmware
-  // reads as two 1-byte hops, so the packet never reaches the far end.
-  test.fails('uses the encoded path length when the radio uses 2-byte path hashes', async ({ world, radio, transport }) => {
+  // upstream main). A byte count only coincides with the encoding for 1-byte
+  // hashes: with 2-byte path hashes a one-hop path [hill:2B] sent as path_len
+  // 2 would be read as two 1-byte hops and never reach the far end.
+  test('uses the encoded path length when the radio uses 2-byte path hashes', async ({ world, radio, transport }) => {
     const { peer, hill } = await farRadio(world, radio);
     const { session } = await connect({ radio, transport });
     await session.setPathHashMode(2);

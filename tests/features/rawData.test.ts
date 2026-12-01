@@ -24,6 +24,19 @@ describe('rawData: encodeSendRawData', () => {
   it('rejects a path longer than 127 bytes (flood not supported)', () => {
     expect(() => encodeSendRawData({ pathHex: 'aa'.repeat(128), payload: Buffer.alloc(4) })).toThrow(/127/);
   });
+
+  it('encodes path_len as hash size and hop count when given a hash size', () => {
+    const payload = Buffer.from([1, 2, 3, 4]);
+    expect(hex(encodeSendRawData({ pathHex: 'aabb', payload, hashSize: 1 }))).toBe('1902aabb01020304');
+    expect(hex(encodeSendRawData({ pathHex: 'aabb', payload, hashSize: 2 }))).toBe('1941aabb01020304');
+    expect(hex(encodeSendRawData({ pathHex: 'aabbccddeeff', payload, hashSize: 3 }))).toBe('1982aabbccddeeff01020304');
+    expect(hex(encodeSendRawData({ pathHex: '', payload, hashSize: 2 }))).toBe('190001020304');
+  });
+
+  it('with a hash size, rejects a ragged path and one over 64 bytes', () => {
+    expect(() => encodeSendRawData({ pathHex: 'aabbcc', payload: Buffer.alloc(4), hashSize: 2 })).toThrow(/multiple/);
+    expect(() => encodeSendRawData({ pathHex: 'aa'.repeat(66), payload: Buffer.alloc(4), hashSize: 2 })).toThrow(/max 64/);
+  });
 });
 
 describe('rawData: encodeSendControlData', () => {

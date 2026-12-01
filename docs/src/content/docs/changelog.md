@@ -23,6 +23,15 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`sendRawData` works with 2- and 3-byte path hashes.** Firmware v1.18
+  (ver code 14) reads `CMD_SEND_RAW_DATA`'s `path_len` as an encoded path
+  length (hash size in bits 7-6, hop count in bits 5-0), but the session
+  wrote the path's byte count, so with 2-byte hashes a one-hop path went out
+  as two 1-byte hops. On v1.18 and later `pathHex` is now read as hops of the
+  radio's `pathHashMode` and must be a whole number of them (at most 64
+  bytes). Older firmware, which reads a byte count, still gets one; there the
+  two only agree for 1-byte hashes.
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and

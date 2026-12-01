@@ -186,9 +186,11 @@ export const CMD = {
 
   // ---- Raw / control / channel data (group H) ----------------------------
 
-  // CMD_SEND_RAW_DATA: [0x19][path_len u8 (0..127, raw byte count)][path bytes]
-  //   [payload ≥4B] (≥6B). Sends raw bytes DIRECT along the given path (flood,
-  //   i.e. path_len ≥ 0x80, is not supported → RESP_ERR). Replies RESP_OK / RESP_ERR.
+  // CMD_SEND_RAW_DATA: [0x19][path_len u8][path bytes][payload ≥4B] (≥6B).
+  //   Sends raw bytes DIRECT along the given path; flood is not supported.
+  //   path_len is an encoded path length (bits 7-6 hash size − 1, bits 5-0 hop
+  //   count) from v1.18 (ver code 14), a raw byte count 0..127 before. Replies
+  //   RESP_OK / RESP_ERR.
   SEND_RAW_DATA: 0x19,
   // CMD_SEND_CONTROL_DATA: [0x37][control_data...] (≥2B; the first data byte's
   //   high bit MUST be set). Sends a zero-hop control datagram. Replies RESP_OK / ERR.
