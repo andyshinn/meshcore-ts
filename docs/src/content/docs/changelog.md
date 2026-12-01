@@ -23,6 +23,15 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`Transports.Tcp` can reconnect.** After the device closed the connection,
+  after `close()`, or after a refused or timed-out `connect()`, the transport
+  kept its dead socket, so the next `connect()` rejected with "already
+  connected". It now lets go of the socket when it closes, and `connect()`
+  dials a new one; a started session re-runs its handshake on it. Calling
+  `close()` while a connect is still dialing now rejects that `connect()` at
+  once instead of leaving it to the connect timeout, which used to set the
+  transport to `error` later, even if a newer connection was up by then.
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and

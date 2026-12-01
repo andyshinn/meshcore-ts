@@ -131,6 +131,98 @@ describe('TcpTransport (createSocket seam)', () => {
     expect(t.getState()).toBe('idle');
   });
 
+  // Hands out a fresh FakeSocket per connect() so tests can drive each dial.
+  function dialer() {
+    const sockets: FakeSocket[] = [];
+    const createSocket = () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    };
+    return { sockets, createSocket };
+  }
+
+  async function connectWith(t: TcpTransport, sockets: FakeSocket[]): Promise<FakeSocket> {
+    const connected = t.connect();
+    const socket = sockets[sockets.length - 1];
+    socket.emit('connect');
+    await connected;
+    return socket;
+  }
+
+  it('connects again on a new socket after the remote closes', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    const first = await connectWith(t, sockets);
+
+    first.destroy(); // remote hang-up
+    expect(t.getState()).toBe('idle');
+
+    const second = await connectWith(t, sockets);
+    expect(second).not.toBe(first);
+    expect(t.getState()).toBe('connected');
+    await t.send(Uint8Array.from([0x01]));
+    expect(first.writes).toHaveLength(0);
+    expect(second.writes).toHaveLength(1);
+  });
+
+  it('connects again after close()', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    await connectWith(t, sockets);
+    await t.close();
+
+    await connectWith(t, sockets);
+    expect(sockets).toHaveLength(2);
+    expect(t.getState()).toBe('connected');
+  });
+
+  it('connects again after a refused connect()', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    const refused = t.connect();
+    sockets[0].emit('error', new Error('ECONNREFUSED'));
+    await expect(refused).rejects.toThrow(/ECONNREFUSED/);
+    expect(sockets[0].destroyed).toBe(true);
+
+    await connectWith(t, sockets);
+    expect(t.getState()).toBe('connected');
+  });
+
+  it('connects again after a timed-out connect()', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, connectTimeoutMs: 15, createSocket });
+    await expect(t.connect()).rejects.toThrow(/timed out/i);
+
+    await connectWith(t, sockets);
+    expect(t.getState()).toBe('connected');
+  });
+
+  it('connects again after a post-connect error and close', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
+    const first = await connectWith(t, sockets);
+    first.emit('error', new Error('connection reset'));
+    first.destroy(); // node:net follows an error with 'close'
+    expect(t.getState()).toBe('error');
+
+    await connectWith(t, sockets);
+    expect(t.getState()).toBe('connected');
+  });
+
+  it('close() while connecting rejects connect() and leaves the next connection alone', async () => {
+    const { sockets, createSocket } = dialer();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, connectTimeoutMs: 15, createSocket });
+    const pending = t.connect();
+    await t.close();
+    await expect(pending).rejects.toThrow(/closed before it completed/);
+    expect(t.getState()).toBe('idle');
+
+    await connectWith(t, sockets);
+    await new Promise((resolve) => setTimeout(resolve, 30)); // past the first dial's timeout
+    expect(t.getState()).toBe('connected');
+  });
+
   it('createTcpTransport returns a connectable TcpTransport', () => {
     const t = createTcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => new FakeSocket() });
     expect(t).toBeInstanceOf(TcpTransport);

@@ -75,22 +75,32 @@ export class TcpTransport implements Transport {
     this.socket = socket;
 
     socket.on('data', (chunk) => {
+      if (this.socket !== socket) return;
       for (const frame of this.deframer.push(chunk)) this.dataCb?.(frame);
     });
-    // A close we didn't ask for (remote hang-up) drops us back to idle, but a
-    // failed connect already set 'error' — don't clobber that terminal state.
+    // Every socket ends in 'close' (remote hang-up, close(), or a failed
+    // connect). Let go of it there so connect() can dial again: firmware takes
+    // a new client at any time. A close we didn't ask for drops us back to
+    // idle, but a failed connect or runtime error already set 'error' — don't
+    // clobber that terminal state.
     socket.on('close', () => {
+      if (!this.release(socket)) return;
       if (this.state !== 'error') this.setState('idle');
     });
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      const fail = (err: Error): void => {
+        settled = true;
+        clearTimeout(timer);
+        // Release before destroy so the 'close' that follows is a no-op.
+        if (this.release(socket)) this.setState('error');
+        socket.destroy();
+        reject(err);
+      };
       const timer = setTimeout(() => {
         if (settled) return;
-        settled = true;
-        this.setState('error');
-        socket.destroy();
-        reject(new Error(`TcpTransport: connect to ${this.host}:${this.port} timed out after ${this.connectTimeoutMs}ms`));
+        fail(new Error(`TcpTransport: connect to ${this.host}:${this.port} timed out after ${this.connectTimeoutMs}ms`));
       }, this.connectTimeoutMs);
 
       socket.on('connect', () => {
@@ -102,13 +112,18 @@ export class TcpTransport implements Transport {
       });
       socket.on('error', (err) => {
         if (settled) {
-          this.setState('error'); // post-connect runtime error
+          if (this.socket === socket) this.setState('error'); // post-connect runtime error
           return;
         }
+        fail(err);
+      });
+      // close() while still dialing: settle now rather than leaving the
+      // promise to the timer, which would later flip a newer connection to 'error'.
+      socket.on('close', () => {
+        if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.setState('error');
-        reject(err);
+        reject(new Error(`TcpTransport: connect to ${this.host}:${this.port} closed before it completed`));
       });
     });
   }
@@ -117,6 +132,7 @@ export class TcpTransport implements Transport {
   async close(): Promise<void> {
     const socket = this.socket;
     if (!socket || socket.destroyed) {
+      if (socket) this.release(socket);
       if (this.state !== 'error') this.setState('idle');
       return;
     }
@@ -141,6 +157,13 @@ export class TcpTransport implements Transport {
 
   getState(): TransportState {
     return this.state;
+  }
+
+  /** Forget `socket` if it is still the current one. Returns whether it was. */
+  private release(socket: SocketLike): boolean {
+    if (this.socket !== socket) return false;
+    this.socket = undefined;
+    return true;
   }
 
   private setState(s: TransportState): void {
