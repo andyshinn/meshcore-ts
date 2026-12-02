@@ -12,8 +12,9 @@ import type { Feature, FeatureContext } from './feature';
 // Firmware MAX_GROUP_DATA_LENGTH = MAX_PACKET_PAYLOAD(184) − CIPHER_BLOCK_SIZE(16)
 // − 3 (the data_type + length header inside the encrypted datagram). Firmware
 // refuses a longer CMD_SEND_CHANNEL_DATA payload: v1.18 up front, v1.17 when it
-// builds the datagram. (MAX_CHANNEL_DATA_LENGTH, 167, bounds the inbound frame.)
-const MAX_CHANNEL_DATA_LENGTH = 165;
+// builds the datagram. (Firmware MAX_CHANNEL_DATA_LENGTH, 167, bounds the
+// inbound frame, not what can be sent.)
+const MAX_GROUP_DATA_LENGTH = 165;
 // path_len value meaning "flood" (no explicit path) — firmware OUT_PATH_UNKNOWN.
 const PATH_FLOOD = 0xff;
 // Firmware MAX_PATH_SIZE: the most path bytes an encoded path_len may describe.
@@ -72,8 +73,8 @@ export function encodeSendChannelData(opts: { channelIdx: number; dataType: numb
   if (opts.dataType === DATA_TYPE_RESERVED) {
     throw new Error('channel data_type 0 is reserved');
   }
-  if (opts.payload.length > MAX_CHANNEL_DATA_LENGTH) {
-    throw new Error(`channel data payload is ${opts.payload.length}B, max ${MAX_CHANNEL_DATA_LENGTH}`);
+  if (opts.payload.length > MAX_GROUP_DATA_LENGTH) {
+    throw new Error(`channel data payload is ${opts.payload.length}B, max ${MAX_GROUP_DATA_LENGTH}`);
   }
   const header = Buffer.alloc(5);
   header[0] = CMD.SEND_CHANNEL_DATA;
