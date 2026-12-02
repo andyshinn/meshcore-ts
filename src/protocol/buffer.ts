@@ -7,7 +7,9 @@ import { Buffer } from 'node:buffer';
 export function truncateUtf8(s: string, maxBytes: number): string {
   const buf = Buffer.from(s, 'utf8');
   if (buf.length <= maxBytes) return s;
-  let end = maxBytes;
+  // Clamp so a negative limit yields '' rather than subarray(0, -n), which
+  // would count from the end and keep almost the whole string.
+  let end = Math.max(0, maxBytes);
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // continuation byte
   return buf.subarray(0, end).toString('utf8');
 }

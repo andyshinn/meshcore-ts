@@ -82,6 +82,7 @@ describe('truncateUtf8', () => {
     // 4-byte emoji straddling the limit is dropped whole.
     expect(truncateUtf8(`${'a'.repeat(29)}😀`, 31)).toBe('a'.repeat(29));
     expect(truncateUtf8('😀😀', 0)).toBe('');
+    expect(truncateUtf8('abc', -1)).toBe('');
   });
 
   it('never yields a replacement character', () => {
