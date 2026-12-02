@@ -9,6 +9,7 @@ const CMD_GET_CONTACTS = 0x04;
 const RESP_AUTOADD_CONFIG = 0x19;
 const RESP_ERR = 0x01;
 const ERR_CODE_UNSUPPORTED_CMD = 0x01;
+const ERR_CODE_BAD_STATE = 0x04;
 const AUTO_ADD_REPEATER = 0x04;
 
 const opcodes = (sent: Uint8Array[]): number[] => sent.map((f) => f[0] as number);
@@ -47,16 +48,38 @@ describe('handshake reads the auto-add config', () => {
   });
 
   // Firmware before v1.12.0 has no CMD_GET_AUTOADD_CONFIG and answers any
-  // unknown command RESP_ERR ERR_CODE_UNSUPPORTED_CMD.
-  it('carries on, keeping the defaults, when older firmware refuses it', async () => {
+  // unknown command RESP_ERR ERR_CODE_UNSUPPORTED_CMD. It has no per-kind flags
+  // (upstream companion-v1.11.0 MyMesh.cpp: `!isAutoAddEnabled() && is_new`
+  // stores nothing) and no overwrite-oldest, so the mirror is every flag off.
+  it('carries on with every flag off when older firmware refuses it', async () => {
     const { session, transport, warnings } = await connectThroughAppStart();
+    const seen: unknown[] = [];
+    session.events.on('autoAddConfig', (cfg) => seen.push(cfg));
 
     deliver(transport, Buffer.from([RESP_ERR, ERR_CODE_UNSUPPORTED_CMD]));
     await vi.advanceTimersByTimeAsync(50);
 
+    const expected = {
+      ...DEFAULT_AUTO_ADD_CONFIG,
+      chat: false,
+      repeater: false,
+      room: false,
+      sensor: false,
+      overwriteOldest: false,
+    };
     expect(opcodes(transport.sent).at(-1)).toBe(CMD_GET_CONTACTS);
-    expect(session.state.getAutoAddConfig()).toEqual(DEFAULT_AUTO_ADD_CONFIG);
+    expect(session.state.getAutoAddConfig()).toEqual(expected);
+    expect(seen).toEqual([expected]);
     expect(session.getSyncProgress().phase).toBe('syncing');
     expect(warnings).toEqual([]);
+  });
+
+  it('keeps the defaults when the refusal is some other error', async () => {
+    const { session, transport } = await connectThroughAppStart();
+
+    deliver(transport, Buffer.from([RESP_ERR, ERR_CODE_BAD_STATE]));
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(session.state.getAutoAddConfig()).toEqual(DEFAULT_AUTO_ADD_CONFIG);
   });
 });

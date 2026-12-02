@@ -128,8 +128,11 @@ carry behaviour changes.
   `getAutoAddConfig()` reported `overwriteOldest: true`. The handshake now
   sends `CMD_GET_AUTOADD_CONFIG` right after `APP_START`, so `autoAddConfig`
   is emitted and state follows the radio from the start of each connection.
-  Firmware before v1.12.0 has no such command and answers `RESP_ERR`; the
-  handshake carries on and keeps the library defaults, as before.
+  Firmware before v1.12.0 has no such command and answers `RESP_ERR
+  UNSUPPORTED_CMD`; the handshake carries on. That firmware has no per-type
+  flags and no overwrite-oldest (with manual add on it stores no advert), so
+  the session now mirrors the refusal as every flag off instead of keeping
+  the library defaults.
 
 - **A link drop cancels the connect handshake.** The handshake used to keep
   running after a disconnect: on a dead link it went on reporting
