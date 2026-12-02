@@ -1,5 +1,17 @@
 import { Buffer } from 'node:buffer';
 
+/** `s` cut to at most `maxBytes` UTF-8 bytes, backed off to a character
+ *  boundary so a multi-byte character is dropped whole rather than split.
+ *  Firmware stores names in fixed-width char arrays and cuts at a byte
+ *  boundary; a split character comes back from the radio as U+FFFD. */
+export function truncateUtf8(s: string, maxBytes: number): string {
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= maxBytes) return s;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // continuation byte
+  return buf.subarray(0, end).toString('utf8');
+}
+
 /** Cursor-based reader for MeshCore companion frames. Replaces hardcoded
  *  absolute offsets (e.g. `frame.readUInt32LE(132)`) so variable-length frames
  *  decode without off-by-one risk. Ported from meshcore.js's BufferReader. */
@@ -100,9 +112,9 @@ export class BufferWriter {
    *  null-terminated (last byte forced to 0). */
   writeCString(s: string, maxLen: number): this {
     const out = Buffer.alloc(maxLen);
-    // Fixed-width truncation at a byte boundary (matches firmware char arrays);
-    // may split a multi-byte UTF-8 codepoint, same as the device.
-    Buffer.from(s, 'utf8').copy(out, 0, 0, maxLen - 1);
+    // Cut on a character boundary (truncateUtf8) so the device never stores
+    // half a multi-byte character.
+    Buffer.from(truncateUtf8(s, maxLen - 1), 'utf8').copy(out);
     out[maxLen - 1] = 0;
     return this.writeBytes(out);
   }

@@ -23,6 +23,14 @@ carry behaviour changes.
 
 ### Fixed
 
+- **Contact and channel names no longer split a multi-byte character.**
+  `encodeAddUpdateContact` and `encodeSetChannel` cut an overlong name to 31
+  UTF-8 bytes and back off to a character boundary, so the radio never stores
+  half a character and reports the name ending in U+FFFD. A channel name is now
+  capped at 31 bytes, matching the firmware's NUL-terminated `name[32]`. The
+  `truncateUtf8` helper behind this also backs `BufferWriter.writeCString`.
+  ([#71](https://github.com/andyshinn/meshcore-ts/issues/71))
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and

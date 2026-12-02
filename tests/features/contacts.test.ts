@@ -108,6 +108,22 @@ describe('contacts encoders', () => {
     expect(out.readUInt32LE(132)).toBe(5);
   });
 
+  it('encodeAddUpdateContact cuts an overlong name on a character boundary', () => {
+    const out = encodeAddUpdateContact({
+      publicKeyHex: pk,
+      advType: 1,
+      flags: 0,
+      outPathHex: '',
+      name: `${'a'.repeat(29)}😀`,
+      timestampUnix: 5,
+    });
+    const nameRegion = out.subarray(100, 132);
+    // The 4-byte emoji would straddle the 31-byte limit, so it is dropped whole.
+    expect(nameRegion.subarray(0, nameRegion.indexOf(0)).toString('utf8')).toBe('a'.repeat(29));
+    expect(nameRegion.subarray(29).every((b) => b === 0)).toBe(true);
+    expect(out.readUInt32LE(132)).toBe(5);
+  });
+
   it('encodeAddUpdateContact packs out_path_len from hop count + hashSize (2-byte mode)', () => {
     const out = encodeAddUpdateContact({
       publicKeyHex: pk,
