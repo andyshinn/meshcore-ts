@@ -146,6 +146,20 @@ describe('fw-1.17 raw data', () => {
   });
 });
 
+describe('fw-1.17 raw data, 1-byte path hashes', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.17', radio: { prefs: { pathHashMode: 0 } } } });
+
+  test('sendRawData still writes the path as a byte count', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    expect(session.state.getRadioSettings().pathHashMode).toBe(1);
+
+    await expect(
+      session.sendRawData({ pathHex: 'aabb', payload: Buffer.from('cafebabe01', 'hex') }),
+    ).resolves.toBeUndefined();
+    expect(radio).toHaveReceivedCommand('SEND_RAW_DATA', { pathLen: 2 });
+  });
+});
+
 describe('fw-1.17 remote admin', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.17' } });
 
