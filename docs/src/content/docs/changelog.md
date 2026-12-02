@@ -101,6 +101,19 @@ carry behaviour changes.
   `RESP_OK` / `RESP_ERR`. If the reply was lost rather than late, the next
   admin send in that window can time out in its place; that send leaves no
   placeholder, so sends after it get their own replies.
+- **A lost `RESP_SENT` no longer stalls DM sends.** DM and CLI sends are
+  paired with `RESP_SENT` / `RESP_ERR` in write order too, but a DM send that
+  never got one stayed at the head of its queue for the rest of the
+  connection, so every later DM and admin send was handed the reply of the
+  send before it. That happened when the radio's reply was lost, and also
+  when a timed-out admin send's placeholder took a DM send's reply. A DM send
+  now gets the admin sends' scheme: after 5 s without an answer it keeps its
+  place for another 5 s to drop the late reply, then goes. When a placeholder
+  drops a reply, the send behind it in write order, DM or admin, is the one
+  that leaves no placeholder of its own if it times out (before, only the
+  next admin send was). The message's state is unchanged by this; a
+  `sendDmTextWithRetry` attempt still retries after its own wait.
+  ([#76](https://github.com/andyshinn/meshcore-ts/issues/76))
 
 - **`repeaterRequestAvgMinMax` no longer reports padding as series.** The
   firmware hands the reply over zero-padded to the 16-byte cipher block, and

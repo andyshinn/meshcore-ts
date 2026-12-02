@@ -36,6 +36,15 @@ firmware appends the attempt number after the text, leaving 158 bytes, so
 `sendDmText` with `attempt` above 3 is held to that, and a 159–160-byte text
 sent with `sendDmTextWithRetry` gets four attempts instead of five.
 
+`RESP_SENT` has no correlation id either, so DM sends, CLI sends and repeater
+admin requests are paired with it in the order they were written. A send whose
+`RESP_SENT` hasn't come within 5 s keeps its place for another 5 s, so a late
+reply is dropped there instead of being credited to the next send. If the
+reply was lost rather than late, a send made in that window, DM or admin, can
+lose its own reply to it and time out too; sends after that are not affected.
+For a DM the message just stays `'sending'`, and `sendDmTextWithRetry` retries
+it after its per-attempt wait.
+
 ## Channel messages
 
 ```ts

@@ -35,3 +35,30 @@ export function oldestSeq(...seqs: Array<number | undefined>): number | undefine
   }
   return min;
 }
+
+/** An awaiter on one of the RESP_SENT queues (admin sends, DM sends). Both use
+ *  the tombstone scheme of the session's ack FIFO: a waiter whose reply timed
+ *  out stays queued as a tombstone that drops the late reply. */
+export interface SentWaiter {
+  seq: number;
+  /** The reply wait timed out; the slot only drops the late reply now. */
+  tombstone?: boolean;
+  /** A tombstone ahead of this waiter dropped a reply that may have been its
+   *  own, so it leaves no tombstone of its own if it times out. */
+  replyMaybeTaken?: boolean;
+}
+
+/** A tombstone just dropped a reply. If the tombstone's own reply was lost
+ *  rather than late, the reply it dropped belonged to the next live waiter in
+ *  write order, which may sit on any of the RESP_SENT queues: mark that one
+ *  `replyMaybeTaken`. Waiters already marked are skipped (their reply was
+ *  already counted as taken), and a tombstone next in line means the dropped
+ *  reply was simply late, so nothing is marked. */
+export function markNextReplyMaybeTaken(...queues: ReadonlyArray<readonly SentWaiter[]>): void {
+  let next: SentWaiter | undefined;
+  for (const queue of queues) {
+    const candidate = queue.find((e) => !e.replyMaybeTaken);
+    if (candidate && (next === undefined || candidate.seq < next.seq)) next = candidate;
+  }
+  if (next && !next.tombstone) next.replyMaybeTaken = true;
+}

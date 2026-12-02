@@ -21,6 +21,7 @@ import {
 import type { FeatureContext } from '../../src/features/feature';
 import { pathDiagnosticsFeature } from '../../src/features/pathDiagnostics';
 import { nextReplySeq } from '../../src/features/replyOrder';
+import { ADMIN_SENT_TIMEOUT_MS } from '../../src/model/timeouts';
 import { TXT_TYPE } from '../../src/protocol/codes';
 import { addContact, type FeatureCtxHarness, makeFeatureCtx, PK } from '../support/featureCtx';
 
@@ -322,6 +323,86 @@ describe('directMessages: sendDmTextWithRetry pathLearned after a flood', () => 
     expect(await pending).toEqual({ ok: true });
     expect(learned).toEqual([]);
     resetDmState(ctx, 'cleanup');
+  });
+});
+
+// The radio answers every DM send with RESP_SENT or RESP_ERR, so a DM slot
+// gets the admin queue's tombstone scheme: a slot with no answer within
+// ADMIN_SENT_TIMEOUT_MS stays 5 s as a tombstone that drops the late answer,
+// then goes, so a lost answer can't leave the FIFO off by one (#76).
+describe('directMessages: DM send slot tombstones', () => {
+  function setup() {
+    vi.useFakeTimers();
+    const h = makeCtx();
+    addContact(h.state);
+    for (const id of ['m1', 'm2']) {
+      h.state.insertMessage({ id, key: `c:${PK}`, body: 'hi', ts: 1, state: 'sending' });
+    }
+    return h;
+  }
+
+  it("does not credit a timed-out send's late RESP_SENT to the next send", async () => {
+    const { ctx, messageStates } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    enqueueDmSend(ctx, 'm2');
+
+    directMessagesFeature.handle(0x06, sentFrame('11111111'), ctx); // m1's late RESP_SENT
+    directMessagesFeature.handle(0x06, sentFrame('22222222'), ctx); // m2's own
+    expect(messageStates).toEqual([{ id: 'm2', state: 'sent' }]);
+    expect(ctx.rt.dm.pendingDmAcks.get('22222222')?.messageId).toBe('m2');
+    resetDmState(ctx, 'cleanup');
+    vi.useRealTimers();
+  });
+
+  it("doesn't stay off by one after a RESP_SENT is lost", async () => {
+    const { ctx, messageStates } = setup();
+    enqueueDmSend(ctx, 'm1');
+    // m1's RESP_SENT never comes: its slot times out, then its tombstone expires.
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 5_000);
+    expect(ctx.rt.dm.dmSendQueue).toEqual([]);
+
+    enqueueDmSend(ctx, 'm2');
+    directMessagesFeature.handle(0x06, sentFrame('22222222'), ctx);
+    expect(messageStates).toEqual([{ id: 'm2', state: 'sent' }]);
+    resetDmState(ctx, 'cleanup');
+    vi.useRealTimers();
+  });
+
+  it("drops a timed-out send's late RESP_ERR", async () => {
+    const { ctx, messageStates } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    enqueueDmSend(ctx, 'm2');
+
+    failOldestDmSend(ctx, 'radio rejected send'); // m1's late RESP_ERR
+    expect(messageStates).toEqual([]);
+    expect(queuedIds(ctx)).toEqual(['m2']);
+    resetDmState(ctx, 'cleanup');
+    vi.useRealTimers();
+  });
+
+  it("a failed retry write removes its own slot, not the earlier attempt's tombstone", async () => {
+    const { ctx } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    enqueueDmSend(ctx, 'm1'); // the retry, reusing the message id
+    dequeueDmSend(ctx, 'm1');
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+    expect(ctx.rt.dm.dmSendQueue[0].tombstone).toBe(true);
+    resetDmState(ctx, 'cleanup');
+    vi.useRealTimers();
+  });
+
+  it('removes tombstones on reset without reporting them failed', async () => {
+    const { ctx, messageStates } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    enqueueDmSend(ctx, 'm2');
+    resetDmState(ctx, 'disconnected');
+    expect(ctx.rt.dm.dmSendQueue).toEqual([]);
+    expect(messageStates).toEqual([{ id: 'm2', state: 'failed' }]);
+    vi.useRealTimers();
   });
 });
 
