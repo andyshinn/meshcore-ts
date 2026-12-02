@@ -76,9 +76,9 @@ export class TcpTransport implements Transport {
     if (this.socket) {
       return Promise.reject(new Error('TcpTransport.connect: already connected'));
     }
-    const pending = this.dial().finally(() => {
-      if (this.pendingConnect === pending) this.pendingConnect = undefined;
-    });
+    // setState() drops pendingConnect as soon as the dial settles, so a
+    // connect() made from a state callback starts a fresh dial.
+    const pending = this.dial();
     this.pendingConnect = pending;
     return pending;
   }
@@ -193,6 +193,10 @@ export class TcpTransport implements Transport {
   }
 
   private setState(s: TransportState): void {
+    // Leaving 'connecting' means the dial has settled (connected, failed, or
+    // closed). Forget it here rather than in a promise callback: that runs a
+    // microtask later, after state listeners that may already call connect().
+    if (s !== 'connecting') this.pendingConnect = undefined;
     this.state = s;
     this.stateCb?.(s);
   }

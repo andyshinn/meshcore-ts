@@ -164,6 +164,32 @@ describe('TcpTransport (createSocket seam)', () => {
     await expect(second).rejects.toThrow(/ECONNREFUSED/);
   });
 
+  it('connect() from the state callback after a failed dial starts a new dial', async () => {
+    const sockets: FakeSocket[] = [];
+    const t = new TcpTransport({
+      host: '127.0.0.1',
+      port: 5000,
+      createSocket: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+    const first = t.connect();
+    let retry: Promise<void> | undefined;
+    t.onStateChange((s) => {
+      if (s === 'error' && !retry) retry = t.connect();
+    });
+    sockets[0]?.emit('error', new Error('ECONNREFUSED'));
+    await expect(first).rejects.toThrow(/ECONNREFUSED/);
+    expect(retry).toBeDefined();
+    expect(retry).not.toBe(first);
+    expect(sockets).toHaveLength(2);
+    sockets[1]?.emit('connect');
+    await retry;
+    expect(t.getState()).toBe('connected');
+  });
+
   it('maps a post-connect socket error to "error" state', async () => {
     const socket = new FakeSocket();
     const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
