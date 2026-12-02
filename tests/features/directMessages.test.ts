@@ -394,6 +394,15 @@ describe('directMessages: DM send slot tombstones', () => {
     vi.useRealTimers();
   });
 
+  it("frees a CLI send's tag when its slot times out", async () => {
+    const { ctx } = setup();
+    enqueueCliSend(ctx, 'cli-1', { contactKey: `c:${PK}` });
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(ctx.rt.dm.cliSends.size).toBe(0);
+    resetDmState(ctx, 'cleanup');
+    vi.useRealTimers();
+  });
+
   it('removes tombstones on reset without reporting them failed', async () => {
     const { ctx, messageStates } = setup();
     enqueueDmSend(ctx, 'm1');

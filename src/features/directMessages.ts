@@ -308,6 +308,9 @@ export function enqueueDmSend(ctx: FeatureContext, id: string): void {
  *  decides what happens to it. */
 function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
+  // A CLI send's id is unique to this slot, and no reply will reach it now
+  // (a tombstone drops it), so free its tag here or it is never freed.
+  ctx.rt.dm.cliSends.delete(slot.id);
   if (slot.replyMaybeTaken) {
     removeDmSlot(ctx, slot);
     return;
