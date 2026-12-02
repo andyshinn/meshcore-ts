@@ -23,6 +23,126 @@ carry behaviour changes.
 
 ### Fixed
 
+- **`Transports.Tcp` can reconnect.** After the device closed the connection,
+  after `close()`, or after a refused or timed-out `connect()`, the transport
+  kept its dead socket, so the next `connect()` rejected with "already
+  connected". It now lets go of the socket when it closes, and `connect()`
+  dials a new one; a started session re-runs its handshake on it. Calling
+  `close()` while a connect is still dialing now rejects that `connect()` at
+  once instead of leaving it to the connect timeout, which used to set the
+  transport to `error` later, even if a newer connection was up by then.
+- **`Transports.Tcp` no longer splices a cut-off frame into the next
+  connection.** A partial frame buffered when the socket closed stayed in the
+  de-framer, so after a reconnect the first frames from the device were glued
+  onto it and lost. The buffer is now dropped when the socket closes, as
+  `Transports.Serial` already does.
+- **A channel message's `messageUpserted` carries the stored row.** On
+  delivery the event carried the incoming message rather than the row in the
+  store, so it lacked `meta.timesHeard` (and, on a re-delivery, the paths
+  merged in from earlier copies). It now carries the stored row, as a DM's
+  does.
+
+- **`pathLearned` fires when a flood attempt teaches a route.** Firmware
+  pushes `PATH_UPDATED` and then `SEND_CONFIRMED` back to back, but the session
+  only learns the new path from the contact refresh that `PATH_UPDATED`
+  schedules, a round trip after the ACK. `sendDmTextWithRetry` compared paths
+  the moment the ACK landed, so it never saw a new one. It now waits for that
+  refresh (at most about 5.5 s) before comparing, so after a flood that
+  learns a route the send resolves one `GET_CONTACT_BY_KEY` round trip later
+  than before, with `pathLearned` already emitted.
+
+- **`decodeOnAirPacket` decodes PATH packets as encrypted peer datagrams.**
+  On air a PATH return is `[dest_hash][src_hash][MAC 2B][ciphertext]`, like a
+  `TXT_MSG`, with its path and extra inside the ciphertext. The decoder read
+  it as plaintext, so real PATH packets came out as garbage `path` fields or
+  as `raw`. **Type change:** the `path` variant of `OnAirPayload` is now
+  `{ kind: 'path'; destHash; srcHash; macHex; cipherLen }`, the same fields as
+  `txtMsg` / `req` / `response`; `pathLen`, `hashSize`, `pathHashesHex`,
+  `extraType` and `extraHex` are gone.
+
+- **`sendChannelData` refuses payloads over 165 bytes.** The client-side cap
+  was 167 (`MAX_CHANNEL_DATA_LENGTH`, which bounds the inbound
+  `RESP_CHANNEL_DATA_RECV` frame), but firmware sends at most 165 bytes
+  (`MAX_GROUP_DATA_LENGTH`): v1.18 answers `ERR ILLEGAL_ARG` and v1.17
+  `ERR TABLE_FULL`. A 166- or 167-byte payload now throws `max 165` before
+  anything is written, instead of rejecting with the radio's `ProtocolError`.
+
+- **`sendRawData` works with 2- and 3-byte path hashes.** Firmware v1.18
+  (ver code 14) reads `CMD_SEND_RAW_DATA`'s `path_len` as an encoded path
+  length (hash size in bits 7-6, hop count in bits 5-0), but the session
+  wrote the path's byte count, so with 2-byte hashes a one-hop path went out
+  as two 1-byte hops. On v1.18 and later `pathHex` is now read as hops of the
+  radio's `pathHashMode` and must be a whole number of them (at most 64
+  bytes). Older firmware, which reads a byte count, still gets one; there the
+  two only agree for 1-byte hashes.
+- **A status request's own reply is reported when it arrives by tag.** The
+  firmware matches a status reply to the pending status request by the
+  repeater's key alone. When an older request's late reply takes that match,
+  or a newer mesh request clears it, the radio hands the request's own reply
+  over as an unmatched `PUSH_BINARY_RESPONSE` carrying the tag from its
+  `RESP_SENT`, and the session dropped it, so the newest snapshot was lost.
+  `sendStatusReq` now also waits on that tag (for
+  `Models.ADMIN_REPLY_TIMEOUT_MS`, 20 s) and emits the reply as
+  `repeaterStatus`. Only the newest status request to a contact waits this
+  way, so an older request's reply is never reported after a newer one's. A
+  late reply to an older request can still be reported as a newer request's,
+  as before (nothing in that push says which request it answers); the newer
+  request's own snapshot now follows it. `Protocol.decodeStatusFields`, which
+  decodes a bare status blob, is now exported.
+
+- **A late admin `RESP_SENT` no longer goes to the next admin send.** Logins,
+  status requests, traces and binary / anon requests are paired with the
+  radio's `RESP_SENT` / `RESP_ERR` in write order. A send that waited longer
+  than `Models.ADMIN_SENT_TIMEOUT_MS` (5 s) for it used to drop out of that
+  queue, so its late `RESP_SENT` was credited to the next admin send. A
+  `sendBinaryRequest` that got it waited on the wrong tag, dropped its own
+  response and timed out after 20 s. The timed-out send now keeps its place
+  for another 5 s and its late reply is dropped there, as #52 does for
+  `RESP_OK` / `RESP_ERR`. If the reply was lost rather than late, the next
+  admin send in that window can time out in its place; that send leaves no
+  placeholder, so sends after it get their own replies.
+
+- **`repeaterRequestAvgMinMax` no longer reports padding as series.** The
+  firmware hands the reply over zero-padded to the 16-byte cipher block, and
+  `parseAvgMinMax` decoded that tail as extra channel-0 "Digital input"
+  entries; a sensor with no series answered one or two of them. The parser now
+  stops at an all-zero tail, as the telemetry parser already did.
+- **A command answered `RESP_OK` / `RESP_ERR` no longer reports a timeout or a
+  dropped link as a radio error.** Commands such as `setDeviceTime`,
+  `setTuningParams`, `setDevicePin`, `shareContact`, `importContact`,
+  `setFloodScopeKey`, `signData` and the raw-data sends used to reject with an
+  `Errors.ProtocolError` with no `errorCode` when the radio did not answer or
+  the link dropped, which looked the same as a `RESP_ERR` without an error
+  byte (the handshake logged a timed-out clock set as "radio returned an
+  error"). They now reject `Errors.ProtocolTimeoutError` on a timeout and a
+  plain `Error` naming the reason (`transport disconnected`, `session
+  stopped`) when the link goes first, as typed requests already did.
+  `ProtocolError` now always means the radio refused the command. Code that
+  caught `ProtocolError` to handle every failure should catch these too.
+
+- **The connect handshake reads the radio's auto-add config.** Until the app
+  called `requestAutoAddConfig()`, the session assumed every contact type
+  auto-adds with overwrite-oldest on, while firmware defaults to none
+  (`autoadd_config = 0`). On a radio set to manual add, every advert from a
+  type the radio refused made the session walk the whole contact table, and
+  `getAutoAddConfig()` reported `overwriteOldest: true`. The handshake now
+  sends `CMD_GET_AUTOADD_CONFIG` right after `APP_START`, so `autoAddConfig`
+  is emitted and state follows the radio from the start of each connection.
+  Firmware before v1.12.0 has no such command and answers `RESP_ERR
+  UNSUPPORTED_CMD`; the handshake carries on. That firmware has no per-type
+  flags and no overwrite-oldest (with manual add on it stores no advert), so
+  the session now mirrors the refusal as every flag off instead of keeping
+  the library defaults.
+
+- **A link drop cancels the connect handshake.** The handshake used to keep
+  running after a disconnect: on a dead link it went on reporting
+  `syncProgress` up to `done 40/40`, and on a reconnect within about 2 s the
+  old and new handshakes both ran on the new link (two channel enumerations,
+  two battery / clock / drain rounds, progress jumping between the two). A
+  handshake now stops at its next step once its connection is torn down, so
+  the teardown's reset to `idle` is the last progress it reports and a
+  reconnect runs exactly one handshake.
+
 - **A late `RESP_OK` / `RESP_ERR` no longer answers the next command.** These
   replies carry no request id, so the session matches them to commands in
   write order. A command that timed out used to drop out of that queue, and
@@ -66,6 +186,42 @@ carry behaviour changes.
   real contact's key, widens a prefix-only `fromPublicKeyHex` to the full key,
   emits `messageUpserted` for each moved row and `messages` for both keys. The move is done by the new
   `SessionState.rekeyMessages(fromKey, toKey, publicKeyHex)`. ([#50](https://github.com/andyshinn/meshcore-ts/issues/50))
+
+- **Repeat mode is read back from the radio.** Firmware 9+ reports client
+  repeat in `RESP_DEVICE_INFO` (byte 80), but the session never copied it into
+  `RadioSettings.repeatMode`, so a fresh session said repeat was off on a radio
+  that repeats, and an app that saved radio params from that state turned it
+  off. `DEVICE_INFO` now sets `repeatMode` (and emits `radioSettings` when it
+  changes), the same way it already set `pathHashMode`.
+
+- **A refused TX power no longer leaves stale radio settings.** The firmware
+  saves and applies the modulation (frequency, bandwidth, SF, CR, repeat) as
+  soon as it acks `CMD_SET_RADIO_PARAMS`, before the TX power frame is sent.
+  When the TX power was then refused, `setRadioParams` returned `false` and
+  kept the old modulation in `RadioSettings` while the radio ran the new one.
+  It still returns `false`, but `RadioSettings` now takes the acked modulation
+  (keeping the old TX power) and `radioSettings` is emitted.
+
+- **`setAdvertName` stores the name the radio keeps.** The firmware keeps at
+  most 31 bytes of the advert name. The session stored the full string in
+  `DeviceIdentity.name` and `Owner.name` until the next handshake. It now
+  stores the cut name. The cut also moves back to a character boundary: a
+  multi-byte character that would straddle byte 31 is dropped whole, where
+  before its leading bytes were sent and the radio reported the name with a
+  trailing `U+FFFD`.
+
+- **`setDevicePin` updates `DeviceInfo.blePin`.** The firmware stores the PIN
+  and acks, but the session kept the old `blePin` until the next
+  `DEVICE_QUERY`. On success it now sets `blePin` and emits `deviceInfo`.
+
+- **`DeviceCapabilities.identityKeyIO` is set on firmware that has the
+  commands.** It was gated on firmware version code 25, which no firmware
+  reports (1.17.1 is 13, 1.18.0 is 14), so it was always `false`.
+  `CMD_EXPORT_PRIVATE_KEY` / `CMD_IMPORT_PRIVATE_KEY` are in every build from
+  version code 2 (companion v1.0.0), so the flag is now `true` from 2. It means
+  the firmware version knows the commands: a build can still compile either
+  out, and then `exportPrivateKey` / `importPrivateKey` reject with
+  `FeatureDisabledError`, as before.
 
 ## 0.10.1
 

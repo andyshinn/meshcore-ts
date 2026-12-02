@@ -454,6 +454,48 @@ describe('parseAvgMinMax', () => {
     expect(res?.series[0]).toMatchObject({ channel: 1, name: 'Temperature', unit: '°C', min: 20, max: 30, avg: 25 });
     expect(res?.series[1]).toMatchObject({ channel: 2, name: 'Humidity', unit: '%', min: 40, max: 60, avg: 50 });
   });
+
+  // The firmware hands the reply over zero-padded to the 16-byte cipher block,
+  // counting the 4-byte tag the session has already stripped.
+  it('ignores the cipher padding of a reply with no entries', () => {
+    const body = Buffer.alloc(12); // [tag 4][now 4] padded to 16, tag stripped
+    body.writeUInt32LE(700, 0);
+    expect(parseAvgMinMax(body)).toEqual({ nowUnix: 700, series: [] });
+  });
+
+  it('ignores the cipher padding after the last entry', () => {
+    const body = Buffer.alloc(4 + 8 + 8 + 8); // now + two entries + 8 padding bytes
+    body.writeUInt32LE(500, 0);
+    body[4] = 1;
+    body[5] = 0x67; // Temperature
+    body.writeInt16BE(200, 6);
+    body.writeInt16BE(300, 8);
+    body.writeInt16BE(250, 10);
+    body[12] = 2;
+    body[13] = 0x68; // Humidity
+    body.writeUInt16BE(400, 14);
+    body.writeUInt16BE(600, 16);
+    body.writeUInt16BE(500, 18);
+    const res = parseAvgMinMax(body);
+    expect(res?.series.map((s) => [s.channel, s.name])).toEqual([
+      [1, 'Temperature'],
+      [2, 'Humidity'],
+    ]);
+  });
+
+  it('keeps an entry with zero values when non-zero bytes follow it', () => {
+    const body = Buffer.alloc(4 + 5 + 5); // two unknown-type (size 1) entries
+    body[4] = 1;
+    body[5] = 0xff; // min/max/avg all zero
+    body[9] = 2;
+    body[10] = 0xff;
+    body[11] = 7;
+    const res = parseAvgMinMax(body);
+    expect(res?.series.map((s) => [s.channel, s.min])).toEqual([
+      [1, 0],
+      [2, 7],
+    ]);
+  });
 });
 
 // ---- FIX A: parseTraceData (PUSH 0x89) --------------------------------

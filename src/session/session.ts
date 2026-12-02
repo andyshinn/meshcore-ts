@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { type AdminMode, AdminSessionStore } from '../features/adminSessions';
-import { encodeSetAdvertLatLon, encodeSetAdvertName, encodeSetOtherParams } from '../features/advert';
+import { encodeSetAdvertLatLon, encodeSetAdvertName, encodeSetOtherParams, truncateAdvertName } from '../features/advert';
 import { type AutoAddFlagsInput, autoAddFeature, requestAutoAddConfig, setAutoAddConfig } from '../features/autoAdd';
 import { battStorageFeature, encodeGetBattAndStorage } from '../features/battStorage';
 import * as channelMessages from '../features/channelMessages';
@@ -265,6 +265,14 @@ export class MeshCoreSession {
   private settingsTimer: ReturnType<typeof setInterval> | null = null;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
   private syncOps = 0;
+  /** Why the last teardown happened: what an ack waiter it settled rejects
+   *  with in request(), matching the typed-reply waiters it rejects directly. */
+  private closeReason = '';
+  /** Bumped by every teardown. A handshake records it when it starts and
+   *  abandons itself at its next step once it has moved on, so a handshake
+   *  overtaken by a disconnect neither reports progress on the dead link nor
+   *  keeps writing on the link a reconnect brings up. */
+  private connectionGen = 0;
 
   /** The capability surface handed to feature modules. */
   private readonly ctx: FeatureContext;
@@ -442,8 +450,9 @@ export class MeshCoreSession {
     if (opts?.expect === undefined) {
       // RESP_OK / RESP_ERR path — reuse the shared, correlation-id-less ack FIFO
       // (see the pendingAcks field comment): concurrent OK/ERR writers can
-      // cross-resolve, so callers must serialize. A timeout surfaces here as
-      // ProtocolError(undefined) — indistinguishable from a real bare RESP_ERR.
+      // cross-resolve, so callers must serialize. Only a RESP_ERR rejects
+      // ProtocolError: a timeout rejects ProtocolTimeoutError and a teardown
+      // the teardown's reason, as on the typed-reply path below.
       const { promise, entry } = this.awaitAck(opts?.timeoutMs ?? REQUEST_TIMEOUT_MS);
       if (opts?.orDisabled) {
         entry.answeredBy = RESP.DISABLED;
@@ -458,6 +467,8 @@ export class MeshCoreSession {
       }
       const ack = await promise;
       if (ack.answeredBy === RESP.DISABLED) throw new FeatureDisabledError();
+      if (ack.timedOut) throw new ProtocolTimeoutError(RESP.OK);
+      if (ack.closed) throw new Error(this.closeReason);
       if (!ack.ok) throw new ProtocolError(ack.errorCode);
       return Buffer.alloc(0);
     }
@@ -835,6 +846,7 @@ export class MeshCoreSession {
    *  awaiters reject with. */
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
+    this.connectionGen += 1;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -861,6 +873,7 @@ export class MeshCoreSession {
     }
     this.pendingTyped.clear();
     // Resolve any in-flight acks as failures rather than leaving callers hung.
+    this.closeReason = reason;
     for (const p of this.pendingAcks.splice(0)) {
       clearTimeout(p.timer);
       p.resolve({ ok: false, closed: true });
@@ -1140,6 +1153,13 @@ export class MeshCoreSession {
   }
 
   private async handshakeInner(): Promise<void> {
+    // Every step below awaits, and the link can drop (or drop and come back)
+    // during any of them. Past that point this handshake belongs to a dead
+    // link: the teardown has already reset progress, so it stops quietly.
+    const gen = this.connectionGen;
+    const live = (): void => {
+      if (gen !== this.connectionGen) throw new HandshakeAbandoned();
+    };
     this.updateSyncProgress({
       phase: 'syncing',
       channels: { done: 0, total: CHANNEL_SLOT_COUNT },
@@ -1152,8 +1172,19 @@ export class MeshCoreSession {
       // side, so APP_START alone is not enough to negotiate V3.
       await this.writeFrame(encodeDeviceQuery());
       await sleep(WRITE_GAP_MS);
+      live();
       await this.writeFrame(encodeAppStart(this.appName, this.appVersion));
       await sleep(WRITE_GAP_MS);
+      live();
+      // Read the per-type auto-add flags before any advert can arrive: they
+      // decide whether an advert for a contact not on the radio was stored
+      // (and so whether to walk the contact table for it). Until the reply
+      // lands the session holds library defaults, not the radio's value.
+      // Firmware before v1.12.0 has no such command and answers RESP_ERR,
+      // which requestAutoAddConfig logs and the handshake goes on.
+      await requestAutoAddConfig(this.ctx);
+      await sleep(WRITE_GAP_MS);
+      live();
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
@@ -1166,6 +1197,7 @@ export class MeshCoreSession {
       });
       await contactsStart;
       await sleep(WRITE_GAP_MS);
+      live();
       // Enumerate channels. Empty slots return RESP_ERR or an all-zero key
       // RESP_CHANNEL_INFO; both are filtered by decodeChannelInfo / channelsFeature.
       for (let i = 0; i < CHANNEL_SLOT_COUNT; i += 1) {
@@ -1176,6 +1208,7 @@ export class MeshCoreSession {
           this.log.debug(`handshake GET_CHANNEL ${i}: ${(err as Error).message}`);
         });
         await sleep(WRITE_GAP_MS);
+        live();
         this.updateSyncProgress({
           channels: { done: i + 1, total: CHANNEL_SLOT_COUNT },
         });
@@ -1184,6 +1217,7 @@ export class MeshCoreSession {
       // before flipping phase, so the UI doesn't show 'done' while contacts
       // are still ticking in.
       await contactsDone;
+      live();
       this.updateSyncProgress({
         phase: 'done',
         channels: { done: CHANNEL_SLOT_COUNT, total: CHANNEL_SLOT_COUNT },
@@ -1192,6 +1226,7 @@ export class MeshCoreSession {
       // immediately on connect; the liveness poll keeps it fresh thereafter.
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
+      live();
       // Set the radio's RTC from the host clock if it is behind (boards
       // without an RTC battery boot with a stale clock, so their adverts are
       // signed with old timestamps peers discard as replays). Awaited inside
@@ -1199,11 +1234,16 @@ export class MeshCoreSession {
       // User writes don't take that lock; the stamped ack FIFO keeps their
       // RESP_OK/ERR apart from this step's in write order.
       if (this.syncTimeOnConnect) await this.syncClockOnConnect();
+      live();
       // Drain any messages queued during the disconnect window. Self-advert
       // is user-initiated only — matching the official mobile clients, which
       // never auto-advertise.
       void scheduleDrain(this.ctx);
     } catch (err) {
+      if (gen !== this.connectionGen) {
+        this.log.debug('handshake abandoned: the connection it ran on is gone');
+        return;
+      }
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
     }
@@ -1680,7 +1720,13 @@ export class MeshCoreSession {
   /** Push LoRa modulation params (freq/bw/sf/cr) and TX power to the radio.
    *  Sent as two separate frames since the firmware splits them. Includes the
    *  trailing `clientRepeat` byte only when the connected firmware supports it
-   *  (ver_code ≥ 9 — surfaced via DeviceCapabilities.repeatMode). */
+   *  (ver_code ≥ 9 — surfaced via DeviceCapabilities.repeatMode).
+   *
+   *  Resolves true only when both frames are acked. The radio applies the
+   *  modulation as soon as it acks the first frame, so if the TX power is then
+   *  refused (or fails to send) this resolves false but RadioSettings (and a
+   *  `radioSettings` event) still take the new modulation and repeat mode,
+   *  with the old TX power. */
   async setRadioParams(opts: {
     frequencyHz: number;
     bandwidthHz: number;
@@ -1709,6 +1755,23 @@ export class MeshCoreSession {
     }
     const ok1 = (await paramsAck.promise).ok;
     if (!ok1) return false;
+    // The firmware saves and applies the modulation before it answers OK, so
+    // from here on the radio is on the new modulation even if the TX power
+    // frame then fails: state takes the modulation either way, and the TX
+    // power only once the radio acks it.
+    const state = this.state;
+    const modulation = {
+      ...state.getRadioSettings(),
+      frequencyHz: opts.frequencyHz,
+      bandwidthHz: opts.bandwidthHz,
+      spreadingFactor: opts.spreadingFactor,
+      codingRate: opts.codingRate,
+      repeatMode: opts.repeatMode,
+    };
+    const commit = (next: typeof modulation): void => {
+      state.setRadioSettings(next);
+      this.events.emit('radioSettings', next);
+    };
     await sleep(WRITE_GAP_MS);
     const powerAck = this.awaitAck();
     try {
@@ -1716,28 +1779,24 @@ export class MeshCoreSession {
     } catch (err) {
       this.popPendingAck(powerAck.entry);
       this.log.warn(`setRadioTxPower write failed: ${(err as Error).message}`);
+      commit(modulation);
       return false;
     }
     const ok2 = (await powerAck.promise).ok;
-    if (!ok2) return false;
-    const state = this.state;
-    const next = {
-      ...state.getRadioSettings(),
-      frequencyHz: opts.frequencyHz,
-      bandwidthHz: opts.bandwidthHz,
-      spreadingFactor: opts.spreadingFactor,
-      codingRate: opts.codingRate,
-      txPowerDbm: opts.txPowerDbm,
-      repeatMode: opts.repeatMode,
-    };
-    state.setRadioSettings(next);
-    this.events.emit('radioSettings', next);
+    if (!ok2) {
+      commit(modulation);
+      return false;
+    }
+    commit({ ...modulation, txPowerDbm: opts.txPowerDbm });
     return true;
   }
 
-  /** Push the device's advertised display name. */
-  async setAdvertName(name: string): Promise<boolean> {
+  /** Push the device's advertised display name. The radio keeps at most 31
+   *  UTF-8 bytes, so a longer name is cut (on a character boundary) before it
+   *  is sent, and DeviceIdentity / Owner take the cut name. */
+  async setAdvertName(fullName: string): Promise<boolean> {
     if (!this.isCommandable()) return false;
+    const name = truncateAdvertName(fullName);
     const ack = this.awaitAck();
     try {
       await this.writeFrame(encodeSetAdvertName(name));
@@ -2107,7 +2166,8 @@ export class MeshCoreSession {
 
   // ---- Raw / control / channel data --------------------------------------
 
-  /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). */
+  /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). On firmware
+   *  ≥ v1.18 `pathHex` is read as hops of the radio's `pathHashMode` bytes. */
   async sendRawData(opts: { pathHex: string; payload: Buffer }): Promise<void> {
     return rawData.sendRawData(this.ctx, opts);
   }
@@ -2270,4 +2330,11 @@ export class MeshCoreSession {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Unwinds a handshake whose connection was torn down while it awaited. */
+class HandshakeAbandoned extends Error {
+  constructor() {
+    super('handshake abandoned: connection torn down');
+  }
 }

@@ -225,11 +225,10 @@ describe('sendDmTextWithRetry', () => {
   // calling onContactPathUpdated (PUSH_PATH_UPDATED) and THEN processing the
   // ACK it carries (PUSH_SEND_CONFIRMED), back to back. The session only learns
   // the new path from the GET_CONTACT_BY_KEY it sends in answer to
-  // PUSH_PATH_UPDATED, a round trip later, but sendDmTextWithRetry checks the
-  // contact's path the moment the ACK lands. So the path it compares is
-  // always the reset (empty) one and `pathLearned` never fires after a flood
-  // fallback that taught the radio a new route.
-  test.fails('emits pathLearned when the flood fallback teaches a new route', async ({ world, radio, transport }) => {
+  // PUSH_PATH_UPDATED, a round trip later, so sendDmTextWithRetry waits for
+  // that refresh before comparing paths. The first send, which had no path,
+  // learns one too.
+  test('emits pathLearned when the flood fallback teaches a new route', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     const hill = world.repeater({ name: 'Hilltop' });
     const dale = world.repeater({ name: 'Dale' });
@@ -252,6 +251,7 @@ describe('sendDmTextWithRetry', () => {
     await settle(1_000);
 
     expect(events.of('pathLearned')).toEqual([
+      [expect.objectContaining({ contactKey: keyOf(alice), newOutPathHex: hashOf(hill), previousOutPathHex: '' })],
       [
         expect.objectContaining({
           contactKey: keyOf(alice),

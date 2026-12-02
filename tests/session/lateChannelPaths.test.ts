@@ -79,6 +79,16 @@ describe('late RX-log observations for inbound channel messages', () => {
     expect(session.rt.meshObs.size()).toBe(0);
   });
 
+  it("reports the stored row, with timesHeard, in the first delivery's messageUpserted", () => {
+    const cipher = encryptGrpTxt(channel.secretHex as string, { timestampUnix: TS, body: BODY });
+    deliver(transport, logRx(cipher, [0xaa]));
+    deliver(transport, channelMsgRecv(1));
+
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0].meta?.timesHeard).toBe(1);
+    expect(upserts[0]).toEqual(stored());
+  });
+
   it('takes a longer route that landed before the sync with a different hop count', () => {
     const cipher = encryptGrpTxt(channel.secretHex as string, { timestampUnix: TS, body: BODY });
     deliver(transport, logRx(cipher, [0xaa]));
