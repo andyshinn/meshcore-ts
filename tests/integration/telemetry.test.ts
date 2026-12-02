@@ -494,19 +494,41 @@ describe('reply correlation: every RESP_OK / RESP_ERR has an owner', () => {
     await expect(p).rejects.toBeInstanceOf(Errors.ProtocolError);
   });
 
-  it('a newer mesh request supersedes the older one the radio stopped tracking', async () => {
+  it('a newer mesh request does not fail an older one still matchable by tag', async () => {
     const { session, transport } = connected();
     session.state.upsertContact(repeater());
     const first = session.sendBinaryRequest(`c:${PK}`, Buffer.from([0x03]));
-    first.catch(() => {});
+    let firstSettled = false;
+    first.then(
+      () => (firstSettled = true),
+      () => (firstSettled = true),
+    );
     await flush();
     deliver(transport, respSent('a0a0a0a0'));
     const second = session.sendBinaryRequest(`c:${PK}`, Buffer.from([0x05, 0, 0]));
     await flush();
     deliver(transport, respSent('b0b0b0b0'));
-    await expect(first).rejects.toThrow(/superseded/);
+    await flush();
+    expect(firstSettled).toBe(false);
+    // The radio pushes the older reply unmatched, with its RESP_SENT tag.
+    deliver(transport, binaryResponse('a0a0a0a0', Buffer.from([0x02])));
+    await expect(first.then((b) => b.toString('hex'))).resolves.toBe('02');
     deliver(transport, binaryResponse('b0b0b0b0', Buffer.from([0x01])));
     await expect(second.then((b) => b.toString('hex'))).resolves.toBe('01');
+  });
+
+  it('a binary request supersedes a pending login', async () => {
+    const { session, transport } = connected();
+    session.state.upsertContact(repeater());
+    const login = session.repeaterLogin(`c:${PK}`, 'pw');
+    login.catch(() => {});
+    await flush();
+    deliver(transport, respSent(PK.slice(0, 8)));
+    const req = session.sendBinaryRequest(`c:${PK}`, Buffer.from([0x03]));
+    req.catch(() => {});
+    await flush();
+    deliver(transport, respSent('c0c0c0c0'));
+    await expect(login).rejects.toThrow(/superseded/);
   });
 
   it('a login RESP_ERR during a slow write is not an unhandled rejection', async () => {
@@ -684,10 +706,10 @@ describe('second-pass correlation fixes', () => {
   it('an aborted request still supersedes the one before it', async () => {
     const { session, transport } = connected();
     session.state.upsertContact(repeater());
-    const first = session.sendBinaryRequest(`c:${PK}`, Buffer.from([0x03]));
+    const first = session.repeaterLogin(`c:${PK}`, 'pw');
     first.catch(() => {});
     await flush();
-    deliver(transport, respSent('a1a1a1a1'));
+    deliver(transport, respSent(PK.slice(0, 8)));
     const ac = new AbortController();
     const second = session.sendBinaryRequest(`c:${PK}`, Buffer.from([0x05, 0, 0]), { signal: ac.signal });
     second.catch(() => {});

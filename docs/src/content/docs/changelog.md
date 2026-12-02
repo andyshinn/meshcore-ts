@@ -75,6 +75,16 @@ carry behaviour changes.
   radio's `pathHashMode` and must be a whole number of them (at most 64
   bytes). Older firmware, which reads a byte count, still gets one; there the
   two only agree for 1-byte hashes.
+- **A binary or anon request is no longer failed when a newer one replaces
+  it.** The radio tracks one pending mesh request, and the session failed the
+  older request with a "superseded" error as soon as a newer one's `RESP_SENT`
+  arrived, on the belief that the radio drops the older reply. It doesn't: it
+  pushes that reply as an unmatched `PUSH_BINARY_RESPONSE` carrying the tag
+  from the request's `RESP_SENT`. `sendBinaryRequest`, `sendAnonReq` and the
+  helpers built on them now keep waiting on their tag for the rest of their
+  timeout and resolve with that reply. A login or path discovery, whose reply
+  can't be matched by tag, is still failed at once when a newer mesh request
+  replaces it. ([#73](https://github.com/andyshinn/meshcore-ts/issues/73))
 - **A status request's own reply is reported when it arrives by tag.** The
   firmware matches a status reply to the pending status request by the
   repeater's key alone. When an older request's late reply takes that match,
