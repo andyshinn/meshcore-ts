@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer';
 import { BufferReader, BufferWriter } from '../protocol/buffer';
-import { CMD, RESP } from '../protocol/codes';
+import { CMD, ERR_CODE, RESP } from '../protocol/codes';
 import type { Feature, FeatureContext } from './feature';
 
 export interface AutoAddFlagsInput {
@@ -86,10 +86,21 @@ export const autoAddFeature: Feature = {
   },
 };
 
-/** Ask the radio for its current auto-add flags (RESP_AUTOADD_CONFIG lands via the handler). */
+/** Ask the radio for its current auto-add flags (RESP_AUTOADD_CONFIG lands via the handler).
+ *
+ *  Firmware before v1.12.0 has no per-kind flags and answers
+ *  ERR_CODE_UNSUPPORTED_CMD: with manual add on it stores no advert at all,
+ *  and it never overwrites the oldest contact. Mirror that as every flag off,
+ *  so `shouldAutoAdd` answers for that radio and not from the library defaults. */
 export async function requestAutoAddConfig(ctx: FeatureContext): Promise<void> {
   await ctx.writeExpectingReply(encodeGetAutoAddConfig(), RESP.AUTOADD_CONFIG, (ack) => {
     ctx.log.debug(`GET_AUTOADD_CONFIG refused (${ack.errorCode})`);
+    if (ack.errorCode !== ERR_CODE.UNSUPPORTED_CMD) return;
+    const current = ctx.state.getAutoAddConfig();
+    if (!(current.chat || current.repeater || current.room || current.sensor || current.overwriteOldest)) return;
+    const next = { ...current, chat: false, repeater: false, room: false, sensor: false, overwriteOldest: false };
+    ctx.state.setAutoAddConfig(next);
+    ctx.events.emit('autoAddConfig', next);
   });
 }
 

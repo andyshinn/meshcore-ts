@@ -1,10 +1,26 @@
 import { Buffer } from 'node:buffer';
 import { CMD } from '../protocol/codes';
 
+// Firmware keeps at most 31 bytes of the advert name (`node_name[32]` plus the
+// NUL; companion_radio MyMesh.cpp, CMD_SET_ADVERT_NAME handler).
+const MAX_ADVERT_NAME_BYTES = 31;
+
+/** The advert name as the radio will store it: at most 31 UTF-8 bytes, cut
+ *  back to a character boundary so a multi-byte character is dropped whole
+ *  rather than split. */
+export function truncateAdvertName(name: string): string {
+  const buf = Buffer.from(name, 'utf8');
+  if (buf.length <= MAX_ADVERT_NAME_BYTES) return name;
+  let end = MAX_ADVERT_NAME_BYTES;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // continuation byte
+  return buf.subarray(0, end).toString('utf8');
+}
+
 // CMD_SET_ADVERT_NAME: [0x08][utf8 name]. Firmware truncates beyond 31B; we
-// truncate client-side too so the wire format matches the official client.
+// truncate client-side too (on a character boundary, see truncateAdvertName)
+// so the radio never stores half a character.
 export function encodeSetAdvertName(name: string): Buffer {
-  const nameBuf = Buffer.from(name, 'utf8').subarray(0, 31);
+  const nameBuf = Buffer.from(truncateAdvertName(name), 'utf8');
   const out = Buffer.alloc(1 + nameBuf.length);
   out[0] = CMD.SET_ADVERT_NAME;
   nameBuf.copy(out, 1);

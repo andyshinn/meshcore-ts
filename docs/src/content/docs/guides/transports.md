@@ -123,8 +123,14 @@ await transport.close(); // destroys the socket; state returns to idle
 Options: `{ host, port, connectTimeoutMs? = 10000, maxFrameBytes? = 256, createSocket? }`.
 `createSocket(host, port)` is a test seam (defaults to `net.createConnection`).
 `Transports.createTcp(opts)` is the factory form. State transitions are
-`idle → connecting → connected → idle` (on `close()`) or `error` (on connect
-failure/timeout).
+`idle → connecting → connected → idle` (on `close()` or a remote hang-up) or
+`error` (on connect failure/timeout or a socket error).
+
+To reconnect, call `transport.connect()` again on the same transport once it
+has left `connected` — after the device drops you, after your own `close()`, or
+after a failed connect. It dials a fresh socket, and a session that is still
+started re-runs its handshake on the new connection. Calling `close()` while a
+connect is still dialing rejects that `connect()`.
 
 ## BLE (noble)
 

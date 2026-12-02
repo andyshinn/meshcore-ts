@@ -161,9 +161,13 @@ export async function importPrivateKey(ctx: FeatureContext, privKeyHex: string):
   await ctx.request(encodeImportPrivateKey(privKeyHex), { orDisabled: true });
 }
 
-/** Set the BLE pairing PIN (0 disables it; otherwise a 6-digit number). */
+/** Set the BLE pairing PIN (0 disables it; otherwise a 6-digit number). The
+ *  firmware stores it and acks, so on success DeviceInfo.blePin takes it too. */
 export async function setDevicePin(ctx: FeatureContext, pin: number): Promise<void> {
   await ctx.request(encodeSetDevicePin(pin));
+  const next = { ...ctx.state.getDeviceInfo(), blePin: pin };
+  ctx.state.setDeviceInfo(next);
+  ctx.events.emit('deviceInfo', next);
 }
 
 /** Wipe the device to factory state. The firmware drops the serial link before

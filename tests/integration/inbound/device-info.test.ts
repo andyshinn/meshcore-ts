@@ -20,7 +20,7 @@ describe('RESP_DEVICE_INFO handled via the feature registry', () => {
 
     expect(info.at(-1)?.firmwareVerCode).toBe(0x0b);
     expect(caps.at(-1)?.repeatMode).toBe(true); // ver 11 >= 9
-    expect(caps.at(-1)?.identityKeyIO).toBe(false); // ver 11 < 25
+    expect(caps.at(-1)?.identityKeyIO).toBe(true); // ver 11 >= 2
     expect(session.state.getDeviceInfo().maxContacts).toBe(0xaf * 2);
   });
 });

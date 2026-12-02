@@ -129,11 +129,9 @@ describe('RX log', () => {
   // [dest_hash][src_hash][MAC 2B][ciphertext], with path_len, the path and the
   // extra (here the ACK) inside the ciphertext. Upstream main builds it that
   // way in Mesh::createPathReturn (src/Mesh.cpp:448-486) and parses it in the
-  // same branch as the other peer datagrams (:130-160). decodeOnAirPacket
-  // instead reads the dest hash as path_len and the plaintext layout from
-  // there, so a real PATH decodes as garbage `path` fields or, when the
-  // lengths happen not to fit, as `raw`.
-  test.fails('a PATH return decodes as a peer datagram: our radio → Alice', async ({ world, radio, transport }) => {
+  // same branch as the other peer datagrams (:130-160), so decodeOnAirPacket
+  // reads it the same way rather than as a plaintext path.
+  test('a PATH return decodes as a peer datagram: our radio → Alice', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     const hill = world.repeater({ name: 'Hilltop' });
     world.link(alice, hill, { snr: 6, rssi: -95 });

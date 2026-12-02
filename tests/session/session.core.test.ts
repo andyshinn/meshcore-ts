@@ -33,18 +33,19 @@ describe('MeshCoreSession core', () => {
     ({ session, transport } = makeSession());
   });
 
-  it('runs the handshake DEVICE_QUERY → APP_START → GET_CONTACTS on connect', async () => {
+  it('runs the handshake DEVICE_QUERY → APP_START → GET_AUTOADD_CONFIG → GET_CONTACTS on connect', async () => {
     transport.setState('connected');
     // handshake awaits WRITE_GAP_MS between writes; let the microtask + timer
-    // queue flush enough to capture the first three frames.
+    // queue flush enough to capture the first four frames.
     await vi.waitFor(() => {
-      expect(transport.sent.length).toBeGreaterThanOrEqual(3);
+      expect(transport.sent.length).toBeGreaterThanOrEqual(4);
     });
-    const prefixes = transport.sent.slice(0, 3).map((f) => Buffer.from(f).toString('hex'));
-    // DEVICE_QUERY = 0x16, APP_START = 0x01, GET_CONTACTS = 0x04.
+    const prefixes = transport.sent.slice(0, 4).map((f) => Buffer.from(f).toString('hex'));
+    // DEVICE_QUERY = 0x16, APP_START = 0x01, GET_AUTOADD_CONFIG = 0x3b, GET_CONTACTS = 0x04.
     expect(prefixes[0].startsWith('16')).toBe(true);
     expect(prefixes[1].startsWith('01')).toBe(true);
-    expect(prefixes[2].startsWith('04')).toBe(true);
+    expect(prefixes[2]).toBe('3b');
+    expect(prefixes[3].startsWith('04')).toBe(true);
   });
 
   it('ingests RESP_SELF_INFO → emits owner and sets state owner', () => {

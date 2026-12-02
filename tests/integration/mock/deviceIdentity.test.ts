@@ -25,13 +25,12 @@ describe('setAdvertName', () => {
     expect(next.state.getOwner()?.name).toBe('Ridge Base');
   });
 
-  // Library bug. Firmware keeps at most 31 bytes of the name
+  // Firmware keeps at most 31 bytes of the name
   // (`if (nlen > sizeof(_prefs.node_name) - 1) nlen = …`, upstream
-  // examples/companion_radio/MyMesh.cpp:1260-1263), and `encodeSetAdvertName`
-  // already cuts the wire bytes to 31, but `setAdvertName` stores the full
-  // string in DeviceIdentity and Owner. The session shows a name the radio does
-  // not have until the next handshake replaces it.
-  test.fails('a name longer than 31 bytes is stored as the radio stored it', async ({ radio, transport }) => {
+  // examples/companion_radio/MyMesh.cpp:1260-1263). `setAdvertName` cuts the
+  // name to 31 bytes before sending it and stores the cut name in
+  // DeviceIdentity and Owner, so the session shows the name the radio has.
+  test('a name longer than 31 bytes is stored as the radio stored it', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     const long = 'Summit Relay Station North Ridge 7'; // 34 bytes
 

@@ -23,7 +23,7 @@ export type OnAirPayload =
   | { kind: 'response'; destHash: string; srcHash: string; macHex: string; cipherLen: number }
   | { kind: 'anonReq'; destHash: string; senderPubKeyHex: string; macHex: string; cipherLen: number }
   | { kind: 'ack'; checksumHex: string }
-  | { kind: 'path'; pathLen: number; hashSize: number; pathHashesHex: string; extraType: number; extraHex: string }
+  | { kind: 'path'; destHash: string; srcHash: string; macHex: string; cipherLen: number }
   | { kind: 'trace'; tag: number; authCode: number; flags: number; hopCount: number; pathHashesHex: string; snr: number[] }
   | { kind: 'controlDiscoverReq'; prefixOnly: boolean; typeFilter: number; tag: number; since: number }
   | { kind: 'controlDiscoverResp'; nodeType: number; snr: number; tag: number; publicKeyHex: string }
@@ -109,8 +109,12 @@ function decodePayload(header: MeshPacketHeader): OnAirPayload {
         cipherLen: payload.length - 3,
       };
     }
+    // A PATH return is a peer datagram like REQ / RESPONSE: its path_len, path
+    // and extra (e.g. an ACK) are inside the ciphertext (firmware Mesh.cpp
+    // createPathReturn / onRecvPacket).
     case PAYLOAD_TYPE.REQ:
-    case PAYLOAD_TYPE.RESPONSE: {
+    case PAYLOAD_TYPE.RESPONSE:
+    case PAYLOAD_TYPE.PATH: {
       if (payload.length < 4) break;
       const fields = {
         destHash: payload.subarray(0, 1).toString('hex'),
@@ -118,7 +122,9 @@ function decodePayload(header: MeshPacketHeader): OnAirPayload {
         macHex: payload.subarray(2, 4).toString('hex'),
         cipherLen: payload.length - 4,
       };
-      return header.payloadType === PAYLOAD_TYPE.REQ ? { kind: 'req', ...fields } : { kind: 'response', ...fields };
+      if (header.payloadType === PAYLOAD_TYPE.REQ) return { kind: 'req', ...fields };
+      if (header.payloadType === PAYLOAD_TYPE.RESPONSE) return { kind: 'response', ...fields };
+      return { kind: 'path', ...fields };
     }
     case PAYLOAD_TYPE.ANON_REQ: {
       if (payload.length < 35) break;
@@ -133,23 +139,6 @@ function decodePayload(header: MeshPacketHeader): OnAirPayload {
     case PAYLOAD_TYPE.ACK: {
       if (payload.length < 4) break;
       return { kind: 'ack', checksumHex: payload.subarray(0, 4).toString('hex') };
-    }
-    case PAYLOAD_TYPE.PATH: {
-      if (payload.length < 2) break;
-      const pathLenByte = payload[0];
-      const pathLen = pathLenByte & 0x3f;
-      const hashSize = (pathLenByte >> 6) + 1;
-      const pathByteLen = pathLen * hashSize;
-      // Need the path hashes plus the 1-byte extraType that follows them.
-      if (payload.length < 1 + pathByteLen + 1) break;
-      return {
-        kind: 'path',
-        pathLen,
-        hashSize,
-        pathHashesHex: payload.subarray(1, 1 + pathByteLen).toString('hex'),
-        extraType: payload[1 + pathByteLen],
-        extraHex: payload.subarray(1 + pathByteLen + 1).toString('hex'),
-      };
     }
     case PAYLOAD_TYPE.TRACE: {
       if (payload.length < 9) break;
