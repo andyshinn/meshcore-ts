@@ -75,6 +75,13 @@ carry behaviour changes.
   radio's `pathHashMode` and must be a whole number of them (at most 64
   bytes). Older firmware, which reads a byte count, still gets one; there the
   two only agree for 1-byte hashes.
+- **`sendRawData` refuses multi-byte path hashes before v1.18.** Firmware
+  v1.17.1 (ver code 13) parses `CMD_SEND_RAW_DATA`'s `path_len` as a byte
+  count but sends the path with it read as an encoded path length, so with 2-
+  or 3-byte path hashes no `path_len` sends the right path. On firmware that
+  reports a path-hash mode (ver code 10+) but is older than v1.18,
+  `sendRawData` now throws before writing when `pathHashMode` is not 1.
+  1-byte hashes are unaffected.
 - **A status request's own reply is reported when it arrives by tag.** The
   firmware matches a status reply to the pending status request by the
   repeater's key alone. When an older request's late reply takes that match,

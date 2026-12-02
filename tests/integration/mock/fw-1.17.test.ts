@@ -128,6 +128,24 @@ describe('fw-1.17 device commands', () => {
   });
 });
 
+// 1.17.1 parses CMD_SEND_RAW_DATA's path_len as a byte count but sends the
+// path with it read as an encoded path length (hash size in bits 7-6), so with
+// 2- or 3-byte path hashes no path_len value goes out with the right path. The
+// session refuses those sends before writing; 1-byte hashes still work.
+describe('fw-1.17 raw data', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.17', radio: { prefs: { pathHashMode: 1 } } } });
+
+  test('sendRawData is refused before writing with 2-byte path hashes', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    expect(session.state.getRadioSettings().pathHashMode).toBe(2);
+
+    await expect(session.sendRawData({ pathHex: 'aabb', payload: Buffer.from('cafebabe01', 'hex') })).rejects.toThrow(
+      /1-byte path hashes/,
+    );
+    expect(radio).not.toHaveReceivedCommand('SEND_RAW_DATA');
+  });
+});
+
 describe('fw-1.17 remote admin', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.17' } });
 
