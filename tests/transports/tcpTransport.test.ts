@@ -105,6 +105,65 @@ describe('TcpTransport (createSocket seam)', () => {
     await expect(t.connect()).rejects.toThrow(/already connected/i);
   });
 
+  it('close() after a post-connect socket error returns to "idle"', async () => {
+    const socket = new FakeSocket();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
+    const connected = t.connect();
+    socket.emit('connect');
+    await connected;
+
+    socket.emit('error', new Error('connection reset'));
+    expect(t.getState()).toBe('error');
+    await t.close();
+    expect(socket.destroyed).toBe(true);
+    expect(t.getState()).toBe('idle');
+  });
+
+  it('close() after a failed connect() returns to "idle"', async () => {
+    const socket = new FakeSocket();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
+    const connected = t.connect();
+    socket.emit('error', new Error('ECONNREFUSED'));
+    await expect(connected).rejects.toThrow(/ECONNREFUSED/);
+    expect(t.getState()).toBe('error');
+
+    const states: string[] = [];
+    t.onStateChange((s) => states.push(s));
+    await t.close();
+    expect(t.getState()).toBe('idle');
+    expect(states).toEqual(['idle']);
+  });
+
+  it('connect() while a dial is in progress joins that dial', async () => {
+    let created = 0;
+    const socket = new FakeSocket();
+    const t = new TcpTransport({
+      host: '127.0.0.1',
+      port: 5000,
+      createSocket: () => {
+        created += 1;
+        return socket;
+      },
+    });
+    const first = t.connect();
+    const second = t.connect();
+    expect(second).toBe(first);
+    socket.emit('connect');
+    await Promise.all([first, second]);
+    expect(created).toBe(1);
+    expect(t.getState()).toBe('connected');
+  });
+
+  it("connect() while a dial is in progress shares that dial's failure", async () => {
+    const socket = new FakeSocket();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
+    const first = t.connect();
+    const second = t.connect();
+    socket.emit('error', new Error('ECONNREFUSED'));
+    await expect(first).rejects.toThrow(/ECONNREFUSED/);
+    await expect(second).rejects.toThrow(/ECONNREFUSED/);
+  });
+
   it('maps a post-connect socket error to "error" state', async () => {
     const socket = new FakeSocket();
     const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
@@ -202,9 +261,12 @@ describe('TcpTransport (createSocket seam)', () => {
     const { sockets, createSocket } = dialer();
     const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket });
     const first = await connectWith(t, sockets);
+    const states: string[] = [];
+    t.onStateChange((s) => states.push(s));
     first.emit('error', new Error('connection reset'));
     first.destroy(); // node:net follows an error with 'close'
-    expect(t.getState()).toBe('error');
+    expect(states).toEqual(['error', 'idle']);
+    expect(t.getState()).toBe('idle');
 
     await connectWith(t, sockets);
     expect(t.getState()).toBe('connected');

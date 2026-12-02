@@ -31,6 +31,19 @@ carry behaviour changes.
   `close()` while a connect is still dialing now rejects that `connect()` at
   once instead of leaving it to the connect timeout, which used to set the
   transport to `error` later, even if a newer connection was up by then.
+- **`Transports.Tcp` ends `idle` after `close()` or a dropped connection.**
+  `close()` after a socket error or a failed `connect()` left the state at
+  `error`, so a caller could not tell a closed transport from a failed one,
+  and a remote hang-up ended in `error` or `idle` depending on whether a write
+  hit the reset first. A closed socket now always leaves the transport `idle`
+  (the `error` is still reported first), matching `Transports.Serial`. A
+  `connect()` that fails while dialing still ends in `error` until the next
+  `connect()` or `close()`.
+  ([#75](https://github.com/andyshinn/meshcore-ts/issues/75))
+- **`Transports.Tcp`: a second `connect()` while dialing joins the first.** It
+  used to reject with "already connected" though nothing was connected yet; it
+  now returns the in-progress connect's promise.
+  ([#75](https://github.com/andyshinn/meshcore-ts/issues/75))
 - **`Transports.Tcp` no longer splices a cut-off frame into the next
   connection.** A partial frame buffered when the socket closed stayed in the
   de-framer, so after a reconnect the first frames from the device were glued

@@ -53,6 +53,8 @@ export class TcpTransport implements Transport {
   private dataCb?: (chunk: Uint8Array) => void;
   private stateCb?: (s: TransportState) => void;
   private state: TransportState = 'idle';
+  /** The in-flight dial, so a second connect() while dialing can join it. */
+  private pendingConnect?: Promise<void>;
 
   constructor(opts: TcpTransportOptions) {
     this.host = opts.host;
@@ -65,11 +67,23 @@ export class TcpTransport implements Transport {
   /**
    * Dial host:port. Resolves on the socket's 'connect' event, rejects on a
    * socket 'error' or if no connection completes within connectTimeoutMs.
+   * Calling it again while a dial is still in progress returns that dial's
+   * promise rather than starting a second one; calling it while connected
+   * rejects.
    */
   connect(): Promise<void> {
+    if (this.pendingConnect) return this.pendingConnect;
     if (this.socket) {
       return Promise.reject(new Error('TcpTransport.connect: already connected'));
     }
+    const pending = this.dial().finally(() => {
+      if (this.pendingConnect === pending) this.pendingConnect = undefined;
+    });
+    this.pendingConnect = pending;
+    return pending;
+  }
+
+  private dial(): Promise<void> {
     this.setState('connecting');
     const socket = this.createSocket(this.host, this.port);
     this.socket = socket;
@@ -80,12 +94,14 @@ export class TcpTransport implements Transport {
     });
     // Every socket ends in 'close' (remote hang-up, close(), or a failed
     // connect). Let go of it there so connect() can dial again: firmware takes
-    // a new client at any time. A close we didn't ask for drops us back to
-    // idle, but a failed connect or runtime error already set 'error' — don't
-    // clobber that terminal state.
+    // a new client at any time. A closed socket is idle, even one that saw a
+    // runtime error first (node:net always follows an error with 'close'), as
+    // SerialTransport does on a port 'close'. A failed dial releases its
+    // socket before destroying it, so this is a no-op there and the dial's
+    // 'error' stands until the next connect() or close().
     socket.on('close', () => {
       if (!this.release(socket)) return;
-      if (this.state !== 'error') this.setState('idle');
+      this.setState('idle');
     });
 
     return new Promise<void>((resolve, reject) => {
@@ -128,12 +144,15 @@ export class TcpTransport implements Transport {
     });
   }
 
-  /** Destroy the socket and return to idle. Safe to call when never connected. */
+  /**
+   * Destroy the socket and return to idle, including after a failed connect or
+   * a socket error. Safe to call when never connected.
+   */
   async close(): Promise<void> {
     const socket = this.socket;
     if (!socket || socket.destroyed) {
       if (socket) this.release(socket);
-      if (this.state !== 'error') this.setState('idle');
+      if (this.state !== 'idle') this.setState('idle');
       return;
     }
     await new Promise<void>((resolve) => {
