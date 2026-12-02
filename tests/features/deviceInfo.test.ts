@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { decodeDeviceInfo, encodeDeviceQuery } from '../../src/features/deviceInfo';
+import { decodeDeviceInfo, deviceInfoFeature, encodeDeviceQuery } from '../../src/features/deviceInfo';
+import { RESP } from '../../src/protocol/codes';
+import { makeFeatureCtx } from '../support/featureCtx';
 
 // De-framed RESP_DEVICE_INFO from a Heltec T114 running firmware v1.15.0
 // (donor fixture connect-session.json → "deviceInfo"). 82 bytes: ver_code 0x0b,
@@ -54,5 +56,37 @@ describe('deviceInfo encode/decode', () => {
 
   it('decodeDeviceInfo returns null for a frame shorter than 4 bytes', () => {
     expect(decodeDeviceInfo(Buffer.from([0x0d, 0x0b]))).toBeNull();
+  });
+});
+
+describe('deviceInfoFeature path-hash mode sync', () => {
+  const FULL = Buffer.from(DEVICE_INFO_HEX, 'hex');
+  // An 81-byte ver_code 9 frame (companion v1.13.0): client_repeat at [80] but
+  // no path_hash_mode byte — that firmware only routes with 1-byte hashes.
+  const V9 = Buffer.concat([Buffer.from([0x0d, 0x09]), FULL.subarray(2, 81)]);
+
+  function deliverDeviceInfo(frame: Buffer) {
+    const h = makeFeatureCtx();
+    const seen: number[] = [];
+    h.events.on('radioSettings', (s) => seen.push(s.pathHashMode));
+    deviceInfoFeature.handle(RESP.DEVICE_INFO, frame, h.ctx);
+    return { pathHashMode: h.state.getRadioSettings().pathHashMode, seen };
+  }
+
+  it('adopts the reported mode from byte 81 (v10+)', () => {
+    // mode 1 → 2-byte hashes, same as the default, so no change is emitted.
+    expect(deliverDeviceInfo(FULL)).toEqual({ pathHashMode: 2, seen: [] });
+    const mode2 = Buffer.from(FULL);
+    mode2[81] = 2;
+    expect(deliverDeviceInfo(mode2)).toEqual({ pathHashMode: 3, seen: [3] });
+  });
+
+  it('falls back to 1-byte hashes when the frame has no path_hash_mode byte (pre-v10)', () => {
+    expect(V9.length).toBe(81);
+    expect(deliverDeviceInfo(V9)).toEqual({ pathHashMode: 1, seen: [1] });
+  });
+
+  it('falls back to 1-byte hashes on a short legacy frame', () => {
+    expect(deliverDeviceInfo(Buffer.from([0x0d, 0x03, 0xaf, 0x28]))).toEqual({ pathHashMode: 1, seen: [1] });
   });
 });

@@ -118,16 +118,16 @@ export const deviceInfoFeature: Feature = {
     ctx.state.setDeviceCapabilities(caps);
     ctx.events.emit('deviceCapabilities', caps);
     // Sync the radio's actual path-hash mode into RadioSettings. Firmware
-    // >= 10 echoes it in DEVICE_INFO; for older firmware leave whatever the
-    // app has stored. The radio is the source of truth when it answers.
-    if (parsed.pathHashMode !== undefined) {
-      const radioSize = pathHashModeToSize(parsed.pathHashMode);
-      const currentRadio = ctx.state.getRadioSettings();
-      if (currentRadio.pathHashMode !== radioSize) {
-        const nextRadio = { ...currentRadio, pathHashMode: radioSize };
-        ctx.state.setRadioSettings(nextRadio);
-        ctx.events.emit('radioSettings', nextRadio);
-      }
+    // >= 10 (companion v1.14.0+) echoes it as byte 81 of DEVICE_INFO. Older
+    // firmware has no path-hash-mode setting at all and only routes with
+    // 1-byte hashes, so a frame without the byte means mode 0 (1 byte/hop).
+    // The radio is the source of truth when it answers.
+    const radioSize = pathHashModeToSize(parsed.pathHashMode ?? 0);
+    const currentRadio = ctx.state.getRadioSettings();
+    if (currentRadio.pathHashMode !== radioSize) {
+      const nextRadio = { ...currentRadio, pathHashMode: radioSize };
+      ctx.state.setRadioSettings(nextRadio);
+      ctx.events.emit('radioSettings', nextRadio);
     }
   },
 };
