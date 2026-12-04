@@ -23,6 +23,14 @@ carry behaviour changes.
 
 ### Fixed
 
+- **Firmware older than companion v1.14.0 gets 1-byte path hashes.** Firmware
+  before `FIRMWARE_VER_CODE` 10 has no path-hash-mode setting, routes with
+  1-byte hashes, and sends `DEVICE_INFO` without the `path_hash_mode` byte.
+  The session kept its 2-byte default against such radios, so
+  `setContactPath`, `sendRawData` and other path splitting and encoding
+  assumed 2-byte hops. A `DEVICE_INFO` without the byte now sets
+  `RadioSettings.pathHashMode` to `1` (and emits `radioSettings` when that
+  changes it). ([#74](https://github.com/andyshinn/meshcore-ts/issues/74))
 - **`Transports.Tcp` can reconnect.** After the device closed the connection,
   after `close()`, or after a refused or timed-out `connect()`, the transport
   kept its dead socket, so the next `connect()` rejected with "already
