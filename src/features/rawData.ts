@@ -22,6 +22,9 @@ const MAX_PATH_SIZE = 64;
 // First FIRMWARE_VER_CODE (v1.18) that reads CMD_SEND_RAW_DATA's path_len as
 // an encoded path length rather than a byte count.
 const ENCODED_RAW_PATH_LEN_VER = 14;
+// First FIRMWARE_VER_CODE whose DEVICE_INFO reports path_hash_mode. Below it
+// the radio has only 1-byte path hashes, whatever the session assumes.
+const PATH_HASH_MODE_VER = 10;
 // data_type 0 is reserved (firmware DATA_TYPE_RESERVED).
 const DATA_TYPE_RESERVED = 0x0000;
 
@@ -170,10 +173,20 @@ export const rawDataFeature: Feature = {
 /** Send raw bytes DIRECT along a known path (CMD_SEND_RAW_DATA). */
 export async function sendRawData(ctx: FeatureContext, opts: { pathHex: string; payload: Buffer }): Promise<void> {
   // The path's hops are the radio's path-hash size, as for setContactPath.
-  const hashSize =
-    ctx.state.getDeviceInfo().firmwareVerCode >= ENCODED_RAW_PATH_LEN_VER
-      ? ctx.state.getRadioSettings().pathHashMode
-      : undefined;
+  const verCode = ctx.state.getDeviceInfo().firmwareVerCode;
+  const pathHashMode = ctx.state.getRadioSettings().pathHashMode;
+  // Firmware with path-hash modes but before v1.18 (ver codes 10-13; seen on
+  // v1.17.1) parses CMD_SEND_RAW_DATA's path_len as a byte count but sends the
+  // path with it read as an encoded path length (hash size in bits 7-6). The
+  // two agree only for 1-byte hashes, so with 2- or 3-byte hashes no path_len
+  // value sends the right path: refuse before writing.
+  if (verCode >= PATH_HASH_MODE_VER && verCode < ENCODED_RAW_PATH_LEN_VER && pathHashMode !== 1) {
+    throw new Error(
+      `sendRawData needs 1-byte path hashes on firmware ver code ${verCode} (before v1.18); ` +
+        `the radio uses ${pathHashMode}-byte hashes, which this firmware cannot send raw data over`,
+    );
+  }
+  const hashSize = verCode >= ENCODED_RAW_PATH_LEN_VER ? pathHashMode : undefined;
   await ctx.request(encodeSendRawData({ ...opts, hashSize }));
 }
 
