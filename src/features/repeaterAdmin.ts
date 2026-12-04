@@ -216,13 +216,18 @@ export function registerAdminHooks(ctx: FeatureContext): void {
 
 /** The radio tracks ONE outstanding mesh request: every login, binary, anon,
  *  status and path-discovery send calls clearPendingReqs() before arming its
- *  own slot, and a reply that doesn't match the current slot is dropped inside
- *  the radio (companion MyMesh.cpp onContactResponse). So once a newer such
- *  request is on the air, an older one's reply can never arrive. Call this
- *  when a slot-clearing request's RESP_SENT arrives, with a function that
- *  fails its awaiter: the previous holder is failed at once instead of
- *  waiting out its full reply timeout. Trace, DM / CLI and self telemetry
- *  don't touch the slot.
+ *  own slot. A reply that no longer matches the current slot is not dropped:
+ *  the firmware pushes it as an unmatched PUSH_BINARY_RESPONSE carrying the
+ *  4-byte tag from the reply ("app needs to match this to RESP_CODE_SENT.tag",
+ *  companion MyMesh.cpp onContactResponse). For binary, anon and status
+ *  requests that is the tag from their RESP_SENT, so they keep waiting on it
+ *  and claim the slot with a no-op `cancel`. A login reply starts with the
+ *  repeater's clock, not a tag, and path discovery is matched by key, so once
+ *  a newer request is on the air their reply can no longer be matched: they
+ *  pass a `cancel` that fails their awaiter, and the previous holder is failed
+ *  at once instead of waiting out its full reply timeout. Call this when a
+ *  slot-clearing request's RESP_SENT arrives. Trace, DM / CLI and self
+ *  telemetry don't touch the slot.
  *
  *  `cancel` must fail only ITS OWN request, and be a no-op once that request
  *  has settled: it can run long after (the next claim may come minutes
@@ -432,10 +437,11 @@ function sendTaggedReq(
       onSent: (sent) => {
         const tag = sent.expectedAckHex;
         // The radio now tracks this request, aborted or not, so it supersedes
-        // the previous holder either way.
-        claimMeshRequestSlot(ctx, (err) => {
-          if (!settled) ctx.admin.rejectTag(tag, err);
-        });
+        // the previous holder either way. This request's own reply stays
+        // matchable by tag when a newer request replaces it (the radio pushes
+        // it unmatched, with the tag), so it keeps waiting for the rest of its
+        // timeout instead of being cancelled.
+        claimMeshRequestSlot(ctx, () => {});
         // Aborted before the radio answered: the RESP_SENT is consumed and dropped.
         if (settled) return;
         tagHex = tag;

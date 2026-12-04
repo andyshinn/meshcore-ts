@@ -112,6 +112,28 @@ describe('tag-matched responses', () => {
     expect(radio).toHavePushed('BINARY_RESPONSE', (f) => text(Buffer.from(f.data)) === 'first');
   });
 
+  // Regression (#73). A newer binary request clears the radio's pending
+  // request, but the older one's reply still reaches the session as an
+  // unmatched PUSH_BINARY_RESPONSE carrying its RESP_SENT tag. The older
+  // request used to be failed as "superseded" when the newer RESP_SENT
+  // arrived; it now waits on its tag and gets its answer.
+  test('a binary request replaced by a newer one still gets its reply by tag', async ({ world, radio, transport }) => {
+    const { session, key, hill } = await loggedIn({ world, radio, transport });
+    scriptRequests(hill, REQ_TYPE.GET_OWNER_INFO, ['first', 'second'], [8_000, 0]);
+    const req = Buffer.from([REQ_TYPE.GET_OWNER_INFO]);
+
+    const a = track(session.sendBinaryRequest(key, req));
+    await settle(2_000);
+    const b = track(session.sendBinaryRequest(key, req));
+    await advanceUntil(() => a.settled && b.settled, {
+      what: 'both binary requests',
+      timeoutMs: ADMIN_REPLY_TIMEOUT_MS,
+    });
+    expect(a.error).toBeUndefined();
+    expect(text(a.value)).toBe('first');
+    expect(text(b.value)).toBe('second');
+  });
+
   test("a timed-out telemetry request's late response is not reported", async ({ world, radio, transport }) => {
     const { session, key, hill, events } = await loggedIn({ world, radio, transport });
     let n = 0;
