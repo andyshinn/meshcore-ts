@@ -122,13 +122,15 @@ export const deviceInfoFeature: Feature = {
     ctx.state.setDeviceCapabilities(caps);
     ctx.events.emit('deviceCapabilities', caps);
     // Sync the radio's client-repeat flag (firmware >= 9) and path-hash mode
-    // (>= 10) into RadioSettings. Older firmware omits the bytes; leave
-    // whatever the app has stored. The radio is the source of truth when it
-    // answers.
+    // into RadioSettings. Firmware >= 10 (companion v1.14.0+) echoes the
+    // path-hash mode as byte 81 of DEVICE_INFO. Older firmware has no
+    // path-hash-mode setting at all and only routes with 1-byte hashes, so a
+    // frame without the byte means mode 0 (1 byte/hop). A frame without the
+    // client_repeat byte leaves whatever the app has stored. The radio is the
+    // source of truth when it answers.
     const currentRadio = ctx.state.getRadioSettings();
-    const nextRadio = { ...currentRadio };
+    const nextRadio = { ...currentRadio, pathHashMode: pathHashModeToSize(parsed.pathHashMode ?? 0) };
     if (parsed.clientRepeat !== undefined) nextRadio.repeatMode = parsed.clientRepeat;
-    if (parsed.pathHashMode !== undefined) nextRadio.pathHashMode = pathHashModeToSize(parsed.pathHashMode);
     if (nextRadio.repeatMode !== currentRadio.repeatMode || nextRadio.pathHashMode !== currentRadio.pathHashMode) {
       ctx.state.setRadioSettings(nextRadio);
       ctx.events.emit('radioSettings', nextRadio);

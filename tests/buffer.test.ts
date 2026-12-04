@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { BufferReader, BufferWriter } from '../src/protocol/buffer';
+import { BufferReader, BufferWriter, truncateUtf8 } from '../src/protocol/buffer';
 
 describe('BufferWriter', () => {
   it('writes little-endian integers and bytes in order', () => {
@@ -22,6 +22,12 @@ describe('BufferWriter', () => {
     const buf = new BufferWriter().writeCString('abcd', 3).toBuffer();
     expect(buf.length).toBe(3);
     expect(buf[2]).toBe(0x00);
+  });
+
+  it('writeCString does not split a multi-byte character', () => {
+    // 'aé' is 61 c3 a9; a 3B field holds 2 bytes + NUL, so 'é' is dropped whole.
+    const buf = new BufferWriter().writeCString('aé', 3).toBuffer();
+    expect([...buf]).toEqual([0x61, 0x00, 0x00]);
   });
 
   it('writeString encodes utf8 text', () => {
@@ -60,5 +66,32 @@ describe('BufferReader', () => {
   it('readBytes throws a clear error on underrun', () => {
     const r = new BufferReader(Buffer.from([0x01, 0x02]));
     expect(() => r.readBytes(3)).toThrow(/only 2 remain/);
+  });
+});
+
+describe('truncateUtf8', () => {
+  it('returns the string unchanged when it fits', () => {
+    expect(truncateUtf8('hello', 31)).toBe('hello');
+    expect(truncateUtf8('é'.repeat(15), 30)).toBe('é'.repeat(15));
+  });
+
+  it('cuts at a byte limit on a character boundary', () => {
+    expect(truncateUtf8('abcdef', 3)).toBe('abc');
+    // 30 ASCII + 'é' (2B) = 32B: the 31B cut would split 'é', so drop it.
+    expect(truncateUtf8(`${'a'.repeat(30)}é`, 31)).toBe('a'.repeat(30));
+    // 4-byte emoji straddling the limit is dropped whole.
+    expect(truncateUtf8(`${'a'.repeat(29)}😀`, 31)).toBe('a'.repeat(29));
+    expect(truncateUtf8('😀😀', 0)).toBe('');
+    expect(truncateUtf8('abc', -1)).toBe('');
+  });
+
+  it('never yields a replacement character', () => {
+    const name = 'Ünïcödé 名前 😀 node name here';
+    for (let n = 0; n <= Buffer.byteLength(name); n++) {
+      const cut = truncateUtf8(name, n);
+      expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(n);
+      expect(cut).not.toContain('\uFFFD');
+      expect(name.startsWith(cut)).toBe(true);
+    }
   });
 });

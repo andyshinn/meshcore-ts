@@ -23,6 +23,21 @@ carry behaviour changes.
 
 ### Fixed
 
+- **Contact and channel names no longer split a multi-byte character.**
+  `encodeAddUpdateContact` and `encodeSetChannel` cut an overlong name to 31
+  UTF-8 bytes and back off to a character boundary, so the radio never stores
+  half a character and reports the name ending in U+FFFD. A channel name is now
+  capped at 31 bytes, matching the firmware's NUL-terminated `name[32]`. The
+  `truncateUtf8` helper behind this also backs `BufferWriter.writeCString`.
+  ([#71](https://github.com/andyshinn/meshcore-ts/issues/71))
+- **Firmware older than companion v1.14.0 gets 1-byte path hashes.** Firmware
+  before `FIRMWARE_VER_CODE` 10 has no path-hash-mode setting, routes with
+  1-byte hashes, and sends `DEVICE_INFO` without the `path_hash_mode` byte.
+  The session kept its 2-byte default against such radios, so
+  `setContactPath`, `sendRawData` and other path splitting and encoding
+  assumed 2-byte hops. A `DEVICE_INFO` without the byte now sets
+  `RadioSettings.pathHashMode` to `1` (and emits `radioSettings` when that
+  changes it). ([#74](https://github.com/andyshinn/meshcore-ts/issues/74))
 - **`Transports.Tcp` can reconnect.** After the device closed the connection,
   after `close()`, or after a refused or timed-out `connect()`, the transport
   kept its dead socket, so the next `connect()` rejected with "already
@@ -85,6 +100,13 @@ carry behaviour changes.
   timeout and resolve with that reply. A login or path discovery, whose reply
   can't be matched by tag, is still failed at once when a newer mesh request
   replaces it. ([#73](https://github.com/andyshinn/meshcore-ts/issues/73))
+- **`sendRawData` refuses multi-byte path hashes before v1.18.** Firmware
+  v1.17.1 (ver code 13) parses `CMD_SEND_RAW_DATA`'s `path_len` as a byte
+  count but sends the path with it read as an encoded path length, so with 2-
+  or 3-byte path hashes no `path_len` sends the right path. On firmware that
+  reports a path-hash mode (ver code 10+) but is older than v1.18,
+  `sendRawData` now throws before writing when `pathHashMode` is not 1.
+  1-byte hashes are unaffected.
 - **A status request's own reply is reported when it arrives by tag.** The
   firmware matches a status reply to the pending status request by the
   repeater's key alone. When an older request's late reply takes that match,

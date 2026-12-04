@@ -34,6 +34,16 @@ describe('channels: encodeSetChannel', () => {
     expect(out.subarray(34, 50).toString('hex')).toBe('ab'.repeat(16));
   });
 
+  it('cuts an overlong name to 31 bytes on a character boundary', () => {
+    const out = encodeSetChannel(0, `${'a'.repeat(30)}é`, 'ab'.repeat(16));
+    expect(out.length).toBe(50);
+    const nameRegion = out.subarray(2, 34);
+    expect(nameRegion.subarray(0, nameRegion.indexOf(0)).toString('utf8')).toBe('a'.repeat(30));
+    expect(out[32]).toBe(0);
+    expect(out[33]).toBe(0);
+    expect(out.subarray(34, 50).toString('hex')).toBe('ab'.repeat(16));
+  });
+
   it('rejects a secret that is not 16 bytes', () => {
     expect(() => encodeSetChannel(0, 'x', 'abcd')).toThrow(/16 bytes/);
   });
