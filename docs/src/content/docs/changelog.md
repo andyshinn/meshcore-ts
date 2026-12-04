@@ -7,7 +7,13 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
-## Unreleased
+## 0.11.0
+
+_Fixes from running the session against a mock radio that answers like
+firmware: late and lost replies no longer land on the wrong command, a dropped
+link cancels the handshake, `Transports.Tcp` can reconnect, and session state
+follows the radio in more places. A few fixes change types or how calls
+reject; see **For consumers**._
 
 ### Changed
 
@@ -280,6 +286,40 @@ carry behaviour changes.
   the firmware version knows the commands: a build can still compile either
   out, and then `exportPrivateKey` / `importPrivateKey` reject with
   `FeatureDisabledError`, as before.
+
+### For consumers
+
+- **Catch more than `ProtocolError`.** Commands answered `RESP_OK` /
+  `RESP_ERR` (`setDeviceTime`, `setTuningParams`, `setDevicePin`,
+  `shareContact`, `importContact`, `setFloodScopeKey`, `signData`, the raw-data
+  sends) now reject `Errors.ProtocolTimeoutError` on a timeout and a plain
+  `Error` when the link drops. `ProtocolError` means the radio refused.
+- **`OnAirPayload`'s `path` variant changed shape.** It is now
+  `{ kind: 'path'; destHash; srcHash; macHex; cipherLen }`. Code that read
+  `pathLen`, `hashSize`, `pathHashesHex`, `extraType` or `extraHex` from it
+  was reading garbage and should drop those reads.
+- **`sendRawData` and `sendChannelData` can throw before writing.**
+  `sendChannelData` throws above 165 bytes. `sendRawData` throws on v1.18+
+  when `pathHex` is not a whole number of hops of the radio's `pathHashMode`
+  (or is over 64 bytes), and on firmware from ver code 10 up to v1.18 when
+  `pathHashMode` is not 1.
+- **Names are cut to 31 bytes on a character boundary.** `setAdvertName`,
+  contact names and channel names may come back up to 3 bytes shorter than
+  before when the cut falls inside a multi-byte character.
+- **More events during the handshake.** It now sends
+  `CMD_GET_AUTOADD_CONFIG`, so `autoAddConfig` is emitted on every connect, and
+  `radioSettings` can be emitted when `DEVICE_INFO` changes `repeatMode` or
+  `pathHashMode`. `setRadioParams` can emit `radioSettings` and still return
+  `false` (modulation applied, TX power refused).
+- **`Transports.Tcp` state after a failure.** A closed socket always leaves the
+  transport `idle`, and `close()` while dialing rejects the pending
+  `connect()` at once. To reconnect, call `connect()` again on the same
+  transport.
+- **Requests replaced by a newer one may now resolve.** `sendBinaryRequest`,
+  `sendAnonReq` and the helpers built on them no longer reject with
+  "superseded" when a newer mesh request is sent; they wait out their own
+  timeout and resolve if the reply arrives. `repeaterStatus` can fire twice
+  for two overlapping status requests.
 
 ## 0.10.1
 
