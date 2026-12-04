@@ -47,7 +47,7 @@ import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite,
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
-import { nextReplySeq } from './replyOrder';
+import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -62,9 +62,7 @@ export type RepeaterReachMode = 'direct' | 'flood' | 'path';
 // send in line. The directMessages feature owns RESP_SENT and hands it here
 // when our head is older than its own (see replyOrder.ts). The session hands
 // us a RESP_ERR the same way, via failOldestAdminSend.
-interface PendingAdminSent {
-  /** Write-order stamp (replyOrder.ts). */
-  seq: number;
+interface PendingAdminSent extends SentWaiter {
   /** What was sent, for error text ("binary request", "login", ...). */
   label: string;
   /** RESP_SENT arrived for this send. */
@@ -73,14 +71,10 @@ interface PendingAdminSent {
    *  RESP_SENT timeout or teardown. */
   fail: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
-  /** The RESP_SENT wait timed out. The slot holds its place in the queue so
-   *  the late RESP_SENT / RESP_ERR is dropped here instead of being credited
-   *  to the next send (see retireAdminSent). */
-  tombstone?: boolean;
-  /** A tombstone ahead of this send dropped a reply that would otherwise have
-   *  been this send's. If it times out, that reply may have been its own (the
-   *  tombstone's was lost), so it leaves no tombstone behind. */
-  replyMaybeTaken?: boolean;
+  // `tombstone`: the RESP_SENT wait timed out, and the slot holds its place so
+  // the late RESP_SENT / RESP_ERR is dropped here instead of being credited to
+  // the next send (see retireAdminSent). `replyMaybeTaken`: a tombstone ahead
+  // dropped a reply that may have been this send's, so it leaves no tombstone.
 }
 
 // How long a send whose RESP_SENT timed out keeps its slot as a tombstone. The
@@ -185,6 +179,7 @@ export function registerAdminHooks(ctx: FeatureContext): void {
   directMessages.setAdminHooks(ctx, {
     sentHeadSeq: () => adminSentHeadSeq(ctx),
     onSent: (sent) => takeAdminSent(ctx)?.onSent(sent),
+    sentWaiters: () => ctx.rt.adminCorr.adminSentQueue,
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
       const now = Date.now();
@@ -266,8 +261,9 @@ export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | und
 
 /** Remove the oldest admin slot for the RESP_SENT / RESP_ERR in hand and
  *  return it. A tombstone drops the reply instead (returns undefined); the
- *  next live send would have received it otherwise, so that send is marked
- *  `replyMaybeTaken`. */
+ *  next live waiter in write order would have received it otherwise, so that
+ *  waiter is marked `replyMaybeTaken`. DM sends answer with RESP_SENT too, so
+ *  that waiter may be a DM slot rather than the next admin send. */
 function takeAdminSent(ctx: FeatureContext): PendingAdminSent | undefined {
   const queue = ctx.rt.adminCorr.adminSentQueue;
   const head = queue.shift();
@@ -275,8 +271,7 @@ function takeAdminSent(ctx: FeatureContext): PendingAdminSent | undefined {
   clearTimeout(head.timer);
   if (!head.tombstone) return head;
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
-  const next = queue.find((e) => !e.replyMaybeTaken);
-  if (next && !next.tombstone) next.replyMaybeTaken = true;
+  markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
   return undefined;
 }
 

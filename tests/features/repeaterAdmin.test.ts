@@ -354,6 +354,70 @@ describe('repeaterAdmin: admin RESP_SENT tombstones', () => {
     await expect(c.then((r) => r.toString('hex'))).resolves.toBe('01');
   });
 
+  // DM sends answer with RESP_SENT too, and share the admin queue's write
+  // order (#76).
+  it("a lost reply's tombstone marks the DM send whose reply it took, and the queues recover", async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    // The status request's RESP_SENT was lost, so its tombstone takes the DM's.
+    enqueueDmSend(ctx, 'm1');
+    directMessagesFeature.handle(0x06, sentTag('11111111'), ctx);
+    expect(ctx.rt.dm.dmSendQueue).toMatchObject([{ id: 'm1', replyMaybeTaken: true }]);
+
+    // The DM's slot times out and, its reply maybe taken, leaves no tombstone;
+    // the admin tombstone has expired too. A later send gets its own reply.
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(ctx.rt.dm.dmSendQueue).toEqual([]);
+    expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
+    const b = sendBinaryReq(ctx, `c:${PK}`, req);
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('22222222', Buffer.from([0x02])), ctx);
+    await expect(b.then((r) => r.toString('hex'))).resolves.toBe('02');
+  });
+
+  it('marks the next waiter in write order, not the next admin send behind a DM', async () => {
+    const { ctx } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    enqueueDmSend(ctx, 'm1');
+    const b = sendBinaryReq(ctx, `c:${PK}`, req).catch((err: Error) => err);
+    directMessagesFeature.handle(0x06, sentTag('11111111'), ctx); // dropped by the tombstone
+    expect(ctx.rt.dm.dmSendQueue[0].replyMaybeTaken).toBe(true);
+    expect(ctx.rt.adminCorr.adminSentQueue.at(-1)?.replyMaybeTaken).toBeUndefined();
+    resetAdmin(ctx, 'cleanup');
+    resetDmState(ctx, 'cleanup');
+    await b;
+  });
+
+  it("a DM send's tombstone drops its late RESP_SENT before an admin send's", async () => {
+    const { ctx } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    const b = sendBinaryReq(ctx, `c:${PK}`, req);
+    directMessagesFeature.handle(0x06, sentTag('11111111'), ctx); // the DM's late RESP_SENT
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx); // B's own
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('22222222', Buffer.from([0x03])), ctx);
+    await expect(b.then((r) => r.toString('hex'))).resolves.toBe('03');
+  });
+
+  it('a DM tombstone of a lost reply marks the admin send whose reply it took', async () => {
+    const { ctx } = setup();
+    enqueueDmSend(ctx, 'm1');
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+
+    // The DM's RESP_SENT was lost, so its tombstone takes B's and B times out.
+    const b = sendBinaryReq(ctx, `c:${PK}`, req).catch((err: Error) => err);
+    directMessagesFeature.handle(0x06, sentTag('22222222'), ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await b).toMatchObject({ message: expect.stringMatching(/RESP_SENT timed out/) });
+    // B's reply may have been the one taken, so B leaves no tombstone.
+    expect(ctx.rt.adminCorr.adminSentQueue).toEqual([]);
+  });
+
   it('removes tombstones on reset', async () => {
     const { ctx } = setup();
     await sendStatusReq(ctx, `c:${PK}`);

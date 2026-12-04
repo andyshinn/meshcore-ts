@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto';
 import type { DmObservation } from '../model/meshObservations';
 import { firstReceptionMeta, routingFromPathLen } from '../model/messageMeta';
 import { buildPath } from '../model/paths';
+import { ADMIN_SENT_TIMEOUT_MS } from '../model/timeouts';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
-import { nextReplySeq } from './replyOrder';
+import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
 
 // After RESP_SENT lands we hold the expected_ack hash → message id mapping
 // until a PUSH_SEND_CONFIRMED arrives (or until ACK_RETENTION_MS).
@@ -21,6 +22,13 @@ const PER_ATTEMPT_TIMEOUT_MS = 30_000;
 // Upper bound on waiting for a contact refresh that is already scheduled when a
 // flood attempt is ACKed: the 50ms debounce plus GET_CONTACT_BY_KEY's 5s timeout.
 const PATH_REFRESH_WAIT_MS = 5_500;
+// The radio answers a DM send with RESP_SENT or RESP_ERR at once, as it does an
+// admin send, so a DM slot waits as long as an admin slot does. One with no
+// answer by then is retired as a tombstone for DM_SENT_TOMBSTONE_MS (the admin
+// queue's scheme), so a late answer is dropped instead of being credited to
+// the send behind it, and a lost one doesn't leave the queue off by one.
+const DM_SENT_TIMEOUT_MS = ADMIN_SENT_TIMEOUT_MS;
+const DM_SENT_TOMBSTONE_MS = 5_000;
 
 // ---- Per-session feature state -----------------------------------------
 
@@ -37,6 +45,9 @@ export interface DmAdminHooks {
   /** Hand a RESP_SENT to the oldest admin send. Called only when
    *  `sentHeadSeq` reported an admin head older than the DM head. */
   onSent?: (sent: SentAck) => void;
+  /** The admin RESP_SENT queue, oldest first, so a DM tombstone that drops a
+   *  reply can mark the next waiter in write order across both queues. */
+  sentWaiters?: () => readonly SentWaiter[];
   /** Offer a CLI reply to the pending CLI awaiter. `true`: an awaiter took
    *  it. `false`: nothing matched. `'stale'`: it is taken to be the late reply
    *  of an abandoned command, and was kept from the pending awaiter (if any).
@@ -46,9 +57,10 @@ export interface DmAdminHooks {
 
 /** One outbound DM (or CLI send) waiting for its RESP_SENT. `seq` is its
  *  write-order stamp (replyOrder.ts). */
-export interface DmSendSlot {
+export interface DmSendSlot extends SentWaiter {
   id: string;
-  seq: number;
+  /** RESP_SENT wait, then (once a tombstone) the tombstone's expiry. */
+  timer: ReturnType<typeof setTimeout>;
 }
 
 /** A CLI send's identity on the DM send FIFO. */
@@ -279,7 +291,53 @@ export function enqueueCliSend(ctx: FeatureContext, id: string, meta: CliSendMet
 /** Push a send onto the DM send FIFO, stamped with its write order. Call it in
  *  the same synchronous turn as the writeFrame() it stands for. */
 export function enqueueDmSend(ctx: FeatureContext, id: string): void {
-  ctx.rt.dm.dmSendQueue.push({ id, seq: nextReplySeq(ctx) });
+  const slot: DmSendSlot = {
+    id,
+    seq: nextReplySeq(ctx),
+    timer: setTimeout(() => retireDmSend(ctx, slot), DM_SENT_TIMEOUT_MS),
+  };
+  ctx.rt.dm.dmSendQueue.push(slot);
+}
+
+/** A DM slot's RESP_SENT wait timed out. As for an admin send (see
+ *  repeaterAdmin's retireAdminSent), the answer is most likely late, so the
+ *  slot stays as a tombstone that drops it, and expires after
+ *  DM_SENT_TOMBSTONE_MS in case it was lost. A slot marked `replyMaybeTaken`
+ *  is removed outright: its answer may already have gone to a tombstone. The
+ *  send's own state is left alone; sendDmTextWithRetry's per-attempt wait
+ *  decides what happens to it. */
+function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
+  ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
+  // A CLI send's id is unique to this slot, and no reply will reach it now
+  // (a tombstone drops it), so free its tag here or it is never freed.
+  ctx.rt.dm.cliSends.delete(slot.id);
+  if (slot.replyMaybeTaken) {
+    removeDmSlot(ctx, slot);
+    return;
+  }
+  slot.tombstone = true;
+  slot.timer = setTimeout(() => removeDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
+}
+
+function removeDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
+  const queue = ctx.rt.dm.dmSendQueue;
+  const i = queue.indexOf(slot);
+  if (i !== -1) queue.splice(i, 1);
+  clearTimeout(slot.timer);
+}
+
+/** Remove the oldest DM slot for the RESP_SENT / RESP_ERR in hand and return
+ *  it. A tombstone drops the reply instead (returns undefined) and marks the
+ *  next waiter in write order, on either RESP_SENT queue, `replyMaybeTaken`. */
+function takeDmSend(ctx: FeatureContext): DmSendSlot | undefined {
+  const queue = ctx.rt.dm.dmSendQueue;
+  const head = queue.shift();
+  if (!head) return undefined;
+  clearTimeout(head.timer);
+  if (!head.tombstone) return head;
+  ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: send id=${head.id} already timed out`);
+  markNextReplyMaybeTaken(queue, ctx.rt.dm.adminHooks.sentWaiters?.() ?? []);
+  return undefined;
 }
 
 /** Write-order stamp of the oldest DM send still waiting for RESP_SENT. */
@@ -290,8 +348,15 @@ export function dmSendHeadSeq(ctx: FeatureContext): number | undefined {
 /** Remove an id from the DM send FIFO (on write failure), dropping its CLI tag
  *  if it had one. */
 export function dequeueDmSend(ctx: FeatureContext, id: string): void {
-  const i = ctx.rt.dm.dmSendQueue.findIndex((slot) => slot.id === id);
-  if (i !== -1) ctx.rt.dm.dmSendQueue.splice(i, 1);
+  // The newest slot with this id is the write that failed: a retry reuses the
+  // message id, and an earlier attempt's tombstone may still be queued.
+  const queue = ctx.rt.dm.dmSendQueue;
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    if (queue[i].id === id && !queue[i].tombstone) {
+      removeDmSlot(ctx, queue[i]);
+      break;
+    }
+  }
   ctx.rt.dm.cliSends.delete(id);
 }
 
@@ -508,7 +573,7 @@ function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, rea
 
 /** Fail the oldest in-flight send (a RESP_ERR the DM queue owns, or disconnect). */
 export function failOldestDmSend(ctx: FeatureContext, reason: string): void {
-  const messageId = ctx.rt.dm.dmSendQueue.shift()?.id;
+  const messageId = takeDmSend(ctx)?.id;
   if (!messageId) return;
   emitSendState(ctx, messageId, 'failed', reason);
   ctx.log.warn(`send failed id=${messageId}: ${reason}`);
@@ -516,7 +581,14 @@ export function failOldestDmSend(ctx: FeatureContext, reason: string): void {
 
 /** Tear down the DM send/ack state on disconnect so callers don't hang. */
 export function resetDmState(ctx: FeatureContext, reason: string): void {
-  while (ctx.rt.dm.dmSendQueue.length > 0) failOldestDmSend(ctx, reason);
+  const queue = ctx.rt.dm.dmSendQueue;
+  while (queue.length > 0) {
+    const slot = queue.shift() as DmSendSlot;
+    clearTimeout(slot.timer);
+    if (slot.tombstone) continue;
+    emitSendState(ctx, slot.id, 'failed', reason);
+    ctx.log.warn(`send failed id=${slot.id}: ${reason}`);
+  }
   for (const entry of ctx.rt.dm.pendingDmAcks.values()) clearTimeout(entry.timer);
   ctx.rt.dm.pendingDmAcks.clear();
   ctx.rt.dm.cliSends.clear();
@@ -681,9 +753,10 @@ function handleSent(frame: Buffer, ctx: FeatureContext): void {
     hooks.onSent?.(sent);
     return;
   }
-  const messageId = ctx.rt.dm.dmSendQueue.shift()?.id;
+  const messageId = takeDmSend(ctx)?.id;
   if (!messageId) {
-    // RESP_SENT for a non-DM (e.g. channel send echo) — no state machine.
+    // RESP_SENT for a non-DM (e.g. channel send echo) — no state machine — or
+    // the late reply of a timed-out send, dropped by its tombstone.
     return;
   }
   // Read the CLI tag before emitting: emitSendState may free the entry, and it
