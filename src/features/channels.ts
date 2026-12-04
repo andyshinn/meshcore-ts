@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { Channel } from '../model/types';
+import { truncateUtf8 } from '../protocol/buffer';
 import { CMD, RESP } from '../protocol/codes';
 import type { Feature, FeatureContext } from './feature';
 
@@ -30,8 +31,10 @@ export function encodeSetChannel(idx: number, name: string, secretHex: string): 
   const out = Buffer.alloc(2 + 32 + 16);
   out[0] = CMD.SET_CHANNEL;
   out[1] = idx & 0xff;
-  const nameBuf = Buffer.from(name, 'utf8');
-  nameBuf.copy(out, 2, 0, Math.min(nameBuf.length, 32));
+  // Firmware copies the name into `char name[32]` with StrHelper::strncpy,
+  // which keeps at most 31 bytes plus the NUL. Cut client-side on a character
+  // boundary so the radio never stores half a multi-byte character.
+  Buffer.from(truncateUtf8(name, 31), 'utf8').copy(out, 2);
   const secret = Buffer.from(secretHex, 'hex');
   if (secret.length !== 16) {
     throw new Error(`channel secret must be 16 bytes, got ${secret.length}`);

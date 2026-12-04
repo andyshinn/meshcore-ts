@@ -10,6 +10,7 @@ import {
 import type { ContactRecord, ContactSource } from '../model/contactTypes';
 import type { DiscoveredRow } from '../model/state/discoveredStore';
 import type { Contact, PathHashSize } from '../model/types';
+import { truncateUtf8 } from '../protocol/buffer';
 import { ADV_TYPE, CMD, ERR_CODE, PUSH, RESP } from '../protocol/codes';
 import { parsePublicKey } from '../protocol/pubkey';
 import type { Feature, FeatureContext } from './feature';
@@ -84,7 +85,9 @@ export function encodeAddUpdateContact(input: UpdateContactInput): Buffer {
   if (hopCount > 0x3f) {
     throw new Error(`out_path is ${hopCount} hops, max 63`);
   }
-  const name = Buffer.from(input.name, 'utf8').subarray(0, 31);
+  // name[32] in the firmware record: at most 31 bytes plus the NUL, cut on a
+  // character boundary so the radio never stores half a character.
+  const name = Buffer.from(truncateUtf8(input.name, 31), 'utf8');
 
   const hasGps = input.gpsLat !== undefined && input.gpsLon !== undefined;
   const hasLastmod = hasGps && input.lastAdvertUnix !== undefined;

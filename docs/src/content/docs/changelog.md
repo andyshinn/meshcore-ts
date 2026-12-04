@@ -23,6 +23,13 @@ carry behaviour changes.
 
 ### Fixed
 
+- **Contact and channel names no longer split a multi-byte character.**
+  `encodeAddUpdateContact` and `encodeSetChannel` cut an overlong name to 31
+  UTF-8 bytes and back off to a character boundary, so the radio never stores
+  half a character and reports the name ending in U+FFFD. A channel name is now
+  capped at 31 bytes, matching the firmware's NUL-terminated `name[32]`. The
+  `truncateUtf8` helper behind this also backs `BufferWriter.writeCString`.
+  ([#71](https://github.com/andyshinn/meshcore-ts/issues/71))
 - **Firmware older than companion v1.14.0 gets 1-byte path hashes.** Firmware
   before `FIRMWARE_VER_CODE` 10 has no path-hash-mode setting, routes with
   1-byte hashes, and sends `DEVICE_INFO` without the `path_hash_mode` byte.
