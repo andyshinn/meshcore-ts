@@ -15,10 +15,10 @@ import {
 
 describe('TCP connection faults', () => {
   // `refuse`: the listener accepts and destroys the socket at once. The dial
-  // itself succeeds, so the transport reports connected, then drops: 'error'
-  // when the session's first write meets the reset (what happens in practice,
-  // since the session writes DEVICE_QUERY on the connect edge), 'idle' when
-  // the close wins the race. Either way no handshake gets through.
+  // itself succeeds, so the transport reports connected, then drops. The
+  // session's first write may meet the reset and report 'error' first (TCP
+  // timing decides), but every socket ends in 'close', which leaves the
+  // transport idle either way. No handshake gets through.
   test('a refused connection drops back to idle without a handshake', TCP_TEST, async ({ radio }) => {
     const server = await listenTcp(radio, { refuse: true });
     const transport = tcpTransport(server);
@@ -28,14 +28,13 @@ describe('TCP connection faults', () => {
     onTestFinished(() => session.stop());
 
     await transport.connect().catch(() => undefined);
-    await waitUntil(() => transport.getState() !== 'connecting' && transport.getState() !== 'connected', {
+    await waitUntil(() => transport.getState() === 'idle', {
       what: 'the refused socket to close',
       describe: () => `transport ${transport.getState()}`,
     });
 
-    expect(['idle', 'error']).toContain(transport.getState());
     expect(states.slice(0, 2)).toEqual(['connecting', 'connected']);
-    expect(states.at(-1)).toBe(transport.getState());
+    expect(states.at(-1)).toBe('idle');
     expect(session.getSyncProgress().phase).toBe('idle');
     expect(server.connections).toEqual([]);
     expect(radio.isConnected()).toBe(false);
@@ -46,7 +45,7 @@ describe('TCP connection faults', () => {
     const server = await listenTcp(radio, { refuse: true });
     const refused = tcpTransport(server);
     await refused.connect().catch(() => undefined);
-    await waitUntil(() => refused.getState() === 'idle' || refused.getState() === 'error', {
+    await waitUntil(() => refused.getState() === 'idle', {
       what: 'the refused socket to close',
     });
 
