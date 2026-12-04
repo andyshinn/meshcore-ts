@@ -301,7 +301,7 @@ reject; see **For consumers**._
 - **`sendRawData` and `sendChannelData` can throw before writing.**
   `sendChannelData` throws above 165 bytes. `sendRawData` throws on v1.18+
   when `pathHex` is not a whole number of hops of the radio's `pathHashMode`
-  (or is over 64 bytes), and on firmware from ver code 10 up to v1.18 when
+  (or is over 64 bytes), and on firmware ver codes 10–13 (before v1.18) when
   `pathHashMode` is not 1.
 - **Names are cut to 31 bytes on a character boundary.** `setAdvertName`,
   contact names and channel names may come back up to 3 bytes shorter than
@@ -320,6 +320,18 @@ reject; see **For consumers**._
   "superseded" when a newer mesh request is sent; they wait out their own
   timeout and resolve if the reply arrives. `repeaterStatus` can fire twice
   for two overlapping status requests.
+- **Channel messages now carry `meta.hops` / `meta.direct`.** Code that took
+  those fields to mean "this is a DM" should check the message's `key` instead.
+- **Placeholder-sender DMs move to the real contact.** Once a sender filed
+  under `c:<6-byte-prefix>` becomes a known contact, its messages are re-keyed
+  to `c:<fullPubKey>`, with a `messageUpserted` per moved row and `messages`
+  for both keys. Views keyed on the placeholder will see it empty out.
+- **`DeviceCapabilities.identityKeyIO` is now `true` on real firmware.** UI
+  gated on it (private-key export / import) will start showing; keep handling
+  `FeatureDisabledError` for builds that compile the commands out.
+- **`sendDmTextWithRetry` can resolve later after a flood.** When the flood
+  teaches a route it waits for the contact refresh (up to about 5.5 s) so
+  `pathLearned` is emitted before it resolves.
 
 ## 0.10.1
 
