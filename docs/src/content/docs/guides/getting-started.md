@@ -42,7 +42,8 @@ session.events.on('syncProgress', (p) => console.log(p.phase, p.contacts));
 session.start();
 
 // When your transport connects, the session runs the handshake automatically:
-//   DEVICE_QUERY → APP_START → GET_CONTACTS → channel enumeration →
+//   DEVICE_QUERY → APP_START → GET_AUTOADD_CONFIG → GET_CONTACTS →
+//   channel enumeration → battery →
 //   clock sync (pushes host time if the radio is behind, or if GET_DEVICE_TIME
 //   gets no answer or RESP_ERR) → drain.
 transport.setState('connected');

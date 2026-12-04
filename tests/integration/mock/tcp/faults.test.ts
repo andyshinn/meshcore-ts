@@ -110,13 +110,11 @@ describe('TCP connection faults', () => {
   // calls `transport.connect()` again and the session re-runs its handshake
   // on the idle → connected edge. Firmware's WiFi interface takes a new
   // client at any time (upstream main src/helpers/wifi/SerialWifiInterface.cpp:56-65,
-  // `server.available()` switches the active connection to the new client). TcpTransport keeps the dead socket after a remote close,
-  // so connect() rejects with "already connected" (src/transports/tcpTransport.ts,
-  // `if (this.socket)` in connect(); neither the 'close' handler nor close()
-  // clears it). It also keeps its de-framer, so a partial frame at the drop
-  // would be spliced into the next connection's first bytes. Flips when
-  // TcpTransport can reconnect.
-  test.fails('the same transport reconnects and the session re-syncs', TCP_TEST, async ({ radio }) => {
+  // `server.available()` switches the active connection to the new client).
+  // TcpTransport lets go of the dead socket on 'close', so connect() dials a
+  // new one. (The de-framer reset at a drop is covered by the unit tests: the
+  // mock radio cannot cut a frame in half.)
+  test('the same transport reconnects and the session re-syncs', TCP_TEST, async ({ radio }) => {
     const server = await listenTcp(radio);
     const { session, transport } = await connectTcp(radio, server);
 

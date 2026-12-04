@@ -9,17 +9,16 @@ describe('decodeOnAirPacket — ack + path', () => {
     expect(pkt.payload).toEqual({ kind: 'ack', checksumHex: 'bb40ba70' });
   });
 
-  it('decodes a PATH payload into its own path hashes + extra type/data', () => {
-    // header 0x21 → FLOOD/PATH; path_len 0x05 (path f464c77e41); payload follows.
+  it('decodes a PATH payload as a peer datagram: dest/src hash, MAC, then ciphertext', () => {
+    // header 0x21 → FLOOD/PATH; path_len 0x05 (path f464c77e41); payload
+    // [dest 12][src 79][MAC 399e][16B ciphertext].
     const pkt = decodeOnAirPacket('2105f464c77e411279399efe1942b8a3ffa10f54d9c602ff2c8cf4');
     expect(pkt.payloadTypeName).toBe('PATH');
-    expect(pkt.payload).toEqual({
-      kind: 'path',
-      pathLen: 18,
-      hashSize: 1,
-      pathHashesHex: '79399efe1942b8a3ffa10f54d9c602ff2c8c',
-      extraType: 244,
-      extraHex: '',
-    });
+    expect(pkt.payload).toEqual({ kind: 'path', destHash: '12', srcHash: '79', macHex: '399e', cipherLen: 16 });
+  });
+
+  it('falls back to raw for a PATH payload shorter than its 4-byte header', () => {
+    const pkt = decodeOnAirPacket('2100127939');
+    expect(pkt.payload).toEqual({ kind: 'raw', payloadType: 0x08, payloadHex: '127939' });
   });
 });

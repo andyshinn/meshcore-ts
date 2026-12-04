@@ -202,6 +202,85 @@ describe('MeshCoreSession command surface', () => {
     });
   });
 
+  describe('setRadioParams', () => {
+    const params = {
+      frequencyHz: 869_495_000,
+      bandwidthHz: 250_000,
+      spreadingFactor: 11,
+      codingRate: 5,
+      txPowerDbm: 14,
+      repeatMode: false,
+    };
+    // RESP_ERR [0x01][ERR_CODE_ILLEGAL_ARG].
+    const RESP_ERR_ILLEGAL_ARG = Uint8Array.from([0x01, 0x06]);
+    /** Has a frame with this command byte been written yet? */
+    const sentCmd = (cmd: number): boolean => transport.sent.some((f) => f[0] === cmd);
+
+    it('applies modulation and TX power once both frames are acked', async () => {
+      const seen: unknown[] = [];
+      session.events.on('radioSettings', (s) => seen.push(s));
+
+      const promise = session.setRadioParams(params);
+      await vi.waitFor(() => expect(sentCmd(0x0b)).toBe(true)); // CMD_SET_RADIO_PARAMS
+      transport.receive(RESP_OK);
+      await vi.waitFor(() => expect(sentCmd(0x0c)).toBe(true)); // CMD_SET_RADIO_TX_POWER
+      transport.receive(RESP_OK);
+
+      await expect(promise).resolves.toBe(true);
+      expect(session.state.getRadioSettings()).toMatchObject(params);
+      expect(seen).toEqual([session.state.getRadioSettings()]);
+    });
+
+    it('keeps the acked modulation when the TX power is refused', async () => {
+      const before = session.state.getRadioSettings();
+      const seen: unknown[] = [];
+      session.events.on('radioSettings', (s) => seen.push(s));
+
+      const promise = session.setRadioParams(params);
+      await vi.waitFor(() => expect(sentCmd(0x0b)).toBe(true));
+      transport.receive(RESP_OK); // the radio is now on the new modulation
+      await vi.waitFor(() => expect(sentCmd(0x0c)).toBe(true));
+      transport.receive(RESP_ERR_ILLEGAL_ARG);
+
+      await expect(promise).resolves.toBe(false);
+      const { txPowerDbm, ...modulation } = params;
+      expect(session.state.getRadioSettings()).toMatchObject({ ...modulation, txPowerDbm: before.txPowerDbm });
+      expect(seen).toEqual([session.state.getRadioSettings()]);
+    });
+
+    it('changes nothing when the modulation is refused', async () => {
+      const before = session.state.getRadioSettings();
+      const seen: unknown[] = [];
+      session.events.on('radioSettings', (s) => seen.push(s));
+
+      const promise = session.setRadioParams(params);
+      await vi.waitFor(() => expect(sentCmd(0x0b)).toBe(true));
+      transport.receive(RESP_ERR_ILLEGAL_ARG);
+
+      await expect(promise).resolves.toBe(false);
+      expect(sentCmd(0x0c)).toBe(false);
+      expect(session.state.getRadioSettings()).toEqual(before);
+      expect(seen).toEqual([]);
+    });
+  });
+
+  describe('setAdvertName', () => {
+    it('stores the name cut the way the radio stores it', async () => {
+      session.state.setOwner({ name: 'Node', publicKeyHex: 'ab'.repeat(32), publicKeyShort: 'abab' });
+      const long = `${'a'.repeat(29)}€ tail`; // the euro sign straddles byte 31
+
+      const promise = session.setAdvertName(long);
+      await vi.waitFor(() => expect(transport.sent.some((f) => f[0] === 0x08)).toBe(true));
+      const frame = Buffer.from(transport.sent.find((f) => f[0] === 0x08) as Uint8Array);
+      expect(frame.subarray(1).toString('utf8')).toBe('a'.repeat(29));
+      transport.receive(RESP_OK);
+
+      await expect(promise).resolves.toBe(true);
+      expect(session.state.getDeviceIdentity().name).toBe('a'.repeat(29));
+      expect(session.state.getOwner()?.name).toBe('a'.repeat(29));
+    });
+  });
+
   describe('setChannel', () => {
     it('resolves true once the radio acks the write with RESP_OK', async () => {
       const promise = session.setChannel(5, 'Outbound', channel.secretHex as string);

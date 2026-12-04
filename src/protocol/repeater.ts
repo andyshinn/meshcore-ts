@@ -563,8 +563,9 @@ const STATUS_FIELDS: StatDescriptor[] = [
 
 // Decode as much of the status blob as the payload actually carries. Truncated
 // and legacy (pre-v1.12.0) frames are prefixes of the same struct, so stopping at
-// the first field that doesn't fit yields every field that is present.
-function decodeStatusFields(b: Buffer): StatusField[] {
+// the first field that doesn't fit yields every field that is present. `b` is
+// the status blob alone (a PUSH_STATUS_RESPONSE payload past its 6-byte prefix).
+export function decodeStatusFields(b: Buffer): StatusField[] {
   const fields: StatusField[] = [];
   for (const f of STATUS_FIELDS) {
     if (b.length < f.offset + f.size) break;
@@ -835,12 +836,16 @@ export interface AvgMinMaxResult {
 
 // `body` is the PUSH_BINARY_RESPONSE payload (tag already stripped):
 //   [now u32 LE] then N × [channel u8][lpp_type u8][min][max][avg].
+// The firmware hands the decrypted reply over still zero-padded to the cipher
+// block (Utils::MACThenDecrypt), and the reply carries no entry count, so an
+// all-zero tail is padding, not channel-0 "Digital input" entries.
 export function parseAvgMinMax(body: Buffer): AvgMinMaxResult | null {
   if (body.length < 4) return null;
   const nowUnix = body.readUInt32LE(0);
   const series: AvgMinMaxSeries[] = [];
   let i = 4;
   while (i + 2 <= body.length) {
+    if (isZeroPadding(body, i)) break;
     const channel = body[i];
     const lppType = body[i + 1];
     const size = avgMinMaxSize(lppType); // unknown types default to 1 (firmware fallback)

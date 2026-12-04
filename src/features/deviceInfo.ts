@@ -84,7 +84,8 @@ export function decodeDeviceInfo(frame: Buffer): DeviceInfoFrame | null {
 }
 
 // RESP/PUSH handler: fold firmware version + capacity counts into device info,
-// derive capability flags, and sync the radio's path-hash mode into RadioSettings.
+// derive capability flags, and sync the radio's client-repeat flag and path-hash
+// mode into RadioSettings.
 export const deviceInfoFeature: Feature = {
   handles: [RESP.DEVICE_INFO],
   handle: (_code, frame, ctx) => {
@@ -106,28 +107,33 @@ export const deviceInfoFeature: Feature = {
     };
     ctx.state.setDeviceInfo(next);
     ctx.events.emit('deviceInfo', next);
-    // Capabilities follow firmware version codes verbatim — see the
-    // meshcore_protocol.dart firmware-version gates. We treat ver >= 9 as
-    // unlocking the repeat-mode byte; >= 25 (anecdotal, fw 1.7.0) gates the
-    // CLI export/import private-key flow. We pick the conservative cutoff
-    // and refine when we learn the actual ver_code that fw 1.7.0 reports.
+    // Capabilities follow firmware version codes. ver >= 9 unlocks the
+    // repeat-mode byte. CMD_EXPORT_PRIVATE_KEY / CMD_IMPORT_PRIVATE_KEY landed
+    // upstream while the code was still 1 (6af97749, Feb 2025); every build
+    // from ver 2 (45365322, Mar 2025; companion v1.0.0) has them. A build can
+    // still compile either out (ENABLE_PRIVATE_KEY_EXPORT / _IMPORT, on in
+    // upstream's default build flags) and answer RESP_DISABLED; DEVICE_INFO
+    // does not say, so identityKeyIO means "this firmware version knows the
+    // commands", not "this build allows them".
     const caps = {
       repeatMode: parsed.firmwareVerCode >= 9,
-      identityKeyIO: parsed.firmwareVerCode >= 25,
+      identityKeyIO: parsed.firmwareVerCode >= 2,
     };
     ctx.state.setDeviceCapabilities(caps);
     ctx.events.emit('deviceCapabilities', caps);
-    // Sync the radio's actual path-hash mode into RadioSettings. Firmware
-    // >= 10 echoes it in DEVICE_INFO; for older firmware leave whatever the
-    // app has stored. The radio is the source of truth when it answers.
-    if (parsed.pathHashMode !== undefined) {
-      const radioSize = pathHashModeToSize(parsed.pathHashMode);
-      const currentRadio = ctx.state.getRadioSettings();
-      if (currentRadio.pathHashMode !== radioSize) {
-        const nextRadio = { ...currentRadio, pathHashMode: radioSize };
-        ctx.state.setRadioSettings(nextRadio);
-        ctx.events.emit('radioSettings', nextRadio);
-      }
+    // Sync the radio's client-repeat flag (firmware >= 9) and path-hash mode
+    // into RadioSettings. Firmware >= 10 (companion v1.14.0+) echoes the
+    // path-hash mode as byte 81 of DEVICE_INFO. Older firmware has no
+    // path-hash-mode setting at all and only routes with 1-byte hashes, so a
+    // frame without the byte means mode 0 (1 byte/hop). A frame without the
+    // client_repeat byte leaves whatever the app has stored. The radio is the
+    // source of truth when it answers.
+    const currentRadio = ctx.state.getRadioSettings();
+    const nextRadio = { ...currentRadio, pathHashMode: pathHashModeToSize(parsed.pathHashMode ?? 0) };
+    if (parsed.clientRepeat !== undefined) nextRadio.repeatMode = parsed.clientRepeat;
+    if (nextRadio.repeatMode !== currentRadio.repeatMode || nextRadio.pathHashMode !== currentRadio.pathHashMode) {
+      ctx.state.setRadioSettings(nextRadio);
+      ctx.events.emit('radioSettings', nextRadio);
     }
   },
 };

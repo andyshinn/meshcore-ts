@@ -395,7 +395,10 @@ export const DEFAULT_DEVICE_INFO: DeviceInfo = {
 /** Per-tab "the device firmware doesn't expose this over BLE" capability flags.
  *  Used to disable rows the official open-source protocol doesn't define. */
 export interface DeviceCapabilities {
-  /** Firmware version ≥ 1.7.0 — required for CLI-based private key export. */
+  /** Firmware ver_code ≥ 2 — the firmware knows CMD_EXPORT_PRIVATE_KEY /
+   *  CMD_IMPORT_PRIVATE_KEY. A build can still compile either out, in which
+   *  case `exportPrivateKey` / `importPrivateKey` reject with
+   *  FeatureDisabledError; DEVICE_INFO does not report those build flags. */
   identityKeyIO: boolean;
   /** Firmware ver_code ≥ 9 — repeat mode and client_repeat byte. */
   repeatMode: boolean;

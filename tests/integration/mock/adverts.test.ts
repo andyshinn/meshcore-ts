@@ -87,12 +87,13 @@ describe('manual add: a new node is reported, not stored', () => {
     ).toEqual([keyOf(carol)]);
   });
 
-  // Library bug: the handshake never sends GET_AUTOADD_CONFIG, so the session
-  // gates its "radio should have stored this, walk the contacts" resync on
-  // DEFAULT_AUTO_ADD_CONFIG (every type on, overwrite on). Firmware's default
-  // is `autoadd_config = 0` (upstream examples/companion_radio/NodePrefs.h:38)
-  // and the radio here refuses chat nodes, yet the session sends GET_CONTACTS.
-  test.fails('after the handshake, a refused type starts no contacts walk', async ({ world, radio, transport }) => {
+  // The handshake reads GET_AUTOADD_CONFIG, so the session gates its "radio
+  // should have stored this, walk the contacts" resync on the radio's flags
+  // rather than DEFAULT_AUTO_ADD_CONFIG (every type on, overwrite on).
+  // Firmware's default is `autoadd_config = 0` (upstream
+  // examples/companion_radio/NodePrefs.h:38): the radio here refuses chat
+  // nodes, so a Carol advert must not send GET_CONTACTS.
+  test('after the handshake, a refused type starts no contacts walk', async ({ world, radio, transport }) => {
     const carol = world.companion({ name: 'Carol' });
     const { session } = await connect({ radio, transport });
     expect(session.state.getAutoAddConfig()).toMatchObject({ manualAddContacts: 1, chat: false });

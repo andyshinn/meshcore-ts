@@ -169,13 +169,13 @@ describe('sensor admin, permissions and failure paths', () => {
     );
   });
 
-  // LIBRARY BUG: Protocol.parseAvgMinMax decodes the reply's zero padding as series entries.
-  // Firmware delivers the decrypted payload padded to the AES block: Utils::MACThenDecrypt
+  // Regression: Protocol.parseAvgMinMax used to decode the reply's zero padding as series
+  // entries. Firmware delivers the decrypted payload padded to the AES block: Utils::MACThenDecrypt
   // returns the block-aligned length and companion_radio MyMesh.cpp onContactResponse copies
   // `len - 4` bytes into PUSH_BINARY_RESPONSE. SensorMesh handleRequest(GET_AVG_MIN_MAX) writes
   // `now` and N entries, so the zero tail reads as channel 0 / LPP type 0 ("Digital input")
-  // entries. decodeCayenneLPP already stops at zero padding; parseAvgMinMax does not.
-  test.fails('a sensor with no series answers an empty one', async ({ world, radio, transport }) => {
+  // entries. parseAvgMinMax now stops at zero padding, as decodeCayenneLPP does.
+  test('a sensor with no series answers an empty one', async ({ world, radio, transport }) => {
     const probe = world.sensor({ name: 'Soil Probe' });
     placeNode(world, radio, probe, 'direct');
     radio.knows(probe);
@@ -188,8 +188,8 @@ describe('sensor admin, permissions and failure paths', () => {
     expect(series.series).toEqual([]);
   });
 
-  // LIBRARY BUG: the same padding, after real entries (see above).
-  test.fails('a series reply lists only the entries the sensor sent', async ({ world, radio, transport }) => {
+  // Regression: the same padding, after real entries (see above).
+  test('a series reply lists only the entries the sensor sent', async ({ world, radio, transport }) => {
     const probe = sensorWith(world);
     placeNode(world, radio, probe, 'direct');
     radio.knows(probe);
