@@ -7,7 +7,13 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
-## Unreleased
+## 0.11.0
+
+_Fixes from running the session against a mock radio that answers like
+firmware: late and lost replies no longer land on the wrong command, a dropped
+link cancels the handshake, `Transports.Tcp` can reconnect, and session state
+follows the radio in more places. A few fixes change types or how calls
+reject; see **For consumers**._
 
 ### Changed
 
@@ -280,6 +286,62 @@ carry behaviour changes.
   the firmware version knows the commands: a build can still compile either
   out, and then `exportPrivateKey` / `importPrivateKey` reject with
   `FeatureDisabledError`, as before.
+
+### For consumers
+
+- **Catch more than `ProtocolError`.** Commands answered `RESP_OK` /
+  `RESP_ERR` (`setDeviceTime`, `setTuningParams`, `setDevicePin`,
+  `shareContact`, `importContact`, `setFloodScopeKey`, `signData`, the raw-data
+  sends) now reject `Errors.ProtocolTimeoutError` on a timeout and a plain
+  `Error` when the link drops. `ProtocolError` means the radio refused.
+- **`OnAirPayload`'s `path` variant changed shape.** It is now
+  `{ kind: 'path'; destHash; srcHash; macHex; cipherLen }`. Code that read
+  `pathLen`, `hashSize`, `pathHashesHex`, `extraType` or `extraHex` from it
+  was reading garbage and should drop those reads.
+- **`sendRawData` and `sendChannelData` can throw before writing.**
+  `sendChannelData` throws above 165 bytes. `sendRawData` throws on v1.18+
+  when `pathHex` is not a whole number of hops of the radio's `pathHashMode`
+  (or is over 64 bytes), and on firmware ver codes 10–13 (before v1.18) when
+  `pathHashMode` is not 1.
+- **Names are cut to 31 bytes on a character boundary.** Contact, channel and
+  advert names the radio reports may be up to 3 bytes shorter than before when
+  the cut falls inside a multi-byte character. `setAdvertName` now also stores
+  the cut name in `DeviceIdentity.name` / `Owner.name` (and emits it), where
+  it used to keep the full string until the next handshake.
+- **Radios before companion v1.14.0 now use 1-byte path hashes.** A
+  `DEVICE_INFO` without `path_hash_mode` sets `RadioSettings.pathHashMode` to
+  `1` (was the library's `2`), so `setContactPath` / `sendRawData` read
+  `pathHex` as 1-byte hops on those radios.
+- **More events.** The handshake now sends `CMD_GET_AUTOADD_CONFIG`, so
+  `autoAddConfig` is emitted on connect when the radio reports its config (a
+  radio before v1.12.0 has no such command: it emits once, if any flag was
+  still on, and a timeout emits nothing). `getAutoAddConfig()` now reflects
+  the radio (firmware default: nothing auto-adds) instead of the library
+  defaults. `radioSettings` can be emitted when `DEVICE_INFO` changes
+  `repeatMode` or `pathHashMode`. `setRadioParams` can emit `radioSettings`
+  and still return `false` (modulation applied, TX power refused).
+  `setDevicePin` emits `deviceInfo` on success.
+- **`Transports.Tcp` state after a failure.** A closed socket always leaves the
+  transport `idle`, and `close()` while dialing rejects the pending
+  `connect()` at once. To reconnect, call `connect()` again on the same
+  transport.
+- **Requests replaced by a newer one may now resolve.** `sendBinaryRequest`,
+  `sendAnonReq` and the helpers built on them no longer reject with
+  "superseded" when a newer mesh request is sent; they wait out their own
+  timeout and resolve if the reply arrives. `repeaterStatus` can fire twice
+  for two overlapping status requests.
+- **Channel messages now carry `meta.hops` / `meta.direct`.** Code that took
+  those fields to mean "this is a DM" should check the message's `key` instead.
+- **Placeholder-sender DMs move to the real contact.** Once a sender filed
+  under `c:<6-byte-prefix>` becomes a known contact, its messages are re-keyed
+  to `c:<fullPubKey>`, with a `messageUpserted` per moved row and `messages`
+  for both keys. Views keyed on the placeholder will see it empty out.
+- **`DeviceCapabilities.identityKeyIO` is now `true` on real firmware.** UI
+  gated on it (private-key export / import) will start showing; keep handling
+  `FeatureDisabledError` for builds that compile the commands out.
+- **`sendDmTextWithRetry` can resolve later after a flood.** When the flood
+  teaches a route it waits for the contact refresh (up to about 5.5 s) so
+  `pathLearned` is emitted before it resolves.
 
 ## 0.10.1
 
