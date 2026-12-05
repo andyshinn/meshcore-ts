@@ -303,14 +303,24 @@ reject; see **For consumers**._
   when `pathHex` is not a whole number of hops of the radio's `pathHashMode`
   (or is over 64 bytes), and on firmware ver codes 10–13 (before v1.18) when
   `pathHashMode` is not 1.
-- **Names are cut to 31 bytes on a character boundary.** `setAdvertName`,
-  contact names and channel names may come back up to 3 bytes shorter than
-  before when the cut falls inside a multi-byte character.
-- **More events during the handshake.** It now sends
-  `CMD_GET_AUTOADD_CONFIG`, so `autoAddConfig` is emitted on every connect, and
-  `radioSettings` can be emitted when `DEVICE_INFO` changes `repeatMode` or
-  `pathHashMode`. `setRadioParams` can emit `radioSettings` and still return
-  `false` (modulation applied, TX power refused).
+- **Names are cut to 31 bytes on a character boundary.** Contact, channel and
+  advert names the radio reports may be up to 3 bytes shorter than before when
+  the cut falls inside a multi-byte character. `setAdvertName` now also stores
+  the cut name in `DeviceIdentity.name` / `Owner.name` (and emits it), where
+  it used to keep the full string until the next handshake.
+- **Radios before companion v1.14.0 now use 1-byte path hashes.** A
+  `DEVICE_INFO` without `path_hash_mode` sets `RadioSettings.pathHashMode` to
+  `1` (was the library's `2`), so `setContactPath` / `sendRawData` read
+  `pathHex` as 1-byte hops on those radios.
+- **More events.** The handshake now sends `CMD_GET_AUTOADD_CONFIG`, so
+  `autoAddConfig` is emitted on connect when the radio reports its config (a
+  radio before v1.12.0 has no such command: it emits once, if any flag was
+  still on, and a timeout emits nothing). `getAutoAddConfig()` now reflects
+  the radio (firmware default: nothing auto-adds) instead of the library
+  defaults. `radioSettings` can be emitted when `DEVICE_INFO` changes
+  `repeatMode` or `pathHashMode`. `setRadioParams` can emit `radioSettings`
+  and still return `false` (modulation applied, TX power refused).
+  `setDevicePin` emits `deviceInfo` on success.
 - **`Transports.Tcp` state after a failure.** A closed socket always leaves the
   transport `idle`, and `close()` while dialing rejects the pending
   `connect()` at once. To reconnect, call `connect()` again on the same
