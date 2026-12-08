@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { BufferReader, BufferWriter, truncateUtf8 } from '../src/protocol/buffer';
+import { BufferReader, BufferWriter, findRefusedTextChar, refusedTextError, truncateUtf8 } from '../src/protocol/buffer';
 
 describe('BufferWriter', () => {
   it('writes little-endian integers and bytes in order', () => {
@@ -93,5 +93,25 @@ describe('truncateUtf8', () => {
       expect(cut).not.toContain('\uFFFD');
       expect(name.startsWith(cut)).toBe(true);
     }
+  });
+});
+
+describe('findRefusedTextChar', () => {
+  it('allows printable text, tab, LF, CR, DEL and non-ASCII', () => {
+    expect(findRefusedTextChar('')).toBe(-1);
+    expect(findRefusedTextChar('hi\tthere\r\nnext line \x7f é 😀 \u0085')).toBe(-1);
+  });
+
+  it('finds the first other C0 control character, NUL included', () => {
+    expect(findRefusedTextChar('ab\x1b[0m')).toBe(2);
+    expect(findRefusedTextChar('a\0b')).toBe(1);
+    expect(findRefusedTextChar('\x01')).toBe(0);
+  });
+
+  it('refusedTextError names the character and where it is', () => {
+    expect(refusedTextError('ok', 'text')).toBeUndefined();
+    expect(refusedTextError('ab\x1b', 'text')).toBe(
+      'text has control character U+001B at index 2; firmware v1.19+ drops such text',
+    );
   });
 });

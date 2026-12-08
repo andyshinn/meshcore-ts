@@ -10,6 +10,7 @@ import {
   SELF_TELEMETRY_TIMEOUT_MS,
 } from '../model/timeouts';
 import type { CliSendPhase, Contact, ContactKind } from '../model/types';
+import { refusedTextError } from '../protocol/buffer';
 import { ANON_REQ_TYPE, ERR_CODE, PUSH, REQ_TYPE, RESP, STATS_TYPE, TXT_TYPE } from '../protocol/codes';
 import {
   type AclEntry,
@@ -802,7 +803,7 @@ export async function repeaterLogin(
     throw err;
   }
   const result = await wait;
-  const role: AdminRole = result.isAdmin ? 'admin' : 'guest';
+  const role: AdminRole = result.role;
   ctx.admin.setSession({
     contactKey,
     publicKeyHex: lookup.publicKeyHex,
@@ -958,7 +959,11 @@ export interface RepeaterCliOptions {
  *  timed out, was aborted or was superseded could answer the next one. While
  *  such a reply is owed, a reply that arrives too soon after this command was
  *  sent to be its answer is diverted to `cliUnmatched` instead (see
- *  {@link RepeaterCliOptions.staleReplyGuardMs}). */
+ *  {@link RepeaterCliOptions.staleReplyGuardMs}).
+ *
+ *  A command with a control character other than tab, LF or CR rejects before
+ *  anything is written: firmware ≥ v1.19 drops it unanswered (see
+ *  findRefusedTextChar). */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -969,6 +974,10 @@ export async function repeaterSendCli(
   if (signal?.aborted) throw signal.reason;
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
+  // A firmware ≥ v1.19 node drops such a command without replying, so it
+  // would only time out.
+  const refused = refusedTextError(command, 'CLI command');
+  if (refused) throw new Error(refused);
 
   const expectReply = opts.expectReply !== false;
   const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);

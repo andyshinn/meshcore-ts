@@ -734,6 +734,30 @@ describe('parseLoginSuccess (FIX B — 14-byte new form)', () => {
     expect(res?.isAdmin).toBe(true);
   });
 
+  it.each([
+    [0x00, 0x00, 'guest'],
+    [0x00, 0x01, 'readOnly'],
+    [0x00, 0x02, 'readWrite'],
+    [0x01, 0x03, 'admin'],
+    [0x00, 0x81, 'readOnly'], // bits above the role mask are ignored
+    [0x01, 0x00, 'admin'], // the is_admin byte wins, keeping role and isAdmin in step
+  ] as const)('derives role from is_admin=%i and acl=%i: %s', (permissions, aclPermissions, role) => {
+    const frame = buildLoginSuccessFrame({
+      permissions,
+      pubKeyPrefix: 'aabbccddeeff',
+      tag: 1,
+      aclPermissions,
+      firmwareVerLevel: 2,
+    });
+    expect(parseLoginSuccess(frame)?.role).toBe(role);
+  });
+
+  it('legacy form role follows the is_admin byte', () => {
+    const prefix = Buffer.from('aabbccddeeff', 'hex');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x00]), prefix]))?.role).toBe('guest');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x01]), prefix]))?.role).toBe('admin');
+  });
+
   it('returns null for frames shorter than 8 bytes', () => {
     expect(parseLoginSuccess(Buffer.alloc(7))).toBeNull();
   });

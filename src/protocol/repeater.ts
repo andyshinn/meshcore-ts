@@ -15,6 +15,13 @@ export interface LoginSuccess {
   aclPermissions: number | null;
   firmwareVerLevel: number | null;
   isAdmin: boolean;
+  /** ACL role granted by this login: `'admin'` when `isAdmin`, else
+   *  {@link decodeAclRole} of `aclPermissions` (`'guest'` on the legacy form). A
+   *  firmware ≥ v1.19 repeater or sensor answers its read-only password
+   *  (`set ro.password`) with `'readOnly'` (simple_repeater/MyMesh.cpp:117-118,
+   *  simple_sensor/SensorMesh.cpp:449-450); a saved ACL entry keeps its own role
+   *  whichever shared password it logs in with (MyMesh.cpp:138). */
+  role: AclRole;
 }
 
 export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
@@ -22,18 +29,20 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
   const permissions = frame[1];
   const pubKeyPrefixHex = frame.subarray(2, 8).toString('hex');
   if (frame.length >= 14) {
+    // frame[1] is NOT a role byte — the repeater firmware sends it as a plain
+    // boolean (`reply_data[6] = client->isAdmin() ? 1 : 0`), so testing its low
+    // bit is correct here. frame[12] IS the raw ACL role byte, where the low 2
+    // bits are a VALUE (PERM_ACL_ADMIN = 3): read-only (1) and read-write (2)
+    // must not be read as admin, hence the mask-and-compare.
+    const isAdmin = (permissions & 0x01) !== 0 || (frame[12] & 0x03) === 0x03;
     return {
       permissions,
       pubKeyPrefixHex,
       serverTagHex: frame.subarray(8, 12).toString('hex'),
       aclPermissions: frame[12],
       firmwareVerLevel: frame[13],
-      // frame[1] is NOT a role byte — the repeater firmware sends it as a plain
-      // boolean (`reply_data[6] = client->isAdmin() ? 1 : 0`), so testing its low
-      // bit is correct here. frame[12] IS the raw ACL role byte, where the low 2
-      // bits are a VALUE (PERM_ACL_ADMIN = 3): read-only (1) and read-write (2)
-      // must not be read as admin, hence the mask-and-compare.
-      isAdmin: (permissions & 0x01) !== 0 || (frame[12] & 0x03) === 0x03,
+      isAdmin,
+      role: isAdmin ? 'admin' : decodeAclRole(frame[12]),
     };
   }
   return {
@@ -43,6 +52,7 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
     aclPermissions: null,
     firmwareVerLevel: null,
     isAdmin: permissions !== 0,
+    role: permissions !== 0 ? 'admin' : 'guest',
   };
 }
 
@@ -540,6 +550,10 @@ interface StatDescriptor {
 // payload is too short to hold, which is what makes legacy frames degrade rather
 // than throw. Current firmware sends 56 bytes; pre-v1.12.0 repeaters send 52 (no
 // `n_recv_errors`).
+// Firmware ≥ v1.19 saturates the u16 dup counters at 65535 instead of letting
+// the u32 table counts wrap (simple_repeater/MyMesh.cpp:313-314), and sets
+// err_events bit 8 (ERR_EVENT_DIAG1, Dispatcher.h:113) when it dropped an
+// inbound text that failed its UTF-8 check (MyMesh.cpp:837-839).
 const STATUS_FIELDS: StatDescriptor[] = [
   { name: 'Battery', offset: 0, size: 2, read: (b, o) => b.readUInt16LE(o) / 1000, unit: 'V' }, // batt_milli_volts
   { name: 'TX queue', offset: 2, size: 2, read: (b, o) => b.readUInt16LE(o) }, // curr_tx_queue_len

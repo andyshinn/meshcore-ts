@@ -14,6 +14,33 @@ export function truncateUtf8(s: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
+/** Index (in UTF-16 code units) of the first character a firmware ≥ v1.19
+ *  node refuses in a TXT_MSG body, or -1 when there is none. Such a node runs
+ *  `mesh::isValidUtf8TextAndPadding` over every inbound DM and CLI text and
+ *  silently drops one that fails it: no message, no ACK, no CLI reply
+ *  (helpers/UTF8Helpers.h:56-100, helpers/BaseChatMesh.cpp:246-249,
+ *  simple_repeater/MyMesh.cpp:837-839, simple_sensor/SensorMesh.cpp:736-738).
+ *  A JS string always encodes to valid UTF-8 (a lone surrogate becomes
+ *  U+FFFD), so the only text it can refuse is a C0 control character other than
+ *  tab, LF and CR. That includes NUL, which ends the text early on every
+ *  firmware. */
+export function findRefusedTextChar(s: string): number {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) return i;
+  }
+  return -1;
+}
+
+/** Error text for a TXT_MSG body that {@link findRefusedTextChar} refuses, or
+ *  undefined when every character is allowed. `what` names the text. */
+export function refusedTextError(s: string, what: string): string | undefined {
+  const i = findRefusedTextChar(s);
+  if (i === -1) return undefined;
+  const code = s.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  return `${what} has control character U+${code} at index ${i}; firmware v1.19+ drops such text`;
+}
+
 /** Cursor-based reader for MeshCore companion frames. Replaces hardcoded
  *  absolute offsets (e.g. `frame.readUInt32LE(132)`) so variable-length frames
  *  decode without off-by-one risk. Ported from meshcore.js's BufferReader. */

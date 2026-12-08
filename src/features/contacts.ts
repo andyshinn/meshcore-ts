@@ -73,6 +73,11 @@ export function encodeGetContacts(since?: number): Buffer {
 // is all-present or all-absent (issue #427 in zjs81/meshcore-open).
 export function encodeAddUpdateContact(input: UpdateContactInput): Buffer {
   const pubkey = parsePublicKey(input.publicKeyHex, 'update contact');
+  // An all-zero key is what the firmware's empty slots hold. v1.19 skips those
+  // in every lookup (ContactInfo::isEmptySlot, helpers/BaseChatMesh.cpp:895,
+  // :913), so each write would add a contact that can never be found or
+  // removed. Earlier firmware matches it to a reserved anonymous slot.
+  if (pubkey.every((b) => b === 0)) throw new Error('update contact: public key is all zero');
   const path = input.flood ? Buffer.alloc(0) : Buffer.from(input.outPathHex, 'hex');
   if (path.length > 64) {
     throw new Error(`out_path is ${path.length}B, max 64`);
