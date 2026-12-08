@@ -45,6 +45,7 @@ export default defineConfig({
             { label: 'Messaging', slug: 'guides/messaging' },
             { label: 'Events & state', slug: 'guides/events-and-state' },
             { label: 'Decoding packets', slug: 'guides/decoding-packets' },
+            { label: 'Telemetry subscriptions', slug: 'guides/telemetry-subscriptions' },
           ],
         },
         { label: 'Changelog', slug: 'changelog' },

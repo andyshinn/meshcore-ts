@@ -44,6 +44,16 @@ describe('public surface — top-level', () => {
     expect(pkg.Models.ADMIN_REPLY_TIMEOUT_MS).toBe(20_000);
   });
 
+  it('exposes telemetry subscriptions', () => {
+    expect(pkg.Ports.EventName.TELEMETRY_PUSH).toBe('telemetryPush');
+    expect(pkg.Ports.EventName.TELEMETRY_SUBSCRIPTION_ENDED).toBe('telemetrySubscriptionEnded');
+    expect(pkg.Errors.TelemetrySubscribeRefusedError).toBeTypeOf('function');
+    expect(pkg.Protocol.REQ_TYPE.SUBSCRIBE).toBe(0x08);
+    expect(pkg.Protocol.buildSubscribeReqData).toBeTypeOf('function');
+    expect(pkg.Protocol.TELEM_SUBSCRIBE_MAX_SECS).toBe(3600);
+    expect(pkg.MeshCoreSession.prototype.subscribeTelemetry).toBeTypeOf('function');
+  });
+
   it('registers the CLI event names', () => {
     expect(pkg.Ports.EventName.CLI_SEND_STATE).toBe('cliSendState');
     expect(pkg.Ports.EventName.CLI_UNMATCHED).toBe('cliUnmatched');

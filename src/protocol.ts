@@ -13,3 +13,4 @@ export * from './protocol/meshPacket';
 export * from './protocol/onAirPackets';
 export * from './protocol/pubkey';
 export * from './protocol/repeater';
+export * from './protocol/telemetrySubscription';

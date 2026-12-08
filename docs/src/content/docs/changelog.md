@@ -32,6 +32,19 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   session store (`session.admin.getSession(...).role`) records the same role;
   it used to record every non-admin login as `'guest'`.
 
+- **Telemetry subscriptions.** `session.subscribeTelemetry(key, { minDeltas })`
+  asks a repeater (firmware 1.19+) or sensor (1.18+) to push its telemetry
+  when a watched reading moves by more than a threshold. Pushes arrive as
+  `telemetryPush` events, routed by a per-node push tag, so several nodes can
+  be subscribed at once. `unsubscribeTelemetry`, `getTelemetrySubscription`
+  and `getTelemetrySubscriptions` go with it. `telemetrySubscriptionEnded`
+  reports expiry, unsubscribe and disconnect. Subscriptions last at most 1 h
+  on a repeater; pass `autoRenew: true` to have the session re-subscribe.
+  `Protocol` gains `REQ_TYPE.SUBSCRIBE` / `UNSUBSCRIBE`, `LPP_TYPE`, the
+  request builders and reply decoders, and the firmware LPP sizing helpers
+  (`lppDataSize`, `lppMultiplier`, `lppIsSigned`). See the
+  [Telemetry subscriptions guide](../guides/telemetry-subscriptions/).
+
 ### Changed
 
 - **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
@@ -66,6 +79,20 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `Flood dups` as 65535 once they pass it, instead of wrapping to 0. Bit 8 of
   `Error events` (`ERR_EVENT_DIAG1`) means it dropped an inbound text that
   failed its UTF-8 check.
+- **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
+  granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
+  again if you still want pushes.
+- **A guest login, or a repeater before 1.19, never answers a subscribe.** The
+  call rejects with a timeout. A node with no flood-scope region rejects with
+  `Errors.TelemetrySubscribeRefusedError`.
+- **Subscriptions don't survive a reconnect.** They end with
+  `reason: 'disconnected'`; log in and subscribe again.
+- **A push can be taken for a pending login or status reply.** The companion
+  matches those replies by the node's key prefix only (companion
+  `MyMesh.cpp` `onContactResponse`), so a push that arrives while a login or
+  `GET_STATUS` to the same node is pending is delivered as that reply: a
+  failed login, or a status response holding the push bytes. Avoid logging in
+  again or polling status on a node while it is pushing.
 
 ## 0.11.0
 

@@ -401,6 +401,10 @@ export const REQ_TYPE = {
   GET_ACCESS_LIST: 0x05,
   GET_NEIGHBOURS: 0x06,
   GET_OWNER_INFO: 0x07,
+  // Telemetry subscriptions (repeater fw 1.19+, sensor fw 1.18+), READ_ONLY
+  // role or higher. See protocol/telemetrySubscription.ts.
+  SUBSCRIBE: 0x08,
+  UNSUBSCRIBE: 0x09,
 } as const;
 
 // Sub-type byte for CMD_SEND_ANON_REQ data. A leading 0 or ASCII byte (>= 0x20)
