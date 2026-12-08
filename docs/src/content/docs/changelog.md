@@ -7,6 +7,34 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Telemetry subscriptions.** `session.subscribeTelemetry(key, { minDeltas })`
+  asks a repeater (firmware 1.19+) or sensor (1.18+) to push its telemetry
+  when a watched reading moves by more than a threshold. Pushes arrive as
+  `telemetryPush` events, routed by a per-node push tag, so several nodes can
+  be subscribed at once. `unsubscribeTelemetry`, `getTelemetrySubscription`
+  and `getTelemetrySubscriptions` go with it. `telemetrySubscriptionEnded`
+  reports expiry, unsubscribe and disconnect. Subscriptions last at most 1 h
+  on a repeater; pass `autoRenew: true` to have the session re-subscribe.
+  `Protocol` gains `REQ_TYPE.SUBSCRIBE` / `UNSUBSCRIBE`, `LPP_TYPE`, the
+  request builders and reply decoders, and the firmware LPP sizing helpers
+  (`lppDataSize`, `lppMultiplier`, `lppIsSigned`). See the
+  [Telemetry subscriptions guide](../guides/telemetry-subscriptions/).
+
+### For consumers
+
+- **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
+  granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
+  again if you still want pushes.
+- **A guest login, or a repeater before 1.19, never answers a subscribe.** The
+  call rejects with a timeout. A node with no flood-scope region rejects with
+  `Errors.TelemetrySubscribeRefusedError`.
+- **Subscriptions don't survive a reconnect.** They end with
+  `reason: 'disconnected'`; log in and subscribe again.
+
 ## 0.11.0
 
 _Fixes from running the session against a mock radio that answers like
