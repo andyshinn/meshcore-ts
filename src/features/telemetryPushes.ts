@@ -36,10 +36,27 @@ export interface TelemetrySubsRuntime {
   tagByContact: Map<string, number>;
   /** Push tag hex (wire byte order) → contact key. */
   contactByTag: Map<string, string>;
+  /** Tail of each contact's operation queue. Subscribe, renew and
+   *  unsubscribe for one contact run one at a time, each waiting for the
+   *  previous one's reply (or timeout), so replies commit in the order the
+   *  requests went out. Absent when nothing is queued for the contact. */
+  queues: Map<string, Promise<void>>;
+  /** Bumped by {@link resetTelemetrySubscriptions}. An operation started
+   *  under an older generation (an earlier connection) commits nothing. */
+  generation: number;
+  /** The reason the last reset gave; stale operations reject with it. */
+  resetReason: string;
 }
 
 export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
-  return { byContact: new Map(), tagByContact: new Map(), contactByTag: new Map() };
+  return {
+    byContact: new Map(),
+    tagByContact: new Map(),
+    contactByTag: new Map(),
+    queues: new Map(),
+    generation: 0,
+    resetReason: 'disconnected',
+  };
 }
 
 /** A u32 tag as PUSH_BINARY_RESPONSE carries it: 4 bytes LE, lowercase hex. */
@@ -71,6 +88,16 @@ export function routeTelemetryPush(ctx: FeatureContext, tagHex: string, body: Bu
   });
   ctx.log.debug(`telemetry push from ${contactKey} fields=${push.fields.length}`);
   return true;
+}
+
+/** The contact `tagHex` is this session's push tag for, if that contact's
+ *  key starts with `pubKeyPrefixHex`. A login reply carrying such a tag in its
+ *  server-clock field is really a push (see TelemetryPushAsLoginError). */
+export function pushTagContactFor(ctx: FeatureContext, tagHex: string, pubKeyPrefixHex: string): string | undefined {
+  const contactKey = ctx.rt.telemetrySubs.contactByTag.get(tagHex.toLowerCase());
+  if (contactKey === undefined) return undefined;
+  const publicKeyHex = ctx.state.getContact(contactKey)?.publicKeyHex.toLowerCase();
+  return publicKeyHex?.startsWith(pubKeyPrefixHex.toLowerCase()) ? contactKey : undefined;
 }
 
 export function clearEntryTimers(entry: SubscriptionEntry): void {
@@ -114,11 +141,16 @@ export function dropRouting(ctx: FeatureContext, contactKey: string): void {
 }
 
 /** The link dropped or the session stopped: end every subscription
- *  (`'disconnected'`) and forget all push tags. */
-export function resetTelemetrySubscriptions(ctx: FeatureContext): void {
+ *  (`'disconnected'`) and forget all push tags. Operations still queued or
+ *  awaiting a reply belong to the old connection: they reject with `reason`
+ *  instead of committing, even when their reply was already in hand. */
+export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disconnected'): void {
   const rt = ctx.rt.telemetrySubs;
+  rt.generation += 1;
+  rt.resetReason = reason;
   for (const entry of [...rt.byContact.values()]) endSubscription(ctx, entry, 'disconnected');
   rt.byContact.clear();
   rt.tagByContact.clear();
   rt.contactByTag.clear();
+  rt.queues.clear();
 }

@@ -630,7 +630,7 @@ describe('parseTraceData (FIX A — correct wire layout)', () => {
     expect(parseTraceData(frame.subarray(0, frame.length - 1))).toBeNull();
   });
 
-  it('tagHex matches the key that repeaterTracePath registers with resolveTag', () => {
+  it('tagHex matches the key that repeaterTracePath registers with resolveTrace', () => {
     // repeaterTracePath does: Buffer.alloc(4).writeUInt32LE(tag>>>0, 0).toString('hex')
     // parseTraceData does:   frame.subarray(4,8).toString('hex')
     // Both must produce the same string for the awaiter to fire.

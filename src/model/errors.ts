@@ -67,3 +67,23 @@ export class TelemetrySubscribeRefusedError extends Error {
     this.name = 'TelemetrySubscribeRefusedError';
   }
 }
+
+/** A login to a node was answered by one of its telemetry pushes instead of
+ *  its login reply. The companion matches a pending login by the node's key
+ *  prefix only (companion_radio/MyMesh.cpp onContactResponse), so a push
+ *  arriving first takes the login's place: it is reported as
+ *  PUSH_LOGIN_SUCCESS when the push timestamp's low byte is 0, carrying the
+ *  push tag where the server's clock goes. The radio then no longer waits for
+ *  the real login reply, so the login can't complete; log in again. */
+export class TelemetryPushAsLoginError extends Error {
+  constructor(
+    public readonly contactKey: string,
+    public readonly pushTagHex: string,
+  ) {
+    super(
+      `login to ${contactKey} failed: the radio delivered a telemetry push (tag ${pushTagHex}) ` +
+        'as the login reply; log in again',
+    );
+    this.name = 'TelemetryPushAsLoginError';
+  }
+}

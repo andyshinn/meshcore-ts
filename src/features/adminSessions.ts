@@ -58,6 +58,14 @@ export class AdminSessionStore {
     return this.awaitKey<T>(`tag:${tagHex.toLowerCase()}`, timeoutMs);
   }
 
+  /** Park an awaiter for a PUSH_TRACE_DATA carrying `tagHex`. Kept apart
+   *  from {@link awaitTag}: a trace tag is caller-chosen, so it may equal a
+   *  binary request's tag or a telemetry push tag, and a PUSH_BINARY_RESPONSE
+   *  under that tag must not resolve the trace (nor a trace the request). */
+  awaitTrace<T>(tagHex: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+    return this.awaitKey<T>(`trace:${tagHex.toLowerCase()}`, timeoutMs);
+  }
+
   awaitLogin<T>(pubKeyPrefixHex: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
     return this.awaitKey<T>(`login:${pubKeyPrefixHex.toLowerCase()}`, timeoutMs);
   }
@@ -102,6 +110,14 @@ export class AdminSessionStore {
 
   resolveTag(tagHex: string, value: unknown): boolean {
     return this.resolveKey(`tag:${tagHex.toLowerCase()}`, value);
+  }
+
+  resolveTrace(tagHex: string, value: unknown): boolean {
+    return this.resolveKey(`trace:${tagHex.toLowerCase()}`, value);
+  }
+
+  rejectTrace(tagHex: string, err: Error): boolean {
+    return this.rejectKey(`trace:${tagHex.toLowerCase()}`, err);
   }
 
   resolveLogin(pubKeyPrefixHex: string, value: unknown): boolean {

@@ -92,6 +92,20 @@ export interface TelemetryMinDelta {
   delta: number;
 }
 
+/** LPP types a node can't watch, because the firmware's LPPData helpers
+ *  (src/helpers/sensors/LPPDataHelpers.h, getDataSize) size them differently
+ *  from the CayenneLPP reading they are looked up in:
+ *  - RELATIVE_HUMIDITY (104): 1 byte in the reading (0.5 %), 2 bytes (× 10)
+ *    to LPPData. telemHasChanged reads the humidity byte plus the next
+ *    record's first byte, so a 0.5 % step looks like 25.6 units, and the
+ *    lookup walk (findTelemValue, simple_repeater/MyMesh.cpp:233-249) skips
+ *    one byte too many past it, so every value the node reports after a
+ *    humidity reading is never found (read as 0).
+ *  - POLYLINE (240): variable-length in the reading, a fixed 8 bytes to
+ *    LPPData.
+ *  As of firmware 1.19. */
+export const LPP_TYPES_UNWATCHABLE: ReadonlySet<number> = new Set([LPP_TYPE.RELATIVE_HUMIDITY, 240]);
+
 /** Encode subscription min deltas the way the node reads them back
  *  (telemHasChanged): per entry `[channel u8][type u8][value]`, the value in
  *  firmware LPPData form (big-endian, `lppDataSize(type)` bytes, scaled by
@@ -100,7 +114,8 @@ export interface TelemetryMinDelta {
  *  entry still advances by the GPS size).
  *
  *  Throws RangeError when the encoding falls outside 3..14 bytes (the node
- *  would refuse it), a value is negative, or it doesn't fit its type. */
+ *  would refuse it), a value is negative or doesn't fit its type, or the type
+ *  is one the firmware can't watch ({@link LPP_TYPES_UNWATCHABLE}). */
 export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): Buffer {
   const parts: Buffer[] = [];
   for (const d of deltas) {
@@ -109,6 +124,12 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
     }
     if (!Number.isInteger(d.type) || d.type < 0 || d.type > 0xff) {
       throw new RangeError(`min delta LPP type must be 0..255, got ${d.type}`);
+    }
+    if (LPP_TYPES_UNWATCHABLE.has(d.type)) {
+      throw new RangeError(
+        `min delta LPP type ${d.type} can't be watched: the firmware sizes it differently from the reading ` +
+          'it compares against, so the threshold would not hold',
+      );
     }
     if (!Number.isFinite(d.delta) || d.delta < 0) {
       throw new RangeError(`min delta for channel ${d.channel} type ${d.type} must be a number >= 0, got ${d.delta}`);
