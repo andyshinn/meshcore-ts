@@ -48,6 +48,7 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
+import { routeTelemetryPush } from './telemetryPushes';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -1242,7 +1243,11 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.BINARY_RESPONSE) {
       const parsed = parseBinaryResponse(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed.payload);
+      // No awaiter holds the tag: it may be a telemetry push (its push tag
+      // where a reply's tag goes, see protocol/telemetrySubscription.ts).
+      if (parsed && !ctx.admin.resolveTag(parsed.tagHex, parsed.payload)) {
+        routeTelemetryPush(ctx, parsed.tagHex, parsed.payload);
+      }
       return;
     }
     if (code === PUSH.TRACE_DATA) {

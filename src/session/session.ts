@@ -52,6 +52,8 @@ import { nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
+import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
+import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
 import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
@@ -72,6 +74,7 @@ import type {
   RawPacket,
   SyncProgress,
   TelemetryPerms,
+  TelemetrySubscription,
   TransportState,
 } from '../model/types';
 import { DEFAULT_SYNC_PROGRESS } from '../model/types';
@@ -385,6 +388,7 @@ export class MeshCoreSession {
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
     repeaterAdmin.resetAdmin(this.ctx, 'session stopped');
+    resetTelemetrySubscriptions(this.ctx);
     deviceAdmin.resetDeviceAdmin(this.ctx, 'session stopped');
     pathDiagnostics.resetPathDiagnostics(this.ctx, 'session stopped');
     // Outgoing sends nobody has relayed yet must not survive the session:
@@ -883,6 +887,8 @@ export class MeshCoreSession {
     directMessages.resetDmState(this.ctx, reason);
     // Fail in-flight admin awaiters + drop login sessions.
     repeaterAdmin.resetAdmin(this.ctx, reason);
+    // Telemetry subscriptions are tracked per connection, like logins.
+    resetTelemetrySubscriptions(this.ctx);
     // Resolve in-flight getContactByKey lookups as misses. Left queued, their
     // pre-disconnect stamps would claim the first RESP_ERR after a reconnect.
     while (failPendingContactByKey(this.ctx));
@@ -2327,6 +2333,47 @@ export class MeshCoreSession {
   /** CMD_GET_STATS — local stats for the directly-connected device. */
   async repeaterGetLocalStats(subtype: keyof typeof STATS_TYPE): Promise<LocalStats> {
     return repeaterAdmin.repeaterGetLocalStats(this.ctx, subtype);
+  }
+
+  // ---- Telemetry subscriptions -------------------------------------------
+
+  /** Subscribe to telemetry pushes from a repeater (firmware 1.19+) or sensor
+   *  (1.18+). Log in first with the read-only role or higher. The node pushes
+   *  when a watched value (`opts.minDeltas`) moves by more than its delta,
+   *  checked once a minute; each push fires `telemetryPush`. Resolves the
+   *  grant (lifetime, scope region). The subscription lasts the granted time
+   *  (at most 1 h on a repeater); pass `autoRenew: true` to have the session
+   *  re-subscribe before it lapses, otherwise call this again. Either way
+   *  `telemetrySubscriptionEnded` fires when the session stops tracking it.
+   *
+   *  Rejects with RangeError for min deltas the node would refuse,
+   *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
+   *  region configured), and a timeout when it never answers (a guest login,
+   *  or firmware without subscriptions). */
+  async subscribeTelemetry(
+    contactKey: string,
+    opts: telemetrySubscriptions.SubscribeTelemetryOptions,
+  ): Promise<TelemetrySubscription> {
+    return telemetrySubscriptions.subscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
+   *  when the session tracks none. Rejects when the node doesn't answer. */
+  async unsubscribeTelemetry(
+    contactKey: string,
+    opts: telemetrySubscriptions.UnsubscribeTelemetryOptions = {},
+  ): Promise<void> {
+    return telemetrySubscriptions.unsubscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** The live telemetry subscription to `contactKey`, or null. */
+  getTelemetrySubscription(contactKey: string): TelemetrySubscription | null {
+    return telemetrySubscriptions.getTelemetrySubscription(this.ctx, contactKey);
+  }
+
+  /** Every live telemetry subscription. */
+  getTelemetrySubscriptions(): TelemetrySubscription[] {
+    return telemetrySubscriptions.listTelemetrySubscriptions(this.ctx);
   }
 }
 

@@ -23,6 +23,8 @@ import type {
   RepeaterTelemetrySnapshot,
   SyncProgress,
   TelemetryPolicy,
+  TelemetryPushEvent,
+  TelemetrySubscriptionEndedEvent,
   TransportState,
 } from '../model/types';
 import type { MeshSource } from '../protocol/frame';
@@ -122,6 +124,12 @@ export interface MeshCoreEventMap {
   customVars: (vars: Record<string, string>) => void;
   deviceInfo: (info: DeviceInfo) => void;
   deviceCapabilities: (caps: DeviceCapabilities) => void;
+  /** A telemetry push from a node this session subscribed to
+   *  (`subscribeTelemetry`), routed by its push tag. */
+  telemetryPush: (push: TelemetryPushEvent) => void;
+  /** The session stopped tracking a telemetry subscription (expired,
+   *  unsubscribed, or the link dropped). */
+  telemetrySubscriptionEnded: (e: TelemetrySubscriptionEndedEvent) => void;
 }
 
 /** Named constants for every key in {@link MeshCoreEventMap}, so consumers may
@@ -162,6 +170,8 @@ export const EventName = {
   CUSTOM_VARS: 'customVars',
   DEVICE_INFO: 'deviceInfo',
   DEVICE_CAPABILITIES: 'deviceCapabilities',
+  TELEMETRY_PUSH: 'telemetryPush',
+  TELEMETRY_SUBSCRIPTION_ENDED: 'telemetrySubscriptionEnded',
 } as const satisfies Record<string, keyof MeshCoreEventMap>;
 
 /** Union of event-name keys (= `keyof MeshCoreEventMap`); interchangeable with `EventName` values. */

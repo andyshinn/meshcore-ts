@@ -11,6 +11,7 @@ import { PendingChannelSends } from '../../src/features/pendingChannelSends';
 import { RecentInboundChannelMessages } from '../../src/features/recentInboundChannelMessages';
 import { createAdminCorrRuntime } from '../../src/features/repeaterAdmin';
 import { createReplyOrderRuntime } from '../../src/features/replyOrder';
+import { createTelemetrySubsRuntime } from '../../src/features/telemetryPushes';
 import { DmObservations, MeshObservations } from '../../src/model/meshObservations';
 import { SessionState } from '../../src/model/state/model';
 import type { Contact } from '../../src/model/types';
@@ -78,6 +79,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
       contactsIter: createContactsIterRuntime(),
       pathDisc: createPathDiagRuntime(),
       dm: createDmRuntime(),
+      telemetrySubs: createTelemetrySubsRuntime(),
       adminCorr: createAdminCorrRuntime(),
       replyOrder: createReplyOrderRuntime(),
     },

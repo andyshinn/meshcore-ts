@@ -9,6 +9,7 @@ import { PendingChannelSends } from './pendingChannelSends';
 import { RecentInboundChannelMessages } from './recentInboundChannelMessages';
 import { type AdminCorrRuntime, createAdminCorrRuntime } from './repeaterAdmin';
 import { createReplyOrderRuntime, type ReplyOrderRuntime } from './replyOrder';
+import { createTelemetrySubsRuntime, type TelemetrySubsRuntime } from './telemetryPushes';
 
 /** Per-session mutable state, replacing every former module-level global. */
 export interface SessionRuntime {
@@ -24,6 +25,7 @@ export interface SessionRuntime {
   dm: DmRuntime;
   adminCorr: AdminCorrRuntime;
   replyOrder: ReplyOrderRuntime;
+  telemetrySubs: TelemetrySubsRuntime;
 }
 
 /** Build a fresh runtime bundle for one session — every feature's per-session
@@ -42,5 +44,6 @@ export function createSessionRuntime(): SessionRuntime {
     dm: createDmRuntime(),
     adminCorr: createAdminCorrRuntime(),
     replyOrder: createReplyOrderRuntime(),
+    telemetrySubs: createTelemetrySubsRuntime(),
   };
 }

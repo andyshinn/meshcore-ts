@@ -494,3 +494,62 @@ export interface CliUnmatchedEvent {
    *  `RepeaterCliOptions.staleReplyGuardMs`). Absent otherwise. */
   stale?: boolean;
 }
+
+/** A live telemetry subscription on a repeater or sensor, as the session
+ *  tracks it (see `MeshCoreSession.subscribeTelemetry`). */
+export interface TelemetrySubscription {
+  contactKey: string;
+  /** The u32 push tag (bit 31 set) the node stamps on each push, lowercase
+   *  hex in wire (little-endian) byte order, as `PUSH_BINARY_RESPONSE` carries it. */
+  pushTagHex: string;
+  /** Seconds the node granted on the last (re)subscribe. Repeaters cap
+   *  requests at 3600. */
+  grantedSecs: number;
+  /** Flood-scope region the node sends pushes under. */
+  scopeName: string;
+  /** Wall-clock ms of the last successful (re)subscribe. */
+  subscribedAt: number;
+  /** Wall-clock ms the subscription lapses at (`subscribedAt + grantedSecs`),
+   *  unless renewed first. */
+  expiresAt: number;
+  /** Whether the session re-subscribes before `expiresAt`. */
+  autoRenew: boolean;
+  /** The watched values (as requested, before firmware rounding). */
+  minDeltas: Array<{ channel: number; type: number; delta: number }>;
+}
+
+/** One telemetry push from a subscribed node. */
+export interface TelemetryPushEvent {
+  contactKey: string;
+  pushTagHex: string;
+  /** The node's RTC (unix seconds) when it read the values. */
+  timestamp: number;
+  /** Wall-clock ms the push was decoded. */
+  receivedAt: number;
+  /** Raw CayenneLPP bytes as received (may end in zero padding). */
+  payloadHex: string;
+  fields: Array<{
+    channel: number;
+    typeHex: string;
+    name: string;
+    value: number | string;
+    unit?: string;
+  }>;
+}
+
+/** Why the session stopped tracking a telemetry subscription:
+ *  - `'expired'`: its granted time ran out without a successful renewal
+ *    (`error` holds the last renewal failure, if auto-renew was on);
+ *  - `'unsubscribed'`: `unsubscribeTelemetry` was acknowledged;
+ *  - `'disconnected'`: the link dropped or the session stopped. The node keeps
+ *    pushing until its expiry, but the session no longer routes those pushes;
+ *    subscribe again after reconnecting. */
+export type TelemetrySubscriptionEndReason = 'expired' | 'unsubscribed' | 'disconnected';
+
+export interface TelemetrySubscriptionEndedEvent {
+  contactKey: string;
+  pushTagHex: string;
+  reason: TelemetrySubscriptionEndReason;
+  /** Message of the last failed renewal, when one failed. */
+  error?: string;
+}

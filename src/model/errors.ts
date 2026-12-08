@@ -53,3 +53,17 @@ export class ProtocolTimeoutError extends Error {
     this.name = 'ProtocolTimeoutError';
   }
 }
+
+/** A node answered REQ_TYPE_SUBSCRIBE with a granted timeout of 0: it has no
+ *  flood-scope region to push under (no default region and an unscoped
+ *  request), the min deltas were rejected, or (firmware 1.19 sensor) a shared
+ *  read-only login asked for GPS movement alerts. */
+export class TelemetrySubscribeRefusedError extends Error {
+  constructor(public readonly contactKey: string) {
+    super(
+      `telemetry subscription refused by ${contactKey}: the node has no scope region to push under, ` +
+        'or it rejected the min deltas',
+    );
+    this.name = 'TelemetrySubscribeRefusedError';
+  }
+}
