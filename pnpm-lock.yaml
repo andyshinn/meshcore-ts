@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       '@andyshinn/meshcore-mock-radio':
-        specifier: 0.1.2
-        version: 0.1.2(vitest@5.0.0)
+        specifier: 0.2.0
+        version: 0.2.0(vitest@5.0.0)
       '@biomejs/biome':
         specifier: 2.5.12
         version: 2.5.12
@@ -75,8 +75,8 @@ importers:
 
 packages:
 
-  '@andyshinn/meshcore-mock-radio@0.1.2':
-    resolution: {integrity: sha512-2vkspksq1goiYX8bQTjU459s+HTGqNgtQc9NFxyWaILtrsWJzmjuz0nOVi7sZzvt/iRASjHABj3fyJEfxDvy8Q==}
+  '@andyshinn/meshcore-mock-radio@0.2.0':
+    resolution: {integrity: sha512-ARPo8Kv5nVhcViVtdCSCkgxbyEHMDTLYnYz1cI8iiC2OARmfHGHtmj1KSD0F5HWmc1TA9K7mg7lD6dheUOu6lQ==}
     engines: {node: '>=22'}
     hasBin: true
     peerDependencies:
@@ -3955,7 +3955,7 @@ packages:
 
 snapshots:
 
-  '@andyshinn/meshcore-mock-radio@0.1.2(vitest@5.0.0)':
+  '@andyshinn/meshcore-mock-radio@0.2.0(vitest@5.0.0)':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
