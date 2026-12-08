@@ -9,7 +9,11 @@ import { connect, test } from './support/mockRadio';
 // examples/companion_radio/MyMesh.cpp:1107-1120, CLI table MyMesh::handleCommand
 // :2070-2390). Nothing goes on the air.
 
-describe('runCli on fw-1.19 (default profile)', () => {
+// fw-1.19 is the mock's default profile, but the block pins it so a
+// MOCK_PROFILE=fw-1.18 run still tests 1.19 here (tz.offset format, ble.name).
+describe('runCli on fw-1.19', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
   test('runs a command and resolves its reply', async ({ world, radio, transport }) => {
     expect(world.profile.id).toBe('fw-1.19');
     const { session } = await connect({ radio, transport });
@@ -23,7 +27,8 @@ describe('runCli on fw-1.19 (default profile)', () => {
       `${world.profile.fwVersion} (Build: ${world.profile.buildDate})`,
     );
 
-    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: 'set tz.offset 5.5' });
+    // Each command carries the session's rotating `XX|` reply tag.
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', (c) => /^..\|set tz\.offset 5\.5$/.test(c.command));
     expect(radio).toHaveResponded('CLI_REPLY');
     expect(world.onAir).toHaveLength(airBefore); // local: nothing transmitted
   });
@@ -33,7 +38,7 @@ describe('runCli on fw-1.19 (default profile)', () => {
     await expect(drive(session.runCli('get ble.name'))).resolves.toBe(`> MeshCore-${radio.state.prefs.nodeName}`);
   });
 
-  test('resolves "Unknown command", after a reflected XX| prefix', async ({ radio, transport }) => {
+  test('resolves "Unknown command"; a caller\'s own XX| prefix is reflected', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.runCli('frobnicate'))).resolves.toBe('Unknown command');
     await expect(drive(session.runCli('ab|frobnicate'))).resolves.toBe('ab|Unknown command');
@@ -48,13 +53,18 @@ describe('runCli on fw-1.19 (default profile)', () => {
     await expect(drive(session.runCli('get name'))).resolves.toBe('> Café ✓');
   });
 
-  test('sends a 175-byte command, the most one frame holds', async ({ radio, transport }) => {
+  test('sends a 172-byte command, the most one frame holds after the reply tag', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
-    const command = `set name ${'x'.repeat(166)}`;
-    expect(Buffer.byteLength(command)).toBe(175);
+    const command = `set name ${'x'.repeat(163)}`;
+    expect(Buffer.byteLength(command)).toBe(172);
     await expect(drive(session.runCli(command))).resolves.toBe('OK');
     // StrHelper::strncpy into node_name[32] (fw: MyMesh.cpp:2108).
     expect(radio.state.prefs.nodeName).toBe('x'.repeat(31));
+    // With its own prefix the command needs no tag and may use all 175 bytes.
+    const prefixed = `ab|set name ${'y'.repeat(163)}`;
+    expect(Buffer.byteLength(prefixed)).toBe(175);
+    await expect(drive(session.runCli(prefixed))).resolves.toBe('ab|OK');
+    expect(radio.state.prefs.nodeName).toBe('y'.repeat(31));
   });
 
   test('reboot rejects when the link drops: the radio reboots without replying', async ({ radio, transport }) => {
@@ -69,6 +79,24 @@ describe('runCli on fw-1.19 (default profile)', () => {
     const replies = await drive(Promise.all([session.runCli('get tz.offset'), session.runCli('frobnicate')]));
     expect(replies).toEqual(['> 0.0', 'Unknown command']);
   });
+
+  test('drops a late reply to a timed-out command delivered after the next command starts', async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const { session } = await connect({ radio, transport });
+    // Hold the first reply back past its timeout; the radio keeps replies in
+    // order, so the second command's reply arrives right behind it.
+    transport.faults.replyTo('RUN_CLI_COMMAND', { delay: '2s' });
+    await expect(drive(session.runCli('get name', { timeoutMs: 1_000 }))).rejects.toBeInstanceOf(
+      Errors.ProtocolTimeoutError,
+    );
+    await expect(drive(session.runCli('ver'))).resolves.toBe(
+      `${world.profile.fwVersion} (Build: ${world.profile.buildDate})`,
+    );
+    expect(radio.frameLog.ofType('CLI_REPLY', 'out')).toHaveLength(2);
+  });
 });
 
 describe('runCli on fw-1.18', () => {
@@ -79,7 +107,7 @@ describe('runCli on fw-1.18', () => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.runCli('get tz.offset'))).resolves.toBe('> 0');
     await expect(drive(session.runCli('get ble.name'))).resolves.toBe('Unknown command');
-    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: 'get tz.offset' });
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', (c) => /^..\|get tz\.offset$/.test(c.command));
   });
 });
 

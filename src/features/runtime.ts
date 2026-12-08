@@ -1,5 +1,6 @@
 import { DmObservations, MeshObservations } from '../model/meshObservations';
 import { type ChannelsRuntime, createChannelsRuntime } from './channels';
+import { type CompanionCliRuntime, createCompanionCliRuntime } from './companionCli';
 import { type ContactsIterRuntime, createContactsIterRuntime } from './contacts';
 import { createDeviceAdminRuntime, type DeviceAdminRuntime } from './deviceAdmin';
 import { createDmRuntime, type DmRuntime } from './directMessages';
@@ -11,8 +12,19 @@ import { type AdminCorrRuntime, createAdminCorrRuntime } from './repeaterAdmin';
 import { createReplyOrderRuntime, type ReplyOrderRuntime } from './replyOrder';
 import { createTelemetrySubsRuntime, type TelemetrySubsRuntime } from './telemetryPushes';
 
+/** What the radio has reported on the current connection. Unlike the session
+ *  model (`state.getDeviceInfo()`), which keeps the last values across a
+ *  reconnect for display, this resets when the link drops, so command gating
+ *  never uses a previous connection's (possibly since-upgraded) firmware. */
+export interface LinkRuntime {
+  /** FIRMWARE_VER_CODE from a RESP_DEVICE_INFO received on this connection;
+   *  0 until one arrives. */
+  firmwareVerCode: number;
+}
+
 /** Per-session mutable state, replacing every former module-level global. */
 export interface SessionRuntime {
+  link: LinkRuntime;
   meshObs: MeshObservations;
   dmObs: DmObservations;
   pendingChannelSends: PendingChannelSends;
@@ -26,12 +38,14 @@ export interface SessionRuntime {
   adminCorr: AdminCorrRuntime;
   replyOrder: ReplyOrderRuntime;
   telemetrySubs: TelemetrySubsRuntime;
+  companionCli: CompanionCliRuntime;
 }
 
 /** Build a fresh runtime bundle for one session — every feature's per-session
  *  mutable state in one place, so nothing leaks across session instances. */
 export function createSessionRuntime(): SessionRuntime {
   return {
+    link: { firmwareVerCode: 0 },
     meshObs: new MeshObservations(),
     dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),
@@ -45,5 +59,6 @@ export function createSessionRuntime(): SessionRuntime {
     adminCorr: createAdminCorrRuntime(),
     replyOrder: createReplyOrderRuntime(),
     telemetrySubs: createTelemetrySubsRuntime(),
+    companionCli: createCompanionCliRuntime(),
   };
 }

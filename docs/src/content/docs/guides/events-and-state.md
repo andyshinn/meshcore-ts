@@ -207,8 +207,8 @@ don't follow a timeout, abort or supersede are never affected.
 
 Firmware v1.18 and later (`FIRMWARE_VER_CODE` 14) also runs CLI commands on the
 connected companion itself. `runCli` sends one line and resolves the radio's
-reply. Nothing goes on the air, so there is no send queue, no `cliSendState`
-and no late-reply bookkeeping; the radio answers at once:
+reply. Nothing goes on the air, so there is no send queue and no
+`cliSendState`:
 
 ```ts
 await session.runCli('get tz.offset'); // '> 0.0' on v1.19, '> 0' on v1.18
@@ -221,17 +221,38 @@ The reply is the firmware's text, verbatim:
 - A command the CLI doesn't know resolves `'Unknown command'`
   (`Features.LOCAL_CLI_UNKNOWN_COMMAND`); it does not reject.
 - A command it handled without writing anything resolves `''`.
-- An optional two-character prefix such as `ab|get name` comes back on the
-  reply (`'ab|> MyNode'`, `'ab|Unknown command'`), so you can tag commands.
 - Reply bytes that aren't valid UTF-8, such as a name stored as raw bytes,
-  decode as U+FFFD. A reply is at most 165 bytes.
+  decode as U+FFFD. A reply is at most 162 bytes (165 for a command with its
+  own prefix, prefix included).
 
-`command` must be 2 to 175 UTF-8 bytes
-(`Features.LOCAL_CLI_MAX_COMMAND_BYTES`) and must not contain NUL; anything
-else throws a `RangeError` before sending. Against a radio that reports an
-older firmware ver code, `runCli` throws before sending. If the ver code isn't
-known yet it sends anyway, and older firmware's `ERR_CODE_UNSUPPORTED_CMD`
-rejects with a `ProtocolError` whose message says "unsupported".
+The CLI reply carries no request id, so the session tags each command with a
+rotating two-character prefix, `XX|`. The firmware copies such a prefix onto
+the front of its reply, and the session takes only the reply carrying the
+command's tag and strips the tag before resolving. A reply that arrives after
+its command timed out or was aborted therefore matches nothing and is dropped,
+instead of answering the next command. You never see the tag. The firmware
+skips leading spaces before it looks for a prefix, so the session drops them
+too.
+
+If a command already starts with its own prefix by the firmware's rule (more
+than 4 bytes, `|` as the third byte, e.g. `ab|get name`), the session sends it
+as is and matches the reply on that prefix. The prefix stays on the reply
+(`'ab|> MyNode'`, `'ab|Unknown command'`). Keep such prefixes unique among
+your commands: a late reply to an earlier command with the same prefix would
+answer a later one.
+
+`command` must not contain NUL. Once leading spaces are dropped it must be 2
+to 172 UTF-8 bytes (`Features.LOCAL_CLI_MAX_COMMAND_BYTES`): one frame holds
+175, and the tag takes 3. A command with its own prefix takes no tag and may
+be 175 bytes. Anything else throws a `RangeError` before sending.
+
+Against a radio that reported an older firmware ver code on the current
+connection, `runCli` throws before sending. Until `DEVICE_INFO` arrives on the
+current connection the ver code is unknown, even if
+`state.getDeviceInfo()` still shows the previous connection's (the radio may
+have been reflashed in between), so `runCli` sends anyway. Older firmware's
+`ERR_CODE_UNSUPPORTED_CMD` then rejects with a `ProtocolError` whose message
+says "unsupported".
 
 `timeoutMs` (default `Models.LOCAL_CLI_TIMEOUT_MS`, 5 s) and `signal` bound the
 wait as they do for `repeaterSendCli`. Aborting does not stop the command:

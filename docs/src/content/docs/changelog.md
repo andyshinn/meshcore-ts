@@ -18,10 +18,12 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **`session.runCli(command, opts?)` runs a command on the radio's own CLI.**
   Firmware v1.18+ (`FIRMWARE_VER_CODE` 14) answers `CMD_RUN_CLI_COMMAND` with
   `RESP_CODE_CLI_REPLY`, and `runCli` resolves that reply text verbatim, e.g.
-  `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. New
-  `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
+  `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. The session
+  tags each command with an `XX|` prefix the firmware reflects, so a late
+  reply to a timed-out command is dropped rather than answering the next one.
+  New `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
   `Models.LOCAL_CLI_TIMEOUT_MS` (5 s), the `Features.LocalCliOptions` type, and
-  `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (175) and
+  `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (172) and
   `Features.LOCAL_CLI_UNKNOWN_COMMAND`. See
   [The radio's own CLI](../guides/events-and-state/#the-radios-own-cli).
 
@@ -63,8 +65,10 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 - **`runCli` resolves `'Unknown command'` rather than rejecting** when the
   radio's CLI doesn't know the command, and `''` when the command wrote no
-  reply. It throws before sending on firmware older than v1.18 and on a
-  command that is not 2-175 UTF-8 bytes or contains NUL.
+  reply. It throws before sending on firmware older than v1.18 (as reported
+  on the current connection) and on a command that contains NUL or, without
+  its leading spaces, is not 2-172 UTF-8 bytes (175 for a command that
+  carries its own `XX|` prefix).
 - **`AdminRole` is now `AclRole`.** `AdminSessionState.role` can be
   `'readOnly'` or `'readWrite'` as well as `'admin'` and `'guest'`. A
   `switch` over it needs the two new cases; code that treated "not admin" as
