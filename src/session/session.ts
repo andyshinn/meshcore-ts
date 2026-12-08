@@ -389,7 +389,7 @@ export class MeshCoreSession {
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
     repeaterAdmin.resetAdmin(this.ctx, 'session stopped');
-    resetTelemetrySubscriptions(this.ctx);
+    resetTelemetrySubscriptions(this.ctx, 'session stopped');
     deviceAdmin.resetDeviceAdmin(this.ctx, 'session stopped');
     pathDiagnostics.resetPathDiagnostics(this.ctx, 'session stopped');
     // Outgoing sends nobody has relayed yet must not survive the session:
@@ -891,7 +891,7 @@ export class MeshCoreSession {
     // Fail in-flight admin awaiters + drop login sessions.
     repeaterAdmin.resetAdmin(this.ctx, reason);
     // Telemetry subscriptions are tracked per connection, like logins.
-    resetTelemetrySubscriptions(this.ctx);
+    resetTelemetrySubscriptions(this.ctx, reason);
     // Resolve in-flight getContactByKey lookups as misses. Left queued, their
     // pre-disconnect stamps would claim the first RESP_ERR after a reconnect.
     while (failPendingContactByKey(this.ctx));
@@ -2377,10 +2377,16 @@ export class MeshCoreSession {
    *  re-subscribe before it lapses, otherwise call this again. Either way
    *  `telemetrySubscriptionEnded` fires when the session stops tracking it.
    *
-   *  Rejects with RangeError for min deltas the node would refuse,
+   *  Requests to one node go out one at a time: a call made while another
+   *  subscribe, renewal or unsubscribe to that node awaits its reply waits
+   *  its turn.
+   *
+   *  Rejects with RangeError for a lifetime under 1 s or min deltas the node
+   *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
    *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
-   *  region configured), and a timeout when it never answers (a guest login,
-   *  or firmware without subscriptions). */
+   *  region configured), a timeout when it never answers (a guest login, or
+   *  firmware without subscriptions), and the disconnect reason when the link
+   *  drops first. */
   async subscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.SubscribeTelemetryOptions,
@@ -2389,7 +2395,9 @@ export class MeshCoreSession {
   }
 
   /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
-   *  when the session tracks none. Rejects when the node doesn't answer. */
+   *  when the session tracks none, after any request to the node still
+   *  awaiting its reply. Rejects when the node doesn't answer; an abort
+   *  before the request goes out changes nothing. */
   async unsubscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.UnsubscribeTelemetryOptions = {},

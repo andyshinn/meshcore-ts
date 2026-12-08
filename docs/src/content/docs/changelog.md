@@ -46,6 +46,11 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   request builders and reply decoders, and the firmware LPP sizing helpers
   (`lppDataSize`, `lppMultiplier`, `lppIsSigned`). See the
   [Telemetry subscriptions guide](../guides/telemetry-subscriptions/).
+  Requests to one node go out one at a time, so the session's record matches
+  the subscription the node kept. `Errors.TelemetryPushAsLoginError` reports
+  a login that the companion answered with one of the node's pushes.
+  `Protocol.LPP_TYPES_UNWATCHABLE` lists the LPP types the firmware can't
+  watch (humidity, polyline).
 
 ### Changed
 
@@ -57,6 +62,12 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `Protocol.findRefusedTextChar` and `Protocol.refusedTextError` run the same
   check, for apps that want to flag the text before sending.
   Channel text is not checked: v1.19 does not check it either.
+- **A trace no longer resolves from another reply with the same tag.**
+  `repeaterTracePath` waited under the same key as binary requests, so a
+  `PUSH_BINARY_RESPONSE` whose tag matched the caller-chosen trace tag (a
+  request reply, or a telemetry push) resolved the trace with raw bytes.
+  Trace waiters are now matched against `PUSH_TRACE_DATA` only, through the
+  new `AdminSessionStore.awaitTrace` / `resolveTrace` / `rejectTrace`.
 - **`encodeAddUpdateContact` throws on an all-zero public key.** That is the
   key of an empty firmware slot. v1.19 skips such slots in every lookup, so
   each write would add a contact that can never be found or removed.
@@ -95,8 +106,19 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   matches those replies by the node's key prefix only (companion
   `MyMesh.cpp` `onContactResponse`), so a push that arrives while a login or
   `GET_STATUS` to the same node is pending is delivered as that reply: a
-  failed login, or a status response holding the push bytes. Avoid logging in
-  again or polling status on a node while it is pushing.
+  failed login, or a status response holding the push bytes. When a push
+  timestamp's low byte is 0 it becomes a successful login. The session
+  recognises its own push tag in that reply and rejects the login with
+  `Errors.TelemetryPushAsLoginError` instead. Avoid logging in again or
+  polling status on a node while it is pushing.
+- **Humidity can't be watched, and hides what follows it.** Firmware 1.19
+  reads a 1-byte humidity value as 2 bytes in its threshold check, so
+  `subscribeTelemetry` rejects `LPP_TYPE.RELATIVE_HUMIDITY` (and polyline)
+  with `RangeError`. Thresholds on values the node reports after a humidity
+  reading (a BME280's pressure, later channels) never trigger.
+- **`timeoutSecs` must be at least 1.** A node handed 0 replaces its
+  subscription with one that has already expired, then answers as if it had
+  refused.
 
 ## 0.11.0
 

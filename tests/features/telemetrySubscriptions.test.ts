@@ -2,7 +2,12 @@ import { Buffer } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { directMessagesFeature } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
-import { registerAdminHooks, repeaterAdminFeature } from '../../src/features/repeaterAdmin';
+import {
+  registerAdminHooks,
+  repeaterAdminFeature,
+  repeaterLogin,
+  repeaterTracePath,
+} from '../../src/features/repeaterAdmin';
 import { pushTagHexOf, resetTelemetrySubscriptions } from '../../src/features/telemetryPushes';
 import {
   getTelemetrySubscription,
@@ -11,12 +16,13 @@ import {
   TELEMETRY_RENEW_RETRY_MS,
   unsubscribeTelemetry,
 } from '../../src/features/telemetrySubscriptions';
-import { TelemetrySubscribeRefusedError } from '../../src/model/errors';
+import { TelemetryPushAsLoginError, TelemetrySubscribeRefusedError } from '../../src/model/errors';
 import { ADMIN_REPLY_TIMEOUT_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { PUSH, REQ_TYPE } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
 import { addContact, makeFeatureCtx, PK } from '../support/featureCtx';
+import { flush } from '../support/harness';
 
 const KEY = `c:${PK}`;
 const DELTAS = [{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.05 }];
@@ -49,13 +55,27 @@ function answer(ctx: FeatureContext, body: Buffer): void {
   repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResponse(tag.toString('hex'), body), ctx);
 }
 
-/** Only the RESP_SENT: the node never answers. */
-function sentOnly(ctx: FeatureContext): void {
+/** Only the RESP_SENT: the node never answers (or answers later, via
+ *  {@link reply} with the returned tag). */
+function sentOnly(ctx: FeatureContext): string {
   const sent = Buffer.alloc(10);
   sent[0] = 0x06;
   sent.writeUInt32LE(nextTag++, 2);
   directMessagesFeature.handle(0x06, sent, ctx);
+  return sent.subarray(2, 6).toString('hex');
 }
+
+/** The node's reply to a request whose RESP_SENT carried `tagHex`. */
+function reply(ctx: FeatureContext, tagHex: string, body: Buffer): void {
+  repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResponse(tagHex, body), ctx);
+}
+
+/** The min delta a SUBSCRIBE write asks for on its first (voltage) entry. */
+function voltageDeltaOf(write: Buffer): number {
+  return write.subarray(33).readUInt16BE(11) / 100;
+}
+
+const volts = (delta: number) => [{ channel: 1, type: LPP_TYPE.VOLTAGE, delta }];
 
 function binaryResponse(tagHex: string, body: Buffer): Buffer {
   return Buffer.concat([Buffer.from([PUSH.BINARY_RESPONSE, 0]), Buffer.from(tagHex, 'hex'), body]);
@@ -235,5 +255,268 @@ describe('resetTelemetrySubscriptions', () => {
     resetTelemetrySubscriptions(ctx);
     expect(ended).toEqual([{ contactKey: KEY, pushTagHex: sub.pushTagHex, reason: 'disconnected' }]);
     expect(ctx.rt.telemetrySubs.tagByContact.size).toBe(0);
+  });
+});
+
+describe('one operation per contact at a time', () => {
+  it('sends overlapping subscribes one by one, so the session keeps what the node keeps', async () => {
+    const { ctx, writes } = setup();
+    const a = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.05) });
+    const b = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.5) });
+    const c = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.05) });
+    expect(writes).toHaveLength(1);
+    answer(ctx, grant(600));
+    await flush();
+    expect(writes).toHaveLength(2);
+    answer(ctx, grant(600));
+    await flush();
+    expect(writes).toHaveLength(3);
+    answer(ctx, grant(600));
+    expect((await a).minDeltas[0].delta).toBe(0.05);
+    expect((await b).minDeltas[0].delta).toBe(0.5);
+    expect((await c).minDeltas[0].delta).toBe(0.05);
+    expect(writes.map(voltageDeltaOf)).toEqual([0.05, 0.5, 0.05]);
+    expect(getTelemetrySubscription(ctx, KEY)?.minDeltas[0].delta).toBe(0.05);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a manual re-subscribe waits for an in-flight renewal, whose old thresholds then lose', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.05), timeoutSecs: 300, autoRenew: true });
+    answer(ctx, grant(300));
+    await p;
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(writes).toHaveLength(2); // the renewal, with the old 0.05 V
+    const renewalTag = sentOnly(ctx);
+    const manual = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.5), timeoutSecs: 300 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toHaveLength(2);
+    reply(ctx, renewalTag, grant(300));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toHaveLength(3);
+    expect(voltageDeltaOf(writes[2])).toBe(0.5);
+    answer(ctx, grant(300));
+    await manual;
+    expect(getTelemetrySubscription(ctx, KEY)).toMatchObject({ autoRenew: false, minDeltas: volts(0.5) });
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('an unsubscribe waits for a pending subscribe, so a late grant cannot revive it', async () => {
+    const { ctx, writes, ended } = setup();
+    const s = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    const u = unsubscribeTelemetry(ctx, KEY);
+    expect(writes).toHaveLength(1);
+    answer(ctx, grant(600));
+    const sub = await s;
+    await flush();
+    expect(writes[1].subarray(33).toString('hex')).toBe('09');
+    answer(ctx, Buffer.alloc(10));
+    await u;
+    expect(ended).toEqual([{ contactKey: KEY, pushTagHex: sub.pushTagHex, reason: 'unsubscribed' }]);
+    expect(listTelemetrySubscriptions(ctx)).toEqual([]);
+  });
+
+  it('operations on different contacts do not wait for each other', async () => {
+    const { ctx, state, writes } = setup();
+    const other = addContact(state, {
+      key: `c:${'ee'.repeat(32)}`,
+      kind: 'repeater',
+      name: 'Valley',
+      publicKeyHex: 'ee'.repeat(32),
+    });
+    void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch(() => {});
+    void subscribeTelemetry(ctx, other.key, { minDeltas: DELTAS }).catch(() => {});
+    expect(writes).toHaveLength(2);
+    resetTelemetrySubscriptions(ctx);
+  });
+});
+
+describe('disconnects during an operation', () => {
+  it('a grant that lands in the same turn as a disconnect installs nothing', async () => {
+    vi.useFakeTimers();
+    const { ctx, ended } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, autoRenew: true });
+    answer(ctx, grant(3600));
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await expect(p).rejects.toThrow('link lost');
+    expect(listTelemetrySubscriptions(ctx)).toEqual([]);
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+    expect(ended).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0); // no expiry or renewal timers left behind
+  });
+
+  it('an operation queued before a disconnect never goes out', async () => {
+    const { ctx, writes } = setup();
+    const a = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    const b = unsubscribeTelemetry(ctx, KEY);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    answer(ctx, grant(600));
+    await expect(a).rejects.toThrow('link lost');
+    await expect(b).rejects.toThrow('link lost');
+    expect(writes).toHaveLength(1);
+  });
+});
+
+describe('renewal replies around expiry', () => {
+  it('keeps a renewal whose reply arrives after the old grant ran out', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes, ended } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60, autoRenew: true });
+    answer(ctx, grant(60));
+    const sub = await p;
+    // Renewal 20 % early: at 48 s. The node applies it, but its reply takes
+    // until 61 s, past the old expiry.
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(writes).toHaveLength(2);
+    const tag = sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(ended).toEqual([]);
+    reply(ctx, tag, grant(60));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toEqual([]);
+    expect(getTelemetrySubscription(ctx, KEY)).toMatchObject({
+      pushTagHex: sub.pushTagHex,
+      expiresAt: Date.now() + 60_000,
+    });
+    // ...and it keeps renewing.
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(writes).toHaveLength(3);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('ends as expired, with the error, when that renewal fails after expiry', async () => {
+    vi.useFakeTimers();
+    const { ctx, ended } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60, autoRenew: true });
+    answer(ctx, grant(60));
+    const sub = await p;
+    await vi.advanceTimersByTimeAsync(48_000);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(ended).toEqual([]);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(ended).toEqual([
+      { contactKey: KEY, pushTagHex: sub.pushTagHex, reason: 'expired', error: expect.stringMatching(/timed out/) },
+    ]);
+    expect(getTelemetrySubscription(ctx, KEY)).toBeNull();
+  });
+});
+
+describe('argument and abort checks change nothing', () => {
+  it('rejects a lifetime under 1 s before sending (a node would overwrite, then answer 0)', async () => {
+    const { ctx, writes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    const sub = await p;
+    for (const timeoutSecs of [0, 0.5, -1]) {
+      await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs })).rejects.toThrow(RangeError);
+    }
+    expect(writes).toHaveLength(1);
+    expect(getTelemetrySubscription(ctx, KEY)).toEqual(sub);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('an already-aborted unsubscribe sends nothing and keeps auto-renew', async () => {
+    const { ctx, writes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, autoRenew: true });
+    answer(ctx, grant(600));
+    await p;
+    const reason = new Error('nope');
+    await expect(unsubscribeTelemetry(ctx, KEY, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    expect(writes).toHaveLength(1);
+    expect(getTelemetrySubscription(ctx, KEY)?.autoRenew).toBe(true);
+    expect(ctx.rt.telemetrySubs.byContact.get(KEY)?.renewTimer).not.toBeNull();
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('an unsubscribe aborted while queued rejects at once and sends nothing', async () => {
+    const { ctx, writes } = setup();
+    const first = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, autoRenew: true });
+    const controller = new AbortController();
+    const u = unsubscribeTelemetry(ctx, KEY, { signal: controller.signal });
+    controller.abort();
+    await expect(u).rejects.toMatchObject({ name: 'AbortError' });
+    answer(ctx, grant(600));
+    await first;
+    await flush();
+    expect(writes).toHaveLength(1);
+    expect(getTelemetrySubscription(ctx, KEY)?.autoRenew).toBe(true);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('an already-aborted subscribe reserves no push tag', async () => {
+    const { ctx, writes } = setup();
+    await expect(
+      subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: AbortSignal.abort(new Error('nope')) }),
+    ).rejects.toThrow('nope');
+    expect(writes).toEqual([]);
+    expect(ctx.rt.telemetrySubs.tagByContact.size).toBe(0);
+  });
+});
+
+describe('push tags in other replies', () => {
+  const PREFIX = PK.slice(0, 12);
+
+  /** PUSH_LOGIN_SUCCESS as the companion builds it from a push whose
+   *  timestamp low byte is 0: the push tag where the server clock goes, and
+   *  timestamp byte 2 as the permissions byte (0x17 → admin bits). */
+  function loginSuccessFromPush(pushTagHex: string): Buffer {
+    return Buffer.concat([
+      Buffer.from([PUSH.LOGIN_SUCCESS, 0x17]),
+      Buffer.from(PREFIX, 'hex'),
+      Buffer.from(pushTagHex, 'hex'),
+      Buffer.from([0x6b, 0x12]),
+    ]);
+  }
+
+  it('a login answered by a telemetry push rejects instead of reporting an admin login', async () => {
+    const { ctx, admin } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    const sub = await p;
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(sub.pushTagHex), ctx);
+    const err = await login.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TelemetryPushAsLoginError);
+    expect(err).toMatchObject({ contactKey: KEY, pushTagHex: sub.pushTagHex });
+    expect(admin.getSession(KEY)).toBeNull();
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a login reply whose server clock is not our push tag still logs in', async () => {
+    const { ctx, admin } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    await p;
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush('00e8176b'), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+    expect(admin.getSession(KEY)).not.toBeNull();
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a trace whose tag equals a push tag is not resolved by the push', async () => {
+    const { ctx, pushes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    const sub = await p;
+    const tag = Buffer.from(sub.pushTagHex, 'hex').readUInt32LE(0);
+    const trace = repeaterTracePath(ctx, { tag, authCode: 7, pathHex: 'aa' });
+    await flush();
+    reply(ctx, sub.pushTagHex, pushBody(1_780_000_000, '01740192'));
+    expect(pushes).toHaveLength(1);
+    // PUSH_TRACE_DATA: [0x89][0][path_len][flags 0][tag][auth][hashes][snrs][final snr].
+    const traceFrame = Buffer.alloc(15);
+    traceFrame[0] = PUSH.TRACE_DATA;
+    traceFrame[2] = 1;
+    traceFrame.writeUInt32LE(tag, 4);
+    traceFrame.writeUInt32LE(7, 8);
+    traceFrame[12] = 0xaa;
+    traceFrame.writeInt8(8, 13);
+    traceFrame.writeInt8(12, 14);
+    repeaterAdminFeature.handle(PUSH.TRACE_DATA, traceFrame, ctx);
+    await expect(trace).resolves.toMatchObject({ tagHex: sub.pushTagHex });
+    resetTelemetrySubscriptions(ctx);
   });
 });

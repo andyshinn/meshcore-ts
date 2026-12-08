@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { contactKindToAdvType } from '../model/contacts';
-import { ProtocolError } from '../model/errors';
+import { ProtocolError, TelemetryPushAsLoginError } from '../model/errors';
 import {
   ADMIN_REPLY_TIMEOUT_MS,
   ADMIN_SENT_TIMEOUT_MS,
@@ -49,7 +49,7 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
-import { routeTelemetryPush } from './telemetryPushes';
+import { pushTagContactFor, routeTelemetryPush } from './telemetryPushes';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -1111,7 +1111,7 @@ export async function repeaterTracePath(
   const tagHex = Buffer.alloc(4);
   tagHex.writeUInt32LE(opts.tag >>> 0, 0);
   const tag = tagHex.toString('hex');
-  const wait = ctx.admin.awaitTag<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
+  const wait = ctx.admin.awaitTrace<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
   // As in repeaterLogin: a RESP_ERR may reject `wait` mid-write.
   wait.catch(() => {});
   // CMD_SEND_TRACE_PATH answers with RESP_SENT (or RESP_ERR ILLEGAL_ARG /
@@ -1119,14 +1119,14 @@ export async function repeaterTracePath(
   const slot = parkAdminSent(ctx, 'trace', {
     onSent: () => {},
     fail: (err) => {
-      if (err instanceof ProtocolError) ctx.admin.rejectTag(tag, err);
+      if (err instanceof ProtocolError) ctx.admin.rejectTrace(tag, err);
     },
   });
   try {
     await ctx.writeFrame(buildSendTracePath({ tag: opts.tag, authCode: opts.authCode, flags: opts.flags, path }));
   } catch (err) {
     unparkAdminSent(ctx, slot);
-    ctx.admin.rejectTag(tag, err as Error);
+    ctx.admin.rejectTrace(tag, err as Error);
   }
   return wait;
 }
@@ -1240,7 +1240,19 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.LOGIN_SUCCESS) {
       const parsed = parseLoginSuccess(frame);
-      if (parsed) ctx.admin.resolveLogin(parsed.pubKeyPrefixHex, parsed);
+      if (!parsed) return;
+      // A telemetry push that reached the radio while a login to its node was
+      // pending is reported as that login's reply (TelemetryPushAsLoginError).
+      // Its push tag sits where a real reply has the node's clock, and the
+      // role byte is a timestamp byte, so it must not log us in.
+      const tag = parsed.serverTagHex;
+      const pushContact = tag !== null ? pushTagContactFor(ctx, tag, parsed.pubKeyPrefixHex) : undefined;
+      if (tag !== null && pushContact !== undefined) {
+        ctx.log.warn(`login reply from ${pushContact} is a telemetry push (tag ${tag}); login failed`);
+        ctx.admin.rejectLogin(parsed.pubKeyPrefixHex, new TelemetryPushAsLoginError(pushContact, tag));
+        return;
+      }
+      ctx.admin.resolveLogin(parsed.pubKeyPrefixHex, parsed);
       return;
     }
     if (code === PUSH.LOGIN_FAIL) {
@@ -1261,7 +1273,7 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.TRACE_DATA) {
       const parsed = parseTraceData(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed);
+      if (parsed) ctx.admin.resolveTrace(parsed.tagHex, parsed);
       return;
     }
     if (code === PUSH.RAW_DATA) {

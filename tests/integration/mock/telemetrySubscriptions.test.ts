@@ -47,6 +47,8 @@ async function repeaterLoggedIn(
 }
 
 describe.each(REACHES)('repeater telemetry subscription (fw-1.19), %s', (reach) => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
   test('subscribe, receive pushes on change, unsubscribe', async ({ world, radio, transport }) => {
     const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport }, { reach });
 
@@ -93,6 +95,8 @@ describe.each(REACHES)('repeater telemetry subscription (fw-1.19), %s', (reach) 
 });
 
 describe('repeater telemetry subscription (fw-1.19)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
   test('a read-only client may subscribe', async ({ world, radio, transport }) => {
     const { session, key } = await repeaterLoggedIn({ world, radio, transport }, { password: '', acl: 'read-only' });
     expect(session.admin.getSession(key)).toMatchObject({ aclPermissionsBits: PERM_ACL.READ_ONLY });
@@ -211,6 +215,32 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
     expect(byKey.get(keys[1])?.pushTagHex).toBe(subs[1].pushTagHex);
   });
 
+  test('a link drop in the turn the grant arrives installs nothing', async ({ world, radio, transport }) => {
+    // Drop the link from inside the session's own frame handling, right after
+    // it has taken in the SUBSCRIBE reply: the grant is in hand, but the
+    // session has already torn the connection down when it would commit it.
+    let dropOnGrant = false;
+    const onData = transport.onData.bind(transport);
+    transport.onData = (cb) =>
+      onData((chunk) => {
+        cb(chunk);
+        if (dropOnGrant && chunk[0] === 0x8c) {
+          dropOnGrant = false;
+          transport.faults.disconnect();
+        }
+      });
+    const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
+    dropOnGrant = true;
+    const result = untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, autoRenew: true }));
+    await expect(result).rejects.toThrow('transport disconnected');
+    expect(radio).toHaveReceivedCommand('SEND_BINARY_REQ', (c) => c.data[0] === REQ_TYPE.SUBSCRIBE);
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+    expect(events.of('telemetrySubscriptionEnded')).toEqual([]);
+    // No renewal fires later on the dead subscription.
+    await settle(2 * 3600_000);
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(1);
+  });
+
   test('a disconnect ends tracked subscriptions', async ({ world, radio, transport }) => {
     const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
     const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, autoRenew: true }));
@@ -255,6 +285,8 @@ async function sensorLoggedIn({ world, radio, transport }: Fixtures, password = 
 const TEMP_DELTA = [{ channel: 2, type: LPP_TYPE.TEMPERATURE, delta: 0.5 }];
 
 describe('sensor telemetry subscription (fw-1.19)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
   test('admin subscribes and gets pushes when the watched reading moves', async ({ world, radio, transport }) => {
     const { session, events, probe, key } = await sensorLoggedIn({ world, radio, transport });
     const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA, timeoutSecs: 600 }));

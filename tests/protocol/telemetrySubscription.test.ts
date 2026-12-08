@@ -9,6 +9,7 @@ import {
   encodeTelemetryMinDeltas,
   isPushTag,
   LPP_TYPE,
+  LPP_TYPES_UNWATCHABLE,
   parseSubscribeResponse,
   parseTelemetryPush,
   TELEM_CHANNEL_SELF,
@@ -39,10 +40,24 @@ describe('encodeTelemetryMinDeltas', () => {
     const bytes = encodeTelemetryMinDeltas([
       { channel: TELEM_CHANNEL_SELF, type: LPP_TYPE.VOLTAGE, delta: 0.05 },
       { channel: 2, type: LPP_TYPE.TEMPERATURE, delta: 0.5 },
-      { channel: 3, type: LPP_TYPE.RELATIVE_HUMIDITY, delta: 2 },
+      { channel: 3, type: LPP_TYPE.BAROMETRIC_PRESSURE, delta: 2 },
     ]);
-    // voltage 0.05 V × 100 = 5; temperature 0.5 °C × 10 = 5; humidity 2 % × 10 = 20.
-    expect(bytes.toString('hex')).toBe('0174000502670005036800' + '14');
+    // voltage 0.05 V × 100 = 5; temperature 0.5 °C × 10 = 5; pressure 2 hPa × 10 = 20.
+    expect(bytes.toString('hex')).toBe('0174000502670005037300' + '14');
+  });
+
+  it('rejects types the firmware sizes differently from the reading (humidity, polyline)', () => {
+    // LPPData::getDataSize says 2 bytes for humidity; the CayenneLPP reading
+    // holds 1, so the node can't honour the threshold.
+    for (const type of [LPP_TYPE.RELATIVE_HUMIDITY, 240]) {
+      expect(LPP_TYPES_UNWATCHABLE.has(type)).toBe(true);
+      expect(() =>
+        encodeTelemetryMinDeltas([
+          { channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.05 },
+          { channel: 2, type, delta: 2 },
+        ]),
+      ).toThrow(new RegExp(`LPP type ${type} can't be watched`));
+    }
   });
 
   it('rounds to the type resolution rather than truncating float error', () => {

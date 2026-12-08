@@ -41,7 +41,31 @@ smallest change that triggers a push, in the type's unit. The node accepts 3
 to 14 bytes of thresholds. Most types take 4 bytes, so you can watch three
 values; `subscribeTelemetry` throws `RangeError` before sending anything the
 node would refuse. Thresholds are rounded to the firmware's resolution
-(0.01 V, 0.1 °C, …).
+(0.01 V, 0.1 °C, …). `timeoutSecs` must be at least 1: a node handed 0
+replaces its subscription with one that has already expired, then answers as
+if it had refused.
+
+### Readings the node can't watch
+
+As of firmware 1.19, the node's threshold check sizes two LPP types
+differently from the reading it looks them up in
+(`LPPDataHelpers.h` `getDataSize`):
+
+- **Relative humidity** (`LPP_TYPE.RELATIVE_HUMIDITY`) is 1 byte in the
+  reading but 2 bytes to the check, so a humidity threshold can't hold: a
+  0.5 % step looks like a change of 25.6.
+- **Polyline** (type 240) has a variable length in the reading but a fixed
+  8 bytes to the check.
+
+`subscribeTelemetry` and `encodeTelemetryMinDeltas` reject both with
+`RangeError` (`Protocol.LPP_TYPES_UNWATCHABLE`). Watch out for them in the
+node's reading, too: the node walks its reading record by record, and steps
+one byte too far past a humidity record. Every value it reports **after** a
+humidity reading is then never found, so thresholds on those values never
+trigger. On a BME280 or BME680 that is everything after temperature on its
+channel (pressure, altitude, gas) and every later channel. The node's own
+values on channel 1 (`TELEM_CHANNEL_SELF`) come first and are not affected.
+Check the order with `sendTelemetryReq` before you rely on a threshold.
 
 The first push usually comes within a minute: the node compares against a
 zeroed snapshot at first. A push carries the whole telemetry reading, not
@@ -53,6 +77,13 @@ sensors, have no movement detection.
 Each push reaches the radio with only a 4-byte push tag, not the sender's
 key. The session picks a random tag for each node, so subscriptions to
 several nodes at once each report under their own `contactKey`.
+
+The session sends subscribe, renew and unsubscribe requests to one node one
+at a time. A request waits until the previous one's reply has arrived or
+timed out. The node keeps only the last subscription it accepted, so this
+keeps the session's record in step with the node's. If you call
+`subscribeTelemetry` twice in a row, the second call goes out after the first
+one's reply. Requests to different nodes don't wait for each other.
 
 ## When it fails
 
@@ -66,11 +97,22 @@ several nodes at once each report under their own `contactKey`.
   login.
 - **A push lands as a login or status reply.** The companion matches a
   pending login or `GET_STATUS` reply by the node's 4-byte key prefix only
-  (companion `MyMesh.cpp` `onContactResponse`), not by tag. A push from that
-  node while one is pending is delivered as that reply instead of a
-  `telemetryPush`: a failed login, or a status response holding the push
-  bytes. Avoid logging in again or polling status on a node while it is
-  pushing.
+  (companion `MyMesh.cpp` `onContactResponse`), not by tag. If the node sends
+  a push while one of those replies is pending, the companion delivers the
+  push as that reply instead of as a `telemetryPush`. The radio then stops
+  waiting for the real reply, so that request fails:
+  - Usually the push becomes a failed login, or a status response holding
+    the push bytes.
+  - When the push timestamp's low byte is 0, the push becomes a *successful*
+    login. Its permissions byte comes from the timestamp, so it can claim
+    admin. The push tag sits where a real reply has the node's clock. The
+    session recognises its own push tag there and rejects the login with
+    `Errors.TelemetryPushAsLoginError`; log in again.
+  - The session can't catch every case. It can't recognise a push tag from
+    an earlier connection, and a few pushes match the legacy 8-byte login
+    reply, which carries no tag.
+
+  Avoid logging in again or polling status on a node while it is pushing.
 
 ## Expiry and renewal
 
@@ -95,19 +137,29 @@ the subscription still lapses, `telemetrySubscriptionEnded` fires with
 `subscribeTelemetry` again on the same node does the same thing by hand, and
 can change the thresholds.
 
+While a request to the node is still waiting for its reply, the session holds
+back `'expired'`. The node may have applied a renewal just before the old
+grant ran out, with its reply arriving just after. If the reply extends the
+subscription, nothing ends. If the request fails, the subscription ends then.
+The reply wait is bounded by `replyTimeoutMs`.
+
 ## Unsubscribe and disconnects
 
 ```ts
 await session.unsubscribeTelemetry(key);
 ```
 
-Once the node acknowledges, the session stops routing the tag and emits
-`telemetrySubscriptionEnded` with `reason: 'unsubscribed'`. The request goes
-out even when the session tracks no subscription, so you can stop one left
-over from an earlier connection.
+Auto-renewal stops when the request goes out. Once the node acknowledges,
+the session stops routing the tag and emits `telemetrySubscriptionEnded` with
+`reason: 'unsubscribed'`. If you abort the `signal` before the request goes
+out, nothing changes. The request goes out even when the session tracks no
+subscription, so you can stop one left over from an earlier connection.
 
 Subscriptions belong to one connection, like logins. When the link drops or
 the session stops, every subscription ends with `reason: 'disconnected'`.
+A `subscribeTelemetry` or `unsubscribeTelemetry` call still in progress
+rejects with the disconnect reason. This holds even if the node's grant
+arrived in the same moment, so nothing from the old connection is installed.
 The node keeps pushing until its expiry, but the session no longer knows the
 tag, so log in and subscribe again after reconnecting.
 
