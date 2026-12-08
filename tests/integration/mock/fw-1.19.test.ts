@@ -52,7 +52,7 @@ describe('fw-1.19 read-only password logins', () => {
     await settle(1_000);
 
     await expect(untilSettled(session.repeaterSendCli(key, 'get ro.password'))).resolves.toBe('> ');
-    // simple_repeater CommonCLI.cpp:501-503: must differ from the admin password.
+    // helpers/CommonCLI.cpp:502-506: must differ from the admin and guest passwords.
     await expect(untilSettled(session.repeaterSendCli(key, 'set ro.password hunter2'))).resolves.toBe(
       'Error, must differ from admin and guest passwords',
     );
