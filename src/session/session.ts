@@ -852,6 +852,8 @@ export class MeshCoreSession {
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
     this.connectionGen += 1;
+    // The next connection may be to an upgraded (or different) radio.
+    this.rt.link.firmwareVerCode = 0;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -2247,9 +2249,16 @@ export class MeshCoreSession {
    *  when it handled it without writing a reply. Use `reboot()` rather than
    *  `runCli('reboot')`: the radio reboots without replying.
    *
-   *  Throws an Error before sending when the radio reports a firmware ver code
-   *  below 14, and a RangeError when `command` contains NUL or is not 2-175
-   *  UTF-8 bytes. Rejects with ProtocolError on RESP_ERR (firmware without the
+   *  The session tags the command with a rotating `XX|` prefix the firmware
+   *  reflects, takes only the reply carrying it and strips it, so a late reply
+   *  to an earlier command is dropped. A command with its own `XX|` prefix is
+   *  sent as is and resolves with that prefix on the reply. Leading spaces are
+   *  dropped, as the firmware would.
+   *
+   *  Throws an Error before sending when the radio reported a firmware ver
+   *  code below 14 on the current connection, and a RangeError when `command`
+   *  contains NUL or, without leading spaces, is not 2-172 UTF-8 bytes (175
+   *  with its own prefix). Rejects with ProtocolError on RESP_ERR (firmware without the
    *  command answers ERR_CODE_UNSUPPORTED_CMD and the message says
    *  "unsupported"), ProtocolTimeoutError after `timeoutMs` (default
    *  `Models.LOCAL_CLI_TIMEOUT_MS`), `signal.reason` on abort, or an Error when

@@ -97,7 +97,8 @@ export async function subscribeTelemetry(
   const rt = ctx.rt.telemetrySubs;
   const timeoutSecs = opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS;
   const minDeltas = opts.minDeltas.map((d) => ({ channel: d.channel, type: d.type, delta: d.delta }));
-  const pushTag = rt.tagByContact.get(contactKey) ?? newPushTag(ctx);
+  const existingTag = rt.tagByContact.get(contactKey);
+  const pushTag = existingTag ?? newPushTag(ctx);
   // Validate before anything goes on the air or into the routing table.
   buildSubscribeReqData({ pushTag, timeoutSecs, minDeltas });
   // Route the tag before sending: if the reply is lost but the node accepted,
@@ -106,7 +107,16 @@ export async function subscribeTelemetry(
   rt.tagByContact.set(contactKey, pushTag);
   rt.contactByTag.set(tagHex, contactKey);
 
-  const grant = await requestSubscription(ctx, contactKey, pushTag, timeoutSecs, minDeltas, opts);
+  let grant: { grantedSecs: number; scopeName: string };
+  try {
+    grant = await requestSubscription(ctx, contactKey, pushTag, timeoutSecs, minDeltas, opts);
+  } catch (err) {
+    // An explicit refusal means the node holds no subscription under a tag
+    // minted just now, so don't keep routing it. (A timeout keeps the route:
+    // the node may have accepted and only the reply was lost.)
+    if (err instanceof TelemetrySubscribeRefusedError && existingTag === undefined) dropRouting(ctx, contactKey);
+    throw err;
+  }
   const previous = rt.byContact.get(contactKey);
   if (previous) {
     previous.retired = true;

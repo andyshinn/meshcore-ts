@@ -85,6 +85,11 @@ describe('encodeTelemetryMinDeltas', () => {
     expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: -1 }])).toThrow(RangeError);
     expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: Number.NaN }])).toThrow(RangeError);
     expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 700 }])).toThrow(/does not fit/);
+    // Signed 2-byte temperature (× 10): 3276.7 is the largest delta that reads back positive.
+    expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.TEMPERATURE, delta: 3276.7 }])).not.toThrow();
+    expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.TEMPERATURE, delta: 3276.8 }])).toThrow(
+      /does not fit/,
+    );
     expect(() => encodeTelemetryMinDeltas([{ channel: 256, type: LPP_TYPE.VOLTAGE, delta: 1 }])).toThrow(RangeError);
     expect(() => encodeTelemetryMinDeltas([{ channel: 1, type: 1.5, delta: 1 }])).toThrow(RangeError);
   });

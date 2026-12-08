@@ -123,6 +123,9 @@ describe('subscribeTelemetry', () => {
     answer(ctx, Buffer.alloc(12));
     await expect(p).rejects.toBeInstanceOf(TelemetrySubscribeRefusedError);
     expect(listTelemetrySubscriptions(ctx)).toEqual([]);
+    // The freshly minted push tag is forgotten: the node holds nothing under it.
+    expect(ctx.rt.telemetrySubs.tagByContact.size).toBe(0);
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
   });
 
   it('rejects invalid deltas without writing', async () => {

@@ -91,6 +91,7 @@ export const deviceInfoFeature: Feature = {
   handle: (_code, frame, ctx) => {
     const parsed = decodeDeviceInfo(frame);
     if (!parsed) return;
+    ctx.rt.link.firmwareVerCode = parsed.firmwareVerCode;
     const prev = ctx.state.getDeviceInfo();
     const next = {
       ...prev,

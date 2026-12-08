@@ -7,16 +7,45 @@ import { deliver, flush, makeSession } from '../support/harness';
 const cliReply = (text: string | Buffer) =>
   Buffer.concat([Buffer.from([Protocol.RESP.CLI_REPLY]), typeof text === 'string' ? Buffer.from(text, 'utf8') : text]);
 
-/** A started, connected session whose radio reports `verCode`. */
-function connected(verCode = 14): ReturnType<typeof makeSession> {
+const deviceInfo = (verCode: number) => Buffer.from([Protocol.RESP.DEVICE_INFO, verCode, 50, 40]);
+
+/** A started, connected session whose radio reported `verCode` in DEVICE_INFO
+ *  on this connection (none when `verCode` is undefined). */
+function connected(verCode: number | undefined = 14): ReturnType<typeof makeSession> {
   const h = makeSession();
   h.transport.setState('connected');
-  h.session.state.setDeviceInfo({ ...Models.DEFAULT_DEVICE_INFO, firmwareVerCode: verCode });
+  if (verCode !== undefined) deliver(h.transport, deviceInfo(verCode));
   return h;
 }
 
 function cliFrames(transport: ReturnType<typeof makeSession>['transport']): Buffer[] {
   return transport.sent.filter((f) => f[0] === Protocol.CMD.RUN_CLI_COMMAND).map((f) => Buffer.from(f));
+}
+
+/** The command texts written, tags included. */
+const cliTexts = (transport: ReturnType<typeof makeSession>['transport']): string[] =>
+  cliFrames(transport).map((f) => f.subarray(1).toString('utf8'));
+
+/** The radio's reply to the `n`th CLI command written: its `XX|` tag reflected
+ *  in front of `text` (fw: companion_radio/MyMesh.cpp:2073-2078). */
+function replyTo(transport: ReturnType<typeof makeSession>['transport'], n: number, text: string): Buffer {
+  const sent = cliFrames(transport)[n];
+  return cliReply(Buffer.concat([sent.subarray(1, 4), Buffer.from(text, 'utf8')]));
+}
+
+/** Settled state of a promise without awaiting it. */
+async function settled(p: Promise<unknown>): Promise<boolean> {
+  let done = false;
+  p.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  await flush();
+  return done;
 }
 
 describe('companion CLI codes', () => {
@@ -36,7 +65,6 @@ describe('encodeRunCliCommand', () => {
   it('accepts 2 to 175 bytes, counting UTF-8 bytes', () => {
     expect(encodeRunCliCommand('ab')).toHaveLength(3);
     expect(encodeRunCliCommand('x'.repeat(175))).toHaveLength(176);
-    expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(175);
     expect(() => encodeRunCliCommand('x'.repeat(176))).toThrow(RangeError);
     // 88 two-byte characters = 176 bytes
     expect(() => encodeRunCliCommand('é'.repeat(88))).toThrow(/at most 175 UTF-8 bytes, got 176/);
@@ -76,42 +104,140 @@ describe('decodeCliReply', () => {
 });
 
 describe('session.runCli', () => {
-  it('sends the command and resolves the reply text', async () => {
+  it('tags the command, matches the reply on the tag and strips it', async () => {
     const { session, transport } = connected();
     const p = session.runCli('get tz.offset');
     await flush();
-    expect(cliFrames(transport).map((f) => f.subarray(1).toString())).toEqual(['get tz.offset']);
-    deliver(transport, cliReply('> 0'));
+    expect(cliTexts(transport)).toEqual(['00|get tz.offset']);
+    deliver(transport, cliReply('00|> 0'));
     await expect(p).resolves.toBe('> 0');
   });
 
-  it('resolves "Unknown command" verbatim, prefix included', async () => {
+  it('rotates the tag per command', async () => {
     const { session, transport } = connected();
-    const a = session.runCli('frobnicate');
-    const b = session.runCli('ab|frobnicate');
-    await flush();
-    deliver(transport, cliReply('Unknown command'));
-    deliver(transport, cliReply('ab|Unknown command'));
-    await expect(a).resolves.toBe(Features.LOCAL_CLI_UNKNOWN_COMMAND);
-    await expect(b).resolves.toBe('ab|Unknown command');
+    for (const cmd of ['ver', 'board', 'get name']) {
+      const p = session.runCli(cmd);
+      await flush();
+      deliver(transport, replyTo(transport, cliFrames(transport).length - 1, 'ok'));
+      await p;
+    }
+    expect(cliTexts(transport)).toEqual(['00|ver', '01|board', '02|get name']);
   });
 
-  it('resolves an empty reply as ""', async () => {
+  it('resolves "Unknown command" without the tag', async () => {
+    const { session, transport } = connected();
+    const p = session.runCli('frobnicate');
+    await flush();
+    deliver(transport, replyTo(transport, 0, 'Unknown command'));
+    await expect(p).resolves.toBe(Features.LOCAL_CLI_UNKNOWN_COMMAND);
+  });
+
+  it('resolves an empty reply (the tag alone) as ""', async () => {
     const { session, transport } = connected();
     const p = session.runCli('xx');
     await flush();
-    deliver(transport, Buffer.from([Protocol.RESP.CLI_REPLY]));
+    expect(cliTexts(transport)).toEqual(['00|xx']);
+    deliver(transport, cliReply('00|'));
     await expect(p).resolves.toBe('');
   });
 
-  it('matches concurrent commands to replies in order', async () => {
+  it('drops leading spaces, as the firmware does before reading the prefix', async () => {
+    const { session, transport } = connected();
+    const p = session.runCli('   get name');
+    await flush();
+    expect(cliTexts(transport)).toEqual(['00|get name']);
+    deliver(transport, replyTo(transport, 0, '> Node'));
+    await expect(p).resolves.toBe('> Node');
+  });
+
+  it('matches concurrent commands to their replies by tag, in any order', async () => {
     const { session, transport } = connected();
     const a = session.runCli('get name');
     const b = session.runCli('ver');
     await flush();
-    deliver(transport, cliReply('> Node'));
-    deliver(transport, cliReply('v1.19.0'));
+    deliver(transport, replyTo(transport, 1, 'v1.19.0'));
+    deliver(transport, replyTo(transport, 0, '> Node'));
     await expect(Promise.all([a, b])).resolves.toEqual(['> Node', 'v1.19.0']);
+  });
+
+  it('drops a late reply to a timed-out command delivered after the next command starts', async () => {
+    const { session, transport } = connected();
+    const first = session.runCli('get name', { timeoutMs: 10 });
+    await expect(first).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+    const second = session.runCli('ver');
+    await flush();
+    deliver(transport, replyTo(transport, 0, '> Node'));
+    expect(await settled(second)).toBe(false);
+    deliver(transport, replyTo(transport, 1, 'v1.19.0'));
+    await expect(second).resolves.toBe('v1.19.0');
+  });
+
+  it("never takes an untagged reply as a command's answer", async () => {
+    const { session, transport } = connected();
+    const p = session.runCli('ver', { timeoutMs: 50 });
+    await flush();
+    deliver(transport, cliReply('v1.19.0'));
+    await expect(p).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+  });
+
+  it('sends a caller-prefixed command as is and resolves the reply with its prefix', async () => {
+    const { session, transport } = connected();
+    const a = session.runCli('ab|frobnicate');
+    const b = session.runCli(' cd|get name');
+    await flush();
+    expect(cliTexts(transport)).toEqual(['ab|frobnicate', 'cd|get name']);
+    deliver(transport, cliReply('cd|> Node'));
+    deliver(transport, cliReply('ab|Unknown command'));
+    await expect(a).resolves.toBe('ab|Unknown command');
+    await expect(b).resolves.toBe('cd|> Node');
+  });
+
+  it('skips a generated tag that a caller-prefixed command has in flight', async () => {
+    const { session, transport } = connected();
+    const a = session.runCli('00|get name');
+    const b = session.runCli('ver');
+    await flush();
+    expect(cliTexts(transport)).toEqual(['00|get name', '01|ver']);
+    deliver(transport, cliReply('01|v1.19.0'));
+    deliver(transport, cliReply('00|> Node'));
+    await expect(Promise.all([a, b])).resolves.toEqual(['00|> Node', 'v1.19.0']);
+  });
+
+  it('tags a command too short to read as a prefix (`ab|c`)', async () => {
+    const { session, transport } = connected();
+    const p = session.runCli('ab|c');
+    await flush();
+    expect(cliTexts(transport)).toEqual(['00|ab|c']);
+    deliver(transport, cliReply('00|Unknown command'));
+    await expect(p).resolves.toBe('Unknown command');
+  });
+
+  it("takes 172 bytes, or 175 with the caller's own prefix", async () => {
+    const { session, transport } = connected();
+    expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(172);
+    const a = session.runCli('x'.repeat(172));
+    const b = session.runCli(`zz|${'x'.repeat(172)}`);
+    await flush();
+    expect(cliFrames(transport).map((f) => f.length)).toEqual([176, 176]);
+    await expect(session.runCli('x'.repeat(173))).rejects.toThrow(/at most 172 UTF-8 bytes.*got 173/);
+    await expect(session.runCli(`zz|${'x'.repeat(173)}`)).rejects.toThrow(/at most 175 UTF-8 bytes, got 176/);
+    // leading spaces are not sent, so they don't count
+    const c = session.runCli(`  ${'x'.repeat(172)}`);
+    await flush();
+    expect(cliFrames(transport)).toHaveLength(3);
+    deliver(transport, replyTo(transport, 0, 'a'));
+    deliver(transport, replyTo(transport, 1, 'b'));
+    deliver(transport, replyTo(transport, 2, 'c'));
+    await expect(Promise.all([a, b, c])).resolves.toEqual(['a', 'zz|b', 'c']);
+  });
+
+  it('rejects a command under 2 bytes once leading spaces are dropped, without sending', async () => {
+    const { session, transport } = connected();
+    await expect(session.runCli('a')).rejects.toThrow(RangeError);
+    await expect(session.runCli('   a')).rejects.toThrow(/at least 2 bytes after leading spaces, got 1/);
+    await expect(session.runCli('  ')).rejects.toThrow(RangeError);
+    await expect(session.runCli('get\0name')).rejects.toThrow(/NUL/);
+    expect(cliFrames(transport)).toHaveLength(0);
   });
 
   it('refuses firmware below ver code 14 without sending', async () => {
@@ -120,8 +246,24 @@ describe('session.runCli', () => {
     expect(cliFrames(transport)).toHaveLength(0);
   });
 
+  it("ignores the previous connection's ver code until DEVICE_INFO arrives on this one", async () => {
+    const { session, transport } = connected(13);
+    transport.setState('idle');
+    transport.setState('connected');
+    // The session model still shows the old radio's version...
+    expect(session.state.getDeviceInfo().firmwareVerCode).toBe(13);
+    // ...but the radio may have been upgraded, so the command goes out.
+    const p = session.runCli('ver');
+    await flush();
+    expect(cliFrames(transport)).toHaveLength(1);
+    deliver(transport, replyTo(transport, 0, 'v1.19.0'));
+    await expect(p).resolves.toBe('v1.19.0');
+    deliver(transport, deviceInfo(13));
+    await expect(session.runCli('ver')).rejects.toThrow(/ver code 13/);
+  });
+
   it('sends when the ver code is not known yet and reports RESP_ERR UNSUPPORTED_CMD', async () => {
-    const { session, transport } = connected(0);
+    const { session, transport } = connected(undefined);
     const p = session.runCli('get tz.offset');
     await flush();
     expect(cliFrames(transport)).toHaveLength(1);
@@ -130,12 +272,6 @@ describe('session.runCli', () => {
     expect(err).toBeInstanceOf(Errors.ProtocolError);
     expect((err as Errors.ProtocolError).errorCode).toBe(Protocol.ERR_CODE.UNSUPPORTED_CMD);
     expect((err as Error).message).toContain('unsupported');
-  });
-
-  it('rejects an invalid command without sending', async () => {
-    const { session, transport } = connected();
-    await expect(session.runCli('a')).rejects.toThrow(RangeError);
-    expect(cliFrames(transport)).toHaveLength(0);
   });
 
   it('rejects when no radio is attached', async () => {
@@ -158,7 +294,7 @@ describe('session.runCli', () => {
     expect(cliFrames(transport)).toHaveLength(0);
   });
 
-  it('rejects with signal.reason on abort and still absorbs the late reply', async () => {
+  it('rejects with signal.reason on abort and drops the late reply', async () => {
     const { session, transport } = connected();
     const ac = new AbortController();
     const first = session.runCli('ver', { signal: ac.signal });
@@ -167,9 +303,23 @@ describe('session.runCli', () => {
     await expect(first).rejects.toThrow('switched');
     const second = session.runCli('board');
     await flush();
-    deliver(transport, cliReply('v1.19.0'));
-    deliver(transport, cliReply('Heltec V3'));
+    deliver(transport, replyTo(transport, 0, 'v1.19.0'));
+    deliver(transport, replyTo(transport, 1, 'Heltec V3'));
     await expect(second).resolves.toBe('Heltec V3');
+  });
+
+  it('rejects with signal.reason when the transport aborts during the write', async () => {
+    const { session, transport } = connected();
+    const ac = new AbortController();
+    const send = transport.send.bind(transport);
+    transport.send = (bytes: Uint8Array) => {
+      if (bytes[0] === Protocol.CMD.RUN_CLI_COMMAND) ac.abort(new Error('aborted in send'));
+      return send(bytes);
+    };
+    const outcome = session.runCli('ver', { signal: ac.signal }).catch((e: unknown) => e);
+    await flush();
+    deliver(transport, replyTo(transport, 0, 'v1.19.0'));
+    expect(await outcome).toEqual(new Error('aborted in send'));
   });
 
   it('exports the default timeout', () => {

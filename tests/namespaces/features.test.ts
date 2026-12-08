@@ -18,7 +18,7 @@ describe('Features namespace barrel', () => {
       'MAX_DM_TEXT_BYTES',
       'channelTextBudget',
     ]);
-    expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(175);
+    expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(172);
     expect(Features.LOCAL_CLI_UNKNOWN_COMMAND).toBe('Unknown command');
     expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
