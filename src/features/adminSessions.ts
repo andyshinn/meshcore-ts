@@ -4,8 +4,11 @@
 // PUSH_LOGIN_SUCCESS / PUSH_LOGIN_FAIL frames carry the same tag back to us;
 // we use it to wake the original caller's awaiter.
 
+import type { AclRole } from '../protocol/repeater';
+
 export type AdminMode = 'local' | 'remote';
-export type AdminRole = 'admin' | 'guest';
+/** The ACL role a login was granted (see `LoginSuccess.role`). */
+export type AdminRole = AclRole;
 
 export interface AdminSessionState {
   contactKey: string;
