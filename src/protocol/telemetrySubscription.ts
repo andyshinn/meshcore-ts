@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { REQ_TYPE } from './codes';
-import { lppDataSize, lppMultiplier, parseTelemetryLpp, type TelemetryField } from './repeater';
+import { lppDataSize, lppIsSigned, lppMultiplier, parseTelemetryLpp, type TelemetryField } from './repeater';
 
 // Telemetry subscriptions: REQ_TYPE_SUBSCRIBE (0x08) / REQ_TYPE_UNSUBSCRIBE
 // (0x09), sent with CMD_SEND_BINARY_REQ by a client logged in with the
@@ -119,11 +119,21 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
     entry[1] = d.type;
     if (d.type === LPP_TYPE.GPS) {
       // Distance in metres → LPP_DISTANCE (4 bytes, × 1000, unsigned).
-      writeScaled(entry, 2, 4, d.delta, lppMultiplier(LPP_TYPE.DISTANCE), d);
+      writeScaled(entry, 2, 4, d.delta, lppMultiplier(LPP_TYPE.DISTANCE), false, d);
     } else {
       // LPPData::putFloat keeps at most a uint32; wider types (6-byte axes)
-      // carry it in their low 4 bytes, which is where getFloat reads it.
-      writeScaled(entry, 2 + Math.max(0, size - 4), Math.min(size, 4), d.delta, lppMultiplier(d.type), d);
+      // carry it in their low 4 bytes, which is where getFloat reads it. A
+      // signed type that fills its whole field reads back negative once the
+      // top bit is set, so it gets one bit less.
+      writeScaled(
+        entry,
+        2 + Math.max(0, size - 4),
+        Math.min(size, 4),
+        d.delta,
+        lppMultiplier(d.type),
+        size <= 4 && lppIsSigned(d.type),
+        d,
+      );
     }
     parts.push(entry);
   }
@@ -136,9 +146,17 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
   return out;
 }
 
-function writeScaled(buf: Buffer, at: number, size: number, value: number, multiplier: number, d: TelemetryMinDelta): void {
+function writeScaled(
+  buf: Buffer,
+  at: number,
+  size: number,
+  value: number,
+  multiplier: number,
+  signed: boolean,
+  d: TelemetryMinDelta,
+): void {
   const scaled = Math.round(value * multiplier);
-  if (scaled >= 2 ** (size * 8)) {
+  if (scaled >= 2 ** (size * 8 - (signed ? 1 : 0))) {
     throw new RangeError(`min delta ${value} for channel ${d.channel} type ${d.type} does not fit in ${size} bytes`);
   }
   buf.writeUIntBE(scaled, at, size);
