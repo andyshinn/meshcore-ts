@@ -872,3 +872,25 @@ export function parseAvgMinMax(body: Buffer): AvgMinMaxResult | null {
   }
   return { nowUnix, series };
 }
+
+// ---- Firmware LPPData sizing -------------------------------------------
+// The firmware's own LPPData::getDataSize / getMultiplier / isSigned
+// (src/helpers/sensors/LPPDataHelpers.h:66-117), which the series reply and
+// the telemetry-subscription min deltas are packed with. Not the standard
+// CayenneLPP table: humidity scales by 10 here, and current is unsigned.
+
+/** Bytes a value of LPP `type` takes in firmware LPPData encoding (1 for an
+ *  unknown type, as in firmware). */
+export function lppDataSize(type: number): number {
+  return avgMinMaxSize(type);
+}
+
+/** Firmware LPPData multiplier for LPP `type` (1 for an unknown type). */
+export function lppMultiplier(type: number): number {
+  return avgMinMaxMultiplier(type);
+}
+
+/** Whether firmware LPPData treats LPP `type` as signed. */
+export function lppIsSigned(type: number): boolean {
+  return avgMinMaxSigned(type);
+}
