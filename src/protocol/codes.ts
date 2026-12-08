@@ -213,6 +213,15 @@ export const CMD = {
   //   RESP_CONTACT is the same opcode the bulk GET_CONTACTS stream uses, so the
   //   reply MUST be correlated inside contactsFeature, not via pendingTyped.
   GET_CONTACT_BY_KEY: 0x1e,
+
+  // ---- Companion local CLI (firmware v1.18+, FIRMWARE_VER_CODE 14) --------
+
+  // CMD_RUN_CLI_COMMAND: [0x42][UTF-8 command, 2..175B, no NUL] (fw:
+  //   companion_radio/MyMesh.cpp:68, :1107-1120; requires len >= 3). Runs the
+  //   command on the companion's own CLI (MyMesh::handleCommand, :2070) and
+  //   replies RESP_CLI_REPLY. Older firmware answers RESP_ERR
+  //   (ERR_CODE_UNSUPPORTED_CMD), as does a command shorter than 2 bytes.
+  RUN_CLI_COMMAND: 0x42,
 } as const;
 
 // Protocol version we negotiate with the firmware. 4 matches the official
@@ -291,6 +300,11 @@ export const RESP = {
   //   [path_len u8][data_type u16 LE][data_len u8][data bytes] — an inbound
   //   group-channel datagram. Queued offline + tickled via PUSH_MSG_WAITING.
   CHANNEL_DATA_RECV: 0x1b,
+  // RESP_CODE_CLI_REPLY [0x1d][reply text, no NUL, 0..165B] — reply to
+  //   CMD_RUN_CLI_COMMAND: strlen(reply_buf) raw bytes (fw: companion_radio/
+  //   MyMesh.cpp:104, :1117-1120; reply_buf[166], MyMesh.h:235). "Unknown
+  //   command" when the CLI did not handle it.
+  CLI_REPLY: 0x1d,
 } as const;
 
 // Firmware error codes carried in a RESP_ERR frame as the byte after the code:

@@ -7,6 +7,27 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **`session.runCli(command, opts?)` runs a command on the radio's own CLI.**
+  Firmware v1.18+ (`FIRMWARE_VER_CODE` 14) answers `CMD_RUN_CLI_COMMAND` with
+  `RESP_CODE_CLI_REPLY`, and `runCli` resolves that reply text verbatim, e.g.
+  `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. New
+  `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
+  `Models.LOCAL_CLI_TIMEOUT_MS` (5 s), the `Features.LocalCliOptions` type, and
+  `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (175) and
+  `Features.LOCAL_CLI_UNKNOWN_COMMAND`. See
+  [The radio's own CLI](../guides/events-and-state/#the-radios-own-cli).
+
+### For consumers
+
+- **`runCli` resolves `'Unknown command'` rather than rejecting** when the
+  radio's CLI doesn't know the command, and `''` when the command wrote no
+  reply. It throws before sending on firmware older than v1.18 and on a
+  command that is not 2-175 UTF-8 bytes or contains NUL.
+
 ## 0.11.0
 
 _Fixes from running the session against a mock radio that answers like
