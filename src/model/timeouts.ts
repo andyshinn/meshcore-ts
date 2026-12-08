@@ -18,6 +18,10 @@ export const ADMIN_REPLY_TIMEOUT_MS = 20_000;
  *  radio answers at once, without touching the air. */
 export const SELF_TELEMETRY_TIMEOUT_MS = 5_000;
 
+/** Default wait for the companion's own CLI reply (`runCli`). The radio runs
+ *  the command locally and answers at once, without touching the air. */
+export const LOCAL_CLI_TIMEOUT_MS = 5_000;
+
 /** How long after a CLI command is abandoned — timed out, aborted, or
  *  superseded by a newer command to the same repeater — the library keeps
  *  expecting its late reply. While it does, a CLI reply from that repeater that

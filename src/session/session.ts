@@ -6,6 +6,7 @@ import { type AutoAddFlagsInput, autoAddFeature, requestAutoAddConfig, setAutoAd
 import { battStorageFeature, encodeGetBattAndStorage } from '../features/battStorage';
 import * as channelMessages from '../features/channelMessages';
 import * as channels from '../features/channels';
+import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
   closeContactsBulk,
@@ -2230,6 +2231,25 @@ export class MeshCoreSession {
   async requestSelfTelemetry(opts: { timeoutMs?: number } = {}): Promise<Buffer> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return repeaterAdmin.requestSelfTelemetry(this.ctx, opts.timeoutMs);
+  }
+
+  /** Run one command on the connected radio's own CLI (CMD_RUN_CLI_COMMAND,
+   *  firmware v1.18+) and resolve the reply text verbatim, e.g.
+   *  `runCli('get tz.offset')` → `'> 0'`. Nothing goes on the air. Resolves
+   *  `'Unknown command'` when the CLI does not handle the command and `''`
+   *  when it handled it without writing a reply. Use `reboot()` rather than
+   *  `runCli('reboot')`: the radio reboots without replying.
+   *
+   *  Throws an Error before sending when the radio reports a firmware ver code
+   *  below 14, and a RangeError when `command` contains NUL or is not 2-175
+   *  UTF-8 bytes. Rejects with ProtocolError on RESP_ERR (firmware without the
+   *  command answers ERR_CODE_UNSUPPORTED_CMD and the message says
+   *  "unsupported"), ProtocolTimeoutError after `timeoutMs` (default
+   *  `Models.LOCAL_CLI_TIMEOUT_MS`), `signal.reason` on abort, or an Error when
+   *  no radio is attached. */
+  async runCli(command: string, opts: companionCli.LocalCliOptions = {}): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.runCli(this.ctx, command, opts);
   }
 
   /** Login to a repeater via CMD_SEND_LOGIN — the radio routes it (direct when
