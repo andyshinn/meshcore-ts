@@ -7,6 +7,52 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+_Companion and repeater firmware v1.19.0 support. 1.19 changes no companion
+frame layout; the session now handles the behaviour it changed, and is tested
+against v1.19.0 and v1.18.0. See **For consumers**._
+
+### Added
+
+- **Read-only logins report their role.** `LoginSuccess` has a new `role`
+  field (`'guest' | 'readOnly' | 'readWrite' | 'admin'`), read from the login
+  reply's ACL byte. A v1.19 repeater or sensor grants `'readOnly'` to a login
+  with its read-only password (`set ro.password` on the remote CLI). The admin
+  session store (`session.admin.getSession(...).role`) records the same role;
+  it used to record every non-admin login as `'guest'`.
+
+### Changed
+
+- **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
+  inbound DM or remote-CLI text that contains a control character other than
+  tab, LF or CR (NUL included), with no ACK and no CLI reply. `sendDmText` and
+  `sendDmTextWithRetry` now resolve `ok: false` for such text, and
+  `repeaterSendCli` rejects, without writing anything. The new
+  `Protocol.findRefusedTextChar` and `Protocol.refusedTextError` run the same
+  check, for apps that want to flag the text before sending.
+  Channel text is not checked: v1.19 does not check it either.
+- **`encodeAddUpdateContact` throws on an all-zero public key.** That is the
+  key of an empty firmware slot. v1.19 skips such slots in every lookup, so
+  each write would add a contact that can never be found or removed.
+
+### For consumers
+
+- **`AdminRole` is now `AclRole`.** `AdminSessionState.role` can be
+  `'readOnly'` or `'readWrite'` as well as `'admin'` and `'guest'`. A
+  `switch` over it needs the two new cases; code that treated "not admin" as
+  guest keeps working.
+- **`sendDmText`, `sendDmTextWithRetry` and `repeaterSendCli` refuse control
+  characters.** Strip or replace characters below U+0020 other than `\t`,
+  `\n` and `\r` before sending (for example ANSI escape sequences).
+- **Remote CLI replies are still at most 160 bytes.** A v1.19 repeater can
+  write a 162-byte reply, but the companion cuts the text of
+  `CONTACT_MSG_RECV_V3` to 160 bytes, so the session never sees more.
+- **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
+  `Flood dups` as 65535 once they pass it, instead of wrapping to 0. Bit 8 of
+  `Error events` (`ERR_EVENT_DIAG1`) means it dropped an inbound text that
+  failed its UTF-8 check.
+
 ## 0.11.0
 
 _Fixes from running the session against a mock radio that answers like

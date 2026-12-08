@@ -28,6 +28,10 @@ export const START_TIME = Date.UTC(2026, 5, 1);
  */
 export const test = createMockRadioTest({
   clock: 'vitest',
+  // MOCK_PROFILE=fw-1.18 runs every test without its own `profile` override
+  // against that firmware profile instead of the mock's default (fw-1.19), to
+  // check the suite still holds on the older firmware.
+  ...(process.env.MOCK_PROFILE ? { profile: process.env.MOCK_PROFILE } : {}),
   fakeTimers: { ...DEFAULT_FAKE_TIMERS, now: START_TIME },
   world: { strict: true },
 }).extend({
