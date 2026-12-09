@@ -2328,7 +2328,9 @@ export class MeshCoreSession {
   }
 
   /** `set ble.name <name>` (1.19+); `null` or `''` resets to
-   *  `MeshCore-<node name>`. Applies after a reboot. Throws RangeError before
+   *  `MeshCore-<node name>`. Applies after a reboot. Resolves the configured
+   *  name from the radio's reply; an RP2040 board advertises at most 29 bytes
+   *  of it in its scan response. Throws RangeError before
    *  sending for `[ ] \\ : , ? *`, a control character, or more than
    *  `Features.MAX_COMPANION_BLE_NAME_BYTES` (31) UTF-8 bytes. */
   async setCompanionBleName(name: string | null): Promise<companionCli.SetBleNameResult> {
@@ -2413,7 +2415,8 @@ export class MeshCoreSession {
     return companionCli.gpsOnce(this.ctx, opts);
   }
 
-  /** `gps sync`: set the radio's clock from GPS time. */
+  /** `gps sync`: ask the radio to set its clock from the next GPS time.
+   *  Resolves once requested; with GPS off or no fix the clock is unchanged. */
   async companionGpsSync(): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.gpsSync(this.ctx);

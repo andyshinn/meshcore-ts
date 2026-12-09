@@ -421,7 +421,10 @@ export async function getBleName(ctx: FeatureContext): Promise<string> {
 
 /** Result of {@link setBleName}. */
 export interface SetBleNameResult {
-  /** The BLE name the radio advertises after its next reboot. */
+  /** The BLE name the radio now has configured, from its reply. It applies
+   *  after a reboot. An RP2040 board clips its scan-response name to 29 bytes
+   *  (helpers/rp2040/SerialBLEInterface.cpp:58-62), so a 30- or 31-byte name
+   *  may be advertised shorter there. */
   name: string;
   /** Always true: the firmware applies a new BLE name only on reboot. */
   rebootRequired: true;
@@ -628,7 +631,9 @@ export async function gpsOnce(ctx: FeatureContext, opts: { syncClock?: boolean }
   return reply.replace(/^OK - /, '');
 }
 
-/** `gps sync`: set the radio's clock from GPS time. */
+/** `gps sync`: ask the radio to set its clock from the next GPS time. `OK`
+ *  means the sync was requested (LocationProvider::syncTime sets a flag); with
+ *  GPS off or no fix the clock is not changed. */
 export async function gpsSync(ctx: FeatureContext): Promise<void> {
   await runChecked(ctx, 'gps sync');
 }
