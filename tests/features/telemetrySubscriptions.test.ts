@@ -540,6 +540,107 @@ describe('argument and abort checks change nothing', () => {
     resetTelemetrySubscriptions(ctx);
   });
 
+  it('rejects a replyTimeoutMs that is not a usable timer delay before queueing or sending', async () => {
+    const { ctx, writes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, autoRenew: true });
+    answer(ctx, grant(600));
+    const sub = await p;
+    const bad = [
+      Number.NaN,
+      -1,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      2 ** 31,
+      '5000',
+      Symbol('t'),
+      Object.create(null),
+    ] as unknown as number[];
+    for (const replyTimeoutMs of bad) {
+      await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, replyTimeoutMs })).rejects.toThrow(RangeError);
+      await expect(unsubscribeTelemetry(ctx, KEY, { replyTimeoutMs })).rejects.toThrow(RangeError);
+    }
+    expect(writes).toHaveLength(1);
+    expect(getTelemetrySubscription(ctx, KEY)).toEqual(sub);
+    expect(ctx.rt.telemetrySubs.byContact.get(KEY)?.renewTimer).not.toBeNull();
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('uses the replyTimeoutMs it validated, even if the caller mutates the options afterwards', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const subOpts = { minDeltas: DELTAS, autoRenew: true, replyTimeoutMs: 5000 };
+    const p = subscribeTelemetry(ctx, KEY, subOpts);
+    subOpts.replyTimeoutMs = Number.NaN;
+    answer(ctx, grant(600));
+    await p;
+    // The renewal at 480 s waits the validated 5 s, not NaN (an immediate timeout).
+    await vi.advanceTimersByTimeAsync(480_000);
+    expect(writes).toHaveLength(2);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(ctx.rt.telemetrySubs.byContact.get(KEY)?.lastError).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(ctx.rt.telemetrySubs.byContact.get(KEY)?.lastError).toMatch(/timed out/);
+
+    const unsubOpts = { replyTimeoutMs: 5000 };
+    const blocker = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    const u = unsubscribeTelemetry(ctx, KEY, unsubOpts);
+    unsubOpts.replyTimeoutMs = Number.NaN;
+    answer(ctx, grant(600));
+    await blocker;
+    await vi.advanceTimersByTimeAsync(0);
+    sentOnly(ctx);
+    let settled = false;
+    u.then(
+      () => {},
+      () => {},
+    ).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(u).rejects.toThrow(/timed out/);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('reads options given as prototype getters', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    class Opts {
+      get minDeltas() {
+        return DELTAS;
+      }
+      get replyTimeoutMs() {
+        return 5000;
+      }
+    }
+    const p = subscribeTelemetry(ctx, KEY, new Opts());
+    sentOnly(ctx);
+    let settled = false;
+    p.then(
+      () => {},
+      () => {},
+    ).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(p).rejects.toThrow(/timed out/);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('accepts a replyTimeoutMs from 0 to the longest timer delay', async () => {
+    const { ctx } = setup();
+    for (const replyTimeoutMs of [0, 2 ** 31 - 1]) {
+      const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, replyTimeoutMs });
+      answer(ctx, grant(600));
+      await expect(p).resolves.toMatchObject({ grantedSecs: 600 });
+    }
+    resetTelemetrySubscriptions(ctx);
+  });
+
   it('an already-aborted unsubscribe sends nothing and keeps auto-renew', async () => {
     const { ctx, writes } = setup();
     const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, autoRenew: true });

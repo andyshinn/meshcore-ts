@@ -48,7 +48,10 @@ export interface SubscribeTelemetryOptions {
   timeoutSecs?: number;
   /** Re-subscribe automatically shortly before expiry. Default false. */
   autoRenew?: boolean;
-  /** How long to wait for the node's reply. Default `ADMIN_REPLY_TIMEOUT_MS`. */
+  /** How long to wait for the node's reply, in ms: a number from 0 to
+   *  2147483647 (the longest a timer can hold), else RangeError. Renewals
+   *  use it too. Default
+   *  `ADMIN_REPLY_TIMEOUT_MS`. */
   replyTimeoutMs?: number;
   /** Abort the wait (see `BinaryRequestOptions.signal`). */
   signal?: AbortSignal;
@@ -56,8 +59,23 @@ export interface SubscribeTelemetryOptions {
 
 /** Options for {@link unsubscribeTelemetry}. */
 export interface UnsubscribeTelemetryOptions {
+  /** As {@link SubscribeTelemetryOptions.replyTimeoutMs}. */
   replyTimeoutMs?: number;
   signal?: AbortSignal;
+}
+
+/** The longest `replyTimeoutMs` a timer can hold: setTimeout fires at once
+ *  for anything longer (as it does for NaN or a negative delay). */
+const MAX_REPLY_TIMEOUT_MS = 0x7fffffff;
+
+/** Throw RangeError unless `replyTimeoutMs` is unset or a usable delay. */
+function checkReplyTimeout(replyTimeoutMs: number | undefined): void {
+  if (replyTimeoutMs === undefined) return;
+  if (typeof replyTimeoutMs !== 'number' || !(replyTimeoutMs >= 0 && replyTimeoutMs <= MAX_REPLY_TIMEOUT_MS)) {
+    throw new RangeError(
+      `replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${typeof replyTimeoutMs === 'number' ? replyTimeoutMs : typeof replyTimeoutMs}`,
+    );
+  }
 }
 
 function snapshot(entry: SubscriptionEntry): TelemetrySubscription {
@@ -266,16 +284,27 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
  *  one at a time, so a call made while another subscribe, renewal or
  *  unsubscribe to that contact is awaiting its reply waits its turn.
  *
- *  Rejects with RangeError for a lifetime under 1 s or min deltas the node
- *  would refuse, TelemetrySubscribeRefusedError when the node answers with a
+ *  Rejects with RangeError for a lifetime under 1 s, a `replyTimeoutMs`
+ *  that isn't a number from 0 to 2147483647, or min deltas the
+ *  node would refuse, TelemetrySubscribeRefusedError when the node answers with a
  *  0 lifetime, and a timeout error when it doesn't answer: a guest login, or
  *  firmware without subscriptions (repeaters before 1.19), gets no reply at
  *  all. Rejects with the disconnect reason when the link drops first. */
 export function subscribeTelemetry(
   ctx: FeatureContext,
   contactKey: string,
-  opts: SubscribeTelemetryOptions,
+  callerOpts: SubscribeTelemetryOptions,
 ): Promise<TelemetrySubscription> {
+  // Read the options once: what is validated here is what the queued request
+  // and its renewals use, even if the caller mutates the object afterwards.
+  // Direct reads, not a spread: an options object may carry them as getters.
+  const opts: SubscribeTelemetryOptions = {
+    minDeltas: callerOpts.minDeltas,
+    timeoutSecs: callerOpts.timeoutSecs,
+    autoRenew: callerOpts.autoRenew,
+    replyTimeoutMs: callerOpts.replyTimeoutMs,
+    signal: callerOpts.signal,
+  };
   const timeoutSecs = opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS;
   const minDeltas = opts.minDeltas.map((d) => ({ channel: d.channel, type: d.type, delta: d.delta }));
   try {
@@ -284,6 +313,7 @@ export function subscribeTelemetry(
     if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
       throw new RangeError(`subscription timeout must be at least 1 second, got ${timeoutSecs}`);
     }
+    checkReplyTimeout(opts.replyTimeoutMs);
     // Validate before anything is queued or goes on the air.
     buildSubscribeReqData({ pushTag: 0x80000000, timeoutSecs, minDeltas });
   } catch (err) {
@@ -449,14 +479,23 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
  *  behind any subscribe or renewal to the same contact still awaiting its
  *  reply. Auto-renewal stops when the request goes out; once the node
  *  acknowledges, the subscription is dropped, its push tag forgotten, and
- *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`. Rejects (and
+ *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`. Rejects with
+ *  RangeError, before anything is queued, for a bad `replyTimeoutMs` (as
+ *  subscribeTelemetry). Rejects (and
  *  keeps the subscription until it expires) when the node doesn't answer.
  *  An abort before the request goes out changes nothing. */
 export function unsubscribeTelemetry(
   ctx: FeatureContext,
   contactKey: string,
-  opts: UnsubscribeTelemetryOptions = {},
+  callerOpts: UnsubscribeTelemetryOptions = {},
 ): Promise<void> {
+  // Read once, as subscribeTelemetry does.
+  const opts = { replyTimeoutMs: callerOpts.replyTimeoutMs, signal: callerOpts.signal };
+  try {
+    checkReplyTimeout(opts.replyTimeoutMs);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
   const rt = ctx.rt.telemetrySubs;
   const generation = rt.generation;
