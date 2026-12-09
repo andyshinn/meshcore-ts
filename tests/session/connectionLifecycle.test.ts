@@ -472,6 +472,31 @@ describe('stop() tears the connection down', () => {
       expect(settled).toBe(false);
     });
 
+    it('keeps routing a CLI send retried from a disconnect teardown listener', async () => {
+      const { session, transport } = await connected();
+      onTestFinished(() => session.stop());
+      void session.repeaterSendCli(K, 'ver').catch(() => {});
+      await Promise.resolve();
+      let retried = false;
+      const cliStates: string[] = [];
+      const dmStates: string[] = [];
+      session.events.on('messageState', (_id, state) => dmStates.push(state));
+      session.events.on('cliSendState', ({ state }) => {
+        cliStates.push(state);
+        if (state !== 'failed' || retried) return;
+        retried = true;
+        void session.repeaterSendCli(K, 'ver').catch(() => {});
+      });
+
+      transport.setState('idle');
+      await Promise.resolve();
+      transport.receiveHex(`06${'00'.repeat(9)}`);
+
+      expect(retried).toBe(true);
+      expect(cliStates).toContain('sent');
+      expect(dmStates).toEqual([]);
+    });
+
     it('does not drop the reply slot of a newer DM that reuses the id after a restart', async () => {
       const { session, transport } = await connected();
       let fired = false;

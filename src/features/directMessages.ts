@@ -626,7 +626,11 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
   }
   for (const entry of ctx.rt.dm.pendingDmAcks.values()) clearTimeout(entry.timer);
   ctx.rt.dm.pendingDmAcks.clear();
-  ctx.rt.dm.cliSends.clear();
+  // Keep the CLI tags of sends a listener queued above: their replies still
+  // need routing to `cliSendState`. Every other tag belonged to the torn-down
+  // link.
+  const live = new Set(ctx.rt.dm.dmSendQueue.map((slot) => slot.id));
+  for (const id of ctx.rt.dm.cliSends.keys()) if (!live.has(id)) ctx.rt.dm.cliSends.delete(id);
 }
 
 // ---- Inbound handlers --------------------------------------------------
