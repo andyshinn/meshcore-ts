@@ -351,8 +351,9 @@ See **For consumers**._
 - **`getContacts()` resolves when its walk ends, not after a fixed 10 s.**
   A call made while another walk is running waits for it. If the link drops
   while it is queued behind that walk, it rejects with `connection closed
-  before GET_CONTACTS was sent`; a call still waiting for the session's sync
-  lock rejects with the transport's own send error instead. A walk already
+  before GET_CONTACTS was sent`. A call still waiting for the session's sync
+  lock is not covered by that: it can fail with a transport-specific error
+  when it later attempts the write. A walk already
   sent when the link drops can resolve with a partial list.
 - **A reply-expecting `repeaterSendCli` rejects at once when the radio
   refuses the send.** It used to wait out the 30 s reply timeout; it now
