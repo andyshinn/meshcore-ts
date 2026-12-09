@@ -604,19 +604,26 @@ function reportCliState(
 /** Fail the oldest in-flight send (a RESP_ERR the DM queue owns). Pass the
  *  failure as an Error (the session passes a ProtocolError carrying the
  *  firmware's error byte) so a CLI send can reject with it; a DM only records
- *  the 'failed' state either way. */
-export function failOldestDmSend(ctx: FeatureContext, reason: string | Error): void {
+ *  the 'failed' state either way.
+ *
+ *  `othersWaiting`: another command, on any queue, also waits for a
+ *  RESP_SENT / RESP_OK / RESP_ERR. A tombstone then can't tell whether the
+ *  RESP_ERR it drops is its own send's (late) or the other command's (its own
+ *  answer lost), so it doesn't reject its CLI send on it. */
+export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, othersWaiting = false): void {
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
   const head = ctx.rt.dm.dmSendQueue[0];
   const lateCli = head?.tombstone ? head.lateCli : undefined;
+  const ambiguous = othersWaiting || ctx.rt.dm.dmSendQueue.length > 1;
   const messageId = takeDmSend(ctx)?.id;
   if (!messageId) {
     // A CLI send whose RESP_SENT wait timed out: this late RESP_ERR, which its
     // tombstone just dropped, is still its rejection. A fire-and-forget send
     // already rejected on that timeout; a reply-expecting one would otherwise
-    // wait out its whole reply timeout.
-    if (head && lateCli) {
+    // wait out its whole reply timeout. When another command could own the
+    // RESP_ERR, leave the send waiting for its reply instead.
+    if (head && lateCli && !ambiguous) {
       head.lateCli = undefined;
       reportCliState(ctx, head.id, lateCli, 'failed', text, error);
       ctx.log.warn(`late send failure id=${head.id}: ${text}`);
@@ -633,7 +640,13 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
   while (queue.length > 0) {
     const slot = queue.shift() as DmSendSlot;
     clearTimeout(slot.timer);
-    if (slot.tombstone) continue;
+    if (slot.tombstone) {
+      // A CLI send still in its tombstone window was never confirmed sent;
+      // fail it with the disconnect reason, as before its RESP_SENT wait
+      // expired. (A fire-and-forget one already rejected; its hook is a no-op.)
+      if (slot.lateCli) reportCliState(ctx, slot.id, slot.lateCli, 'failed', reason);
+      continue;
+    }
     emitSendState(ctx, slot.id, 'failed', reason);
     ctx.log.warn(`send failed id=${slot.id}: ${reason}`);
   }

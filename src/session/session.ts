@@ -827,6 +827,7 @@ export class MeshCoreSession {
       directMessages.failOldestDmSend(
         this.ctx,
         new ProtocolError(errorCode, `radio rejected send: ${repeaterAdmin.describeErrCode(errorCode)}`),
+        ackSeq !== undefined || adminSeq !== undefined || lookupSeq !== undefined,
       );
     }
   }

@@ -1217,6 +1217,41 @@ describe('repeaterAdmin: repeaterSendCli reply-expecting send failure (#4)', () 
     expect(phases).toEqual(['failed']);
   });
 
+  it("does not reject on a tombstone's RESP_ERR that another waiting command may own", async () => {
+    vi.useFakeTimers();
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 100); // RESP_SENT lost: tombstone
+    expect(ctx.rt.dm.dmSendQueue[0]?.tombstone).toBe(true);
+
+    // A later command (say, a contact lookup) is answered RESP_ERR; the session
+    // routes it to the older tombstone, flagging that another command waits.
+    failOldestDmSend(ctx, new ProtocolError(ERR_CODE.NOT_FOUND, 'radio rejected send: NOT_FOUND (0x02)'), true);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(p).resolves.toBe('v1.2.3');
+  });
+
+  it('rejects with the disconnect reason when the send is a tombstone at disconnect', async () => {
+    vi.useFakeTimers();
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    p.catch(() => {});
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 100);
+    expect(ctx.rt.dm.dmSendQueue[0]?.tombstone).toBe(true);
+
+    resetDmState(ctx, 'transport disconnected');
+    await expect(p).rejects.toThrow('CLI send failed: transport disconnected');
+    expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
+  });
+
   it('a late RESP_SENT on the tombstone leaves the reply wait running', async () => {
     vi.useFakeTimers();
     const { ctx, state } = makeCtx();
