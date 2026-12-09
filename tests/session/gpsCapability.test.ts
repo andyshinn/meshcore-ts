@@ -45,3 +45,130 @@ describe('a custom-vars reply racing a disconnect', () => {
     expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
   });
 });
+
+const RESP_ERR = 0x01;
+const CMD_GET_CUSTOM_VARS = 0x28;
+const CMD_GET_CONTACTS = 0x04;
+const gpsOff = (): Buffer => Buffer.concat([Buffer.from([RESP_CUSTOM_VARS]), Buffer.from('gps:0', 'utf8')]);
+
+const CMD_GET_AUTO_ADD_CONFIG = 0x3b;
+const RESP_AUTOADD_CONFIG = 0x19;
+
+/** Connect and advance fake time until the handshake has written its
+ *  GET_CUSTOM_VARS probe. The auto-add read before it is answered, so no
+ *  timed-out slot sits ahead of the probe in the ack FIFO. */
+async function untilProbeSent(): Promise<ReturnType<typeof makeSession>> {
+  vi.useFakeTimers();
+  const harness = makeSession({ syncTimeOnConnect: false });
+  const { transport } = harness;
+  transport.setState('connected');
+  let answeredAutoAdd = false;
+  for (let i = 0; i < 100 && !transport.sent.some((f) => f[0] === CMD_GET_CUSTOM_VARS); i++) {
+    if (!answeredAutoAdd && transport.sent.some((f) => f[0] === CMD_GET_AUTO_ADD_CONFIG)) {
+      answeredAutoAdd = true;
+      deliver(transport, Buffer.from([RESP_AUTOADD_CONFIG, 0x00]));
+    }
+    await vi.advanceTimersByTimeAsync(50);
+  }
+  expect(answeredAutoAdd).toBe(true);
+  expect(harness.transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+  return harness;
+}
+
+describe('the handshake GPS probe', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("a requestCustomVars() written after the probe gets its own reply, not the probe's", async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+
+    deliver(transport, gpsOff()); // the probe's reply
+    deliver(transport, gpsOn()); // the caller's
+
+    await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it('a refusal of a requestCustomVars() written after the probe reaches that caller', async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    vars.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+
+    deliver(transport, gpsOn()); // the probe's reply
+    deliver(transport, Buffer.from([RESP_ERR, 0x06])); // the caller's
+
+    await expect(vars).rejects.toMatchObject({ name: 'ProtocolError' });
+    expect(session.state.getDeviceCapabilities().gps).toBe(true);
+  });
+
+  it('a probe reply delivered after stop() leaves gps undefined', async () => {
+    const { session, transport } = await untilProbeSent();
+    session.stop();
+
+    deliver(transport, gpsOn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it('a customVars listener that disconnects stops the probe reply from setting gps', async () => {
+    const { session, transport } = await untilProbeSent();
+    session.events.on('customVars', () => transport.setState('idle'));
+
+    deliver(transport, gpsOn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it('a deviceCapabilities listener that disconnects stops the reply from setting GpsConfig', async () => {
+    const { session, transport } = await untilProbeSent();
+    session.events.on('deviceCapabilities', (caps) => {
+      if (caps.gps) transport.setState('idle');
+    });
+
+    deliver(transport, gpsOn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it('a rejected probe write does not abort the handshake', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession({ syncTimeOnConnect: false });
+    const send = transport.send.bind(transport);
+    transport.send = (bytes: Uint8Array) =>
+      bytes[0] === CMD_GET_CUSTOM_VARS ? Promise.reject(new Error('write failed')) : send(bytes);
+    transport.setState('connected');
+
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(transport.sent.some((f) => f[0] === CMD_GET_CONTACTS)).toBe(true);
+    expect(session.getSyncProgress().phase).toBe('done');
+  });
+});
+
+describe('requestCustomVars() racing a listener that disconnects', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('sets neither gps nor GpsConfig', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession({ syncTimeOnConnect: false });
+    transport.setState('connected');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(session.getSyncProgress().phase).toBe('done');
+    session.events.on('customVars', () => transport.setState('idle'));
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+
+    deliver(transport, gpsOn());
+
+    await expect(vars).resolves.toEqual({ gps: '1' });
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+  });
+});
