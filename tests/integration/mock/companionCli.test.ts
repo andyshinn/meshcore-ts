@@ -1,8 +1,8 @@
 import { withoutCommands } from '@andyshinn/meshcore-mock-radio';
-import { describe, expect } from 'vitest';
-import { Errors, Protocol } from '../../../src/index.js';
+import { describe, expect, onTestFinished, vi } from 'vitest';
+import { Errors, MeshCoreSession, Protocol } from '../../../src/index.js';
 import { drive } from './support/drive';
-import { connect, test } from './support/mockRadio';
+import { advanceUntil, connect, settle, test } from './support/mockRadio';
 
 // The companion's own CLI: CMD_RUN_CLI_COMMAND → RESP_CODE_CLI_REPLY, added in
 // v1.18 (FIRMWARE_VER_CODE 14; upstream companion-v1.19.0
@@ -201,5 +201,78 @@ describe('typed companion CLI helpers on fw-1.18', () => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.getCompanionBleName())).rejects.toMatchObject({ unknownCommand: true });
     await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({ unknownCommand: true });
+  });
+});
+
+// A late CLI reply, produced by the mock (`faults.replyTo` with a delay; the
+// link keeps order, so frames after it wait too). The reply carries only its
+// `XX|` tag, so it must never find a newer command under the same tag.
+describe('runCli late replies (faults.replyTo)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  /** Past the 1 s timeout the tests give the first command. */
+  const LATE_MS = 3_000;
+  const cliRt = (session: MeshCoreSession) =>
+    (session as unknown as { ctx: { rt: { companionCli: { nextTag: number } } } }).ctx.rt.companionCli;
+  const sentCommands = (radio: { frameLog: { ofType(t: string, d: 'in'): { frame?: unknown }[] } }) =>
+    radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => (f.frame as { command: string }).command);
+
+  test("a timed-out command's late reply does not answer the next one, even under a reused tag", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const { session } = await connect({ radio, transport });
+    cliRt(session).nextTag = 0; // first tag `00`
+    transport.faults.replyTo('RUN_CLI_COMMAND', { delay: LATE_MS });
+    await expect(drive(session.runCli('get tz.offset', { timeoutMs: 1_000 }))).rejects.toBeInstanceOf(
+      Errors.ProtocolTimeoutError,
+    );
+
+    // As if the counter had come round to `00` again: the timed-out tag is
+    // held back, so the next command goes out as `01`.
+    cliRt(session).nextTag = 0;
+    const next = drive(session.runCli('ver'));
+    await expect(next).resolves.toBe(`${world.profile.fwVersion} (Build: ${world.profile.buildDate})`);
+    expect(sentCommands(radio).slice(-2)).toEqual(['00|get tz.offset', '01|ver']);
+    // The late `00|> 0.0` did reach the session, and answered nothing.
+    expect(radio.frameLog.ofType('CLI_REPLY', 'out')).toHaveLength(2);
+  });
+
+  test("a new session on the same link does not take the previous session's late reply", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const first = await connect({ radio, transport });
+    cliRt(first.session).nextTag = 0; // the old session's command goes out as `00`
+    transport.faults.replyTo('RUN_CLI_COMMAND', { delay: LATE_MS });
+    const stale = first.session.runCli('get tz.offset').catch((e: unknown) => e);
+    await settle(10);
+    expect(sentCommands(radio)).toContain('00|get tz.offset');
+    first.session.stop(); // the reply is still on its way; the transport stays open
+    await stale;
+
+    // A new session on the same transport, its random start pinned: index
+    // floor(0.5 * 3844) = 1922, tag `V0`. Before random starts every session
+    // began at `00`, the stale reply's tag.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const session = new MeshCoreSession({ transport });
+    random.mockRestore();
+    session.start();
+    onTestFinished(() => session.stop());
+    await settle(0);
+    const reply = session.runCli('ver');
+    let settled = false;
+    void reply.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await advanceUntil(() => settled, { what: "the new session's runCli to settle" });
+    await expect(reply).resolves.toBe(`${world.profile.fwVersion} (Build: ${world.profile.buildDate})`);
+    expect(sentCommands(radio)).toContain('V0|ver');
+    // The stale `00|> 0.0` came first (the link keeps order) and was dropped.
+    const outs = radio.frameLog.ofType('CLI_REPLY', 'out');
+    expect(outs.length).toBeGreaterThanOrEqual(2);
   });
 });
