@@ -398,7 +398,7 @@ export class MeshCoreSession {
     if (kept.length !== all.length) {
       this.log.warn(`purging ${all.length - kept.length} channel(s) with non-printable names`);
       this.state.setChannels(kept);
-      this.events.emit('channels', kept);
+      this.events.emit('channels', this.state.getChannels());
     }
   }
 
