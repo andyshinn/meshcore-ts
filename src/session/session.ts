@@ -920,6 +920,10 @@ export class MeshCoreSession {
     const exportSeq = code === RESP.DISABLED ? deviceAdmin.exportHeadSeq(this.ctx) : undefined;
     if (answered !== -1 && (exportSeq === undefined || this.pendingAcks[answered].seq < exportSeq)) {
       const entry = this.pendingAcks[answered];
+      // A timed-out RESP_SENT waiter's (path discovery's) late reply goes on
+      // below and is credited to whichever send waits next, not its own: the
+      // RESP_SENT queues are out of step (see ReplyOrderRuntime).
+      if (code === RESP.SENT && entry.tombstone) noteSentDisturbance(this);
       this.takeAck(answered, { ok: entry.answerOk ?? true, answeredBy: code }, answers);
       if (code !== RESP.CUSTOM_VARS) this.noteLaterAnswer(entry.seq);
       if (entry.consumeAnswer) return;
@@ -1243,6 +1247,11 @@ export class MeshCoreSession {
     entry.timer = setTimeout(() => {
       const j = this.pendingAcks.indexOf(entry);
       if (j !== -1) this.pendingAcks.splice(j, 1);
+      // Its RESP_SENT may still come, with nothing left to drop it.
+      if (entry.answeredBy === RESP.SENT) {
+        noteSentDisturbance(this);
+        notifySentQueues(this);
+      }
     }, ACK_TOMBSTONE_MS);
   }
 

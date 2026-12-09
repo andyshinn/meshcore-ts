@@ -698,6 +698,31 @@ describe('session-level login waits', () => {
     void [u, p, login];
   });
 
+  it("a timed-out path discovery's late RESP_SENT, credited to a later unsubscribe, keeps the login waiting", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    addContact(session.state, { kind: 'repeater', name: 'Hilltop' });
+    await vi.advanceTimersByTimeAsync(0);
+    const p = session.sendPathDiscoveryReq(KEY).catch((e: unknown) => e);
+    // The session's RESP_SENT wait (REQUEST_TIMEOUT_MS, 5 s) gives up.
+    await vi.advanceTimersByTimeAsync(5_000);
+    const u = session.unsubscribeTelemetry(KEY).catch((e: unknown) => e);
+    const login = session.repeaterLogin(KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    // The path discovery's late RESP_SENT: its tombstone sees it, then it is
+    // credited to U, whose own is still to come.
+    deliver(transport, respSent(0x6b000002));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionLoginWrites(transport)).toBe(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(sessionLoginWrites(transport)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sessionLoginWrites(transport)).toBe(1);
+    session.stop();
+    void [p, u, login];
+  });
+
   it('a login after stop() is refused up front and is not sent after a restart', async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();
