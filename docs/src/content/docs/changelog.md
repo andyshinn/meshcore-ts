@@ -237,7 +237,8 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   fires almost at once for `NaN`, a negative value, `Infinity` or anything
   over 2147483647, so the reply wait and every auto-renewal timed out
   immediately. They now reject with `RangeError`, before anything is queued
-  or sent, unless it is a number from 0 to 2147483647. The options are read
+  or sent, when it is set to anything but a number from 0 to 2147483647;
+  leaving it unset still uses the default. The options are read
   once, when the method is called, so changing the object afterwards no longer
   affects the queued request or later renewals.
   ([#101](https://github.com/andyshinn/meshcore-ts/issues/101))
