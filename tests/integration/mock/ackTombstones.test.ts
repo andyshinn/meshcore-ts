@@ -250,12 +250,14 @@ describe('disconnect with a tombstone outstanding', () => {
 });
 
 describe('a handshake whose first replies are lost', () => {
-  // Phase 0 noted that with the first three replies dropped the session
-  // ignored the END_OF_CONTACTS that did arrive and sat out its 10 s contacts
-  // watchdog. That does not reproduce (here or on the pre-#68 session): the
-  // lost CONTACTS_START costs its 3 s wait, END_OF_CONTACTS still completes the
-  // contact sync, and the handshake is done well inside 10 s.
-  test('DEVICE_INFO, SELF_INFO and CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
+  // The first four replies are dropped, which in the handshake's fixed order
+  // are DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START (asserted
+  // against the frame log; `replyTo('GET_CONTACTS', { drop })` would also drop
+  // the streamed CONTACT/END_OF_CONTACTS). The lost START costs its
+  // 3 s wait; the CONTACT and END_OF_CONTACTS that follow still finish the
+  // contact sync well inside the 10 s watchdog. With no START the walk cannot
+  // be shown complete, so it reports no `contactsSynced` and prunes nothing.
+  test('DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
     world,
     radio,
     transport,
@@ -264,13 +266,15 @@ describe('a handshake whose first replies are lost', () => {
     world.link(radio, alice, { snr: 8, rssi: -80 });
     radio.knows(alice);
 
-    transport.faults.dropNext = 3;
+    transport.faults.dropNext = 4;
     const startedAt = Date.now();
     const { session, events } = await connect({ radio, transport }, { until: 'done' });
     expect(Date.now() - startedAt).toBeLessThan(10_000);
+    const dropped = radio.frames.filter((f) => f.dir === 'out' && f.dropped?.length).map((f) => f.type);
+    expect(dropped).toEqual(['DEVICE_INFO', 'SELF_INFO', 'AUTOADD_CONFIG', 'CONTACTS_START']);
 
     expect(session.getSyncProgress()).toMatchObject({ phase: 'done', contacts: { done: 1, total: 1 } });
-    expect(events.of('contactsSynced')).toEqual([[expect.objectContaining({ count: 1 })]]);
+    expect(events.of('contactsSynced')).toEqual([]);
     expect(session.state.getContacts().map((c) => c.name)).toEqual(['Alice']);
 
     // The session does not ask again for the two replies it lost: the radio's
@@ -285,5 +289,35 @@ describe('a handshake whose first replies are lost', () => {
     await settle(100);
     expect(info.settled).toBe(true);
     expect(session.state.getDeviceInfo()).toMatchObject({ firmwareVerCode: world.profile.fwVerCode });
+  });
+
+  test('getContacts with CONTACTS_START lost: resolves promptly and keeps contacts it cannot prove are gone', async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    expect(events.of('contactsSynced')).toHaveLength(1);
+
+    // A contact the session holds but the radio does not: a complete walk
+    // would prune it; one whose START was lost must not.
+    const bob = 'bb'.repeat(32);
+    session.state.upsertContact({ key: `c:${bob}`, publicKeyHex: bob, name: 'Bob', kind: 'chat' });
+
+    const mark = radio.frameLog.lastSeq;
+    transport.faults.dropNext = 1;
+    const startedAt = Date.now();
+    const result = track(session.getContacts());
+    await advanceUntil(() => result.settled, { what: 'getContacts to resolve' });
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    const dropped = radio.frames.filter((f) => f.seq > mark && f.dir === 'out' && f.dropped?.length).map((f) => f.type);
+    expect(dropped).toEqual(['CONTACTS_START']);
+
+    expect(result.value?.map((c) => c.name).sort()).toEqual(['Alice', 'Bob']);
+    expect(events.of('contactRemoved')).toEqual([]);
+    expect(events.of('contactsSynced')).toHaveLength(1); // only the handshake's
   });
 });

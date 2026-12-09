@@ -67,7 +67,12 @@ export interface MeshCoreEventMap {
   /** A CMD_GET_CONTACTS iteration finished. Fires after the flushed `contacts`
    *  and `discovered` snapshots, so both are current when it lands. Only
    *  RESP_END_OF_CONTACTS emits this — an iteration abandoned by a disconnect
-   *  or a stalled radio flushes its snapshots but reports no summary. */
+   *  or a stalled radio flushes its snapshots but reports no summary. So does
+   *  one that cannot be shown complete (CONTACTS_START lost or truncated, or
+   *  fewer records than it declared), and an END matching no open iteration
+   *  (a duplicate frame) is ignored outright; neither prunes the local store.
+   *  START/END carry no iteration id, so a delayed duplicate END landing in a
+   *  later walk can only be caught by that record count. */
   contactsSynced: (summary: ContactsSyncedSummary) => void;
   /** The full discovered pool — every contact the app has heard of, on-radio
    *  or not. Coalesced during a bulk `GET_CONTACTS` sync exactly like

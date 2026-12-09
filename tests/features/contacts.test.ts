@@ -820,6 +820,90 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
   });
 
+  it('a lost START: the walk still finishes (no 10s stall) but does not prune or report a summary', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    let resolved = false;
+    void session.getContacts().then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // START never arrives; the records and END do.
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    deliver(transport, endOfContacts(9));
+    await vi.advanceTimersByTimeAsync(3_500); // past the START wait, well short of the 10s done wait
+
+    expect(resolved).toBe(true);
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(
+      session.state
+        .getContacts()
+        .map((c) => c.name)
+        .sort(),
+    ).toEqual(['Alice', 'Kept']);
+  });
+
+  it('a delayed duplicate END landing mid-walk does not prune the records still to come', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+    driveSync(transport, 2, 100); // walk 1: contacts 00.., 01..
+    expect(session.state.getContacts()).toHaveLength(2);
+
+    // Walk 2 declares 2, delivers one, then walk 1's END is replayed late.
+    const start = Buffer.alloc(5);
+    start[0] = 0x02;
+    start.writeUInt32LE(2, 1);
+    deliver(transport, start);
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0'));
+    deliver(transport, endOfContacts(100)); // stale
+
+    expect(t.removed).toEqual([]);
+    expect(session.state.getContacts()).toHaveLength(2);
+
+    // The rest of walk 2 and its real END: still unpruned, no summary.
+    deliver(transport, contactFrame('01'.repeat(32), 'Contact1'));
+    deliver(transport, endOfContacts(200));
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([{ count: 2, mostRecentLastmod: 100 }]); // walk 1 only
+    expect(session.state.getContacts()).toHaveLength(2);
+  });
+
+  it('a truncated START followed by END does not authorize a prune', () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    deliver(transport, Buffer.from([0x02])); // RESP_CONTACTS_START with no count
+    deliver(transport, endOfContacts(7));
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
+  it('a walk short of its declared count does not prune', () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    const start = Buffer.alloc(5);
+    start[0] = 0x02;
+    start.writeUInt32LE(3, 1);
+    deliver(transport, start);
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    deliver(transport, endOfContacts(7));
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+  });
+
   it('a fresh START after an orphan END still completes normally', () => {
     const { session, transport } = makeSession();
     const t = track(session);
