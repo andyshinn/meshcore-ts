@@ -74,8 +74,10 @@ see **For consumers**._
 
 - Repeater and sensor login roles, the 1.19 CLI keys (`get/set ro.password`,
   `get/set advert.loc`, `gps …`), the GET_STATUS dup counters saturating at
-  65535 on 1.19, and role-limited sensor telemetry (guests get base
-  telemetry, read-only logins get no location).
+  65535 on 1.19, the 162-byte limit on 1.19 remote CLI replies, and
+  role-limited sensor telemetry (guests get base telemetry; logins with the
+  shared read-only password get no location, while a client saved in the ACL
+  as read-only still does).
 
 ### For consumers
 
