@@ -135,7 +135,8 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   resolution, so a switch `delta` of 0.6 went out as 1 and the node's strict
   `>` check never pushed a 0 → 1 change. They now truncate, as the firmware's
   `LPPData::putFloat` does, which pushes exactly when a reading moves by more
-  than `delta`.
+  than `delta` (0.9999995 on a switch goes out as 0). Only a product within
+  float noise of a whole step counts as that step (0.29 V is 29, not 28).
 
 ### Docs
 
