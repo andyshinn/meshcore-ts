@@ -221,14 +221,14 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   const rt = ctx.rt.telemetrySubs;
   rt.generation += 1;
   rt.resetReason = reason;
-  const now = Date.now();
-  const leaseEnd = new Map(rt.unansweredLeaseEnd);
-  for (const [key, ms] of rt.inFlightLeaseMs) leaseEnd.set(key, Math.max(now + ms, leaseEnd.get(key) ?? 0));
-  for (const [key, entry] of rt.byContact) {
-    leaseEnd.set(key, Math.max(entry.sub.expiresAt, leaseEnd.get(key) ?? 0));
-  }
+  const leaseEnd = new Map([...rt.byContact].map(([key, entry]) => [key, entry.sub.expiresAt]));
   for (const entry of [...rt.byContact.values()]) endSubscription(ctx, entry, 'disconnected');
   rt.byContact.clear();
+  // Read after the events above (time included): a listener may have sent a
+  // SUBSCRIBE.
+  const now = Date.now();
+  for (const [key, end] of rt.unansweredLeaseEnd) leaseEnd.set(key, Math.max(end, leaseEnd.get(key) ?? 0));
+  for (const [key, ms] of rt.inFlightLeaseMs) leaseEnd.set(key, Math.max(now + ms, leaseEnd.get(key) ?? 0));
   for (const contactKey of [...rt.tagByContact.keys()]) {
     dropRouting(ctx, contactKey, Math.max(now, leaseEnd.get(contactKey) ?? now) + TELEMETRY_TAG_GUARD_MS);
   }

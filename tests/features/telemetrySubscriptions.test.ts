@@ -593,6 +593,65 @@ describe('push tags in other replies', () => {
     ]);
   }
 
+  it('a SUBSCRIBE sent from a disconnect listener still bounds its tag guard', async () => {
+    vi.useFakeTimers();
+    const { ctx, events } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 });
+    answer(ctx, grant(60));
+    await p;
+    let tagHex = '';
+    let sentAt = 0;
+    events.on('telemetrySubscriptionEnded', () => {
+      vi.setSystemTime(Date.now() + 60_000); // a slow listener
+      sentAt = Date.now();
+      void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch(() => {});
+      tagHex = pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
+    });
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    // The guard runs from the send, not from when the reset began.
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(
+      sentAt + 3_600_000 + TELEMETRY_TAG_GUARD_MS,
+    );
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
+  });
+
+  it('a fresh push tag never reuses one the previous connection may still be pushing under', async () => {
+    const { ctx, state } = setup();
+    const other = addContact(state, {
+      key: `c:${'ee'.repeat(32)}`,
+      kind: 'repeater',
+      name: 'Valley',
+      publicKeyHex: 'ee'.repeat(32),
+    });
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.25);
+    const tagOf = (key: string) => pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(key) ?? 0);
+    try {
+      void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch(() => {});
+      sentOnly(ctx);
+      const oldTag = tagOf(KEY);
+      resetTelemetrySubscriptions(ctx, 'link lost');
+      // Past the plain 5 min guard, inside the requested hour: skipped.
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      random.mockReturnValueOnce(0.25).mockReturnValueOnce(0.25).mockReturnValue(0.75);
+      void subscribeTelemetry(ctx, other.key, { minDeltas: DELTAS }).catch(() => {});
+      expect(tagOf(other.key)).not.toBe(oldTag);
+      resetTelemetrySubscriptions(ctx);
+      // Once the node's lease (and the guard margin) is over, the tag is free.
+      await vi.advanceTimersByTimeAsync(31 * 60_000 + TELEMETRY_TAG_GUARD_MS);
+      // Offered once, so a regression fails here instead of looping forever.
+      random.mockReturnValueOnce(0.25).mockReturnValue(0.75);
+      void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch(() => {});
+      expect(tagOf(KEY)).toBe(oldTag);
+    } finally {
+      random.mockRestore();
+      resetTelemetrySubscriptions(ctx);
+    }
+  });
+
   it('a login answered by a telemetry push rejects instead of reporting an admin login', async () => {
     const { ctx, admin } = setup();
     const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });

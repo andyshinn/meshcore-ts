@@ -64,12 +64,16 @@ function snapshot(entry: SubscriptionEntry): TelemetrySubscription {
   return { ...entry.sub, minDeltas: entry.sub.minDeltas.map((d) => ({ ...d })) };
 }
 
-/** A fresh push tag with bit 31 set (see `isPushTag`), unused in this session. */
+/** A fresh push tag with bit 31 set (see `isPushTag`), unused in this
+ *  session: neither routed nor still guarded (a node from an earlier
+ *  connection may still be pushing under a guarded tag). */
 function newPushTag(ctx: FeatureContext): number {
-  const used = ctx.rt.telemetrySubs.contactByTag;
+  const { contactByTag, guardTags } = ctx.rt.telemetrySubs;
+  const now = Date.now();
   for (;;) {
     const tag = (0x80000000 | Math.floor(Math.random() * 0x80000000)) >>> 0;
-    if (!used.has(pushTagHexOf(tag))) return tag;
+    const hex = pushTagHexOf(tag);
+    if (!contactByTag.has(hex) && !((guardTags.get(hex)?.until ?? 0) > now)) return tag;
   }
 }
 
