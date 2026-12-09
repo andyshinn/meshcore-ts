@@ -390,7 +390,9 @@ export interface BinaryRequestOptions {
 /** {@link BinaryRequestOptions} plus internal hooks for feature modules. */
 export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
   /** Fires with the request tag (wire byte order hex) in the RESP_SENT
-   *  turn, before the node's reply can arrive. */
+   *  turn, before the node's reply can arrive. Unlike `onSent` it also fires
+   *  when the wait was aborted before RESP_SENT: the request is on the air
+   *  all the same, and the node's reply will carry this tag. */
   onTag?: (tagHex: string) => void;
 }
 
@@ -412,12 +414,19 @@ export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
  *
  *  An abort before RESP_SENT leaves the slot parked but inert: the radio's
  *  RESP_SENT (or RESP_ERR) for this frame is still coming and must be consumed
- *  here, or it would be credited to the next send in line. */
+ *  here, or it would be credited to the next send in line. `opts.onTag` still
+ *  fires for it, so a caller can tell the request's reply apart when it
+ *  lands (see telemetryLoginImpostor). */
 function sendTaggedReq(
   ctx: FeatureContext,
   frame: Buffer,
   label: string,
-  opts: { timeoutMs?: number; signal?: AbortSignal; onSent?: (sent: SentAck) => void } = {},
+  opts: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onSent?: (sent: SentAck) => void;
+    onTag?: (tagHex: string) => void;
+  } = {},
 ): Promise<Buffer> {
   const { signal } = opts;
   if (signal?.aborted) return Promise.reject(signal.reason);
@@ -446,6 +455,11 @@ function sendTaggedReq(
         // it unmatched, with the tag), so it keeps waiting for the rest of its
         // timeout instead of being cancelled.
         claimMeshRequestSlot(ctx, () => {});
+        try {
+          opts.onTag?.(tag);
+        } catch (err) {
+          ctx.log.warn(`${label}: onTag callback threw: ${(err as Error).message}`);
+        }
         // Aborted before the radio answered: the RESP_SENT is consumed and dropped.
         if (settled) return;
         tagHex = tag;
@@ -495,13 +509,8 @@ export function sendBinaryReq(
   return sendTaggedReq(ctx, frame, 'binary request', {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
-    onSent:
-      onSent || onTag
-        ? (sent) => {
-            onTag?.(sent.expectedAckHex);
-            onSent?.({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs });
-          }
-        : undefined,
+    onTag,
+    onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
   });
 }
 
