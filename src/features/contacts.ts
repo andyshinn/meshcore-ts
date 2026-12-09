@@ -304,8 +304,18 @@ export interface ContactsIterRuntime {
    *  the source that scheduled it so a PUSH_ADVERT landing inside an already
    *  running PUSH_PATH_UPDATED debounce still reports as heard-live. */
   refreshTimers: Map<string, ContactRefreshEntry>;
-  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS. While set,
-   *  full-list snapshot emits are recorded as pending instead of fired. */
+  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS: an iteration
+   *  the radio started and has not yet terminated. Only an END_OF_CONTACTS that
+   *  closes an open iteration may reconcile/prune against `syncSeen` — an orphan
+   *  one (duplicate frame, no preceding START) would otherwise prune against an
+   *  empty seen-set and wipe the store. Deliberately separate from `bulk`: the
+   *  idle watchdog force-closes the coalescing window but leaves this set, so a
+   *  late-but-legitimate END after a watchdog flush is still honoured. Cleared
+   *  only by END itself, the disconnect path and `stop()`. */
+  iterOpen: boolean;
+  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS (or the idle
+   *  watchdog). While set, full-list snapshot emits are recorded as pending
+   *  instead of fired. */
   bulk: boolean;
   /** Snapshot emits requested while `bulk` was set, flushed on close. */
   pendingContacts: boolean;
@@ -322,6 +332,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     resyncTimer: null,
     pendingContactByKey: [],
     refreshTimers: new Map(),
+    iterOpen: false,
     bulk: false,
     pendingContacts: false,
     pendingDiscovered: false,
@@ -712,9 +723,19 @@ export function ingestContact(
 
 // ---- Inbound feature ---------------------------------------------------
 
-/** Clear the iterator counters + any pending resync (called on disconnect). */
-export function resetContactsIter(ctx: FeatureContext): void {
+/** Abandon any in-flight GET_CONTACTS iteration: flush the coalescing window
+ *  and forget the walk, so an END_OF_CONTACTS arriving afterwards is treated as
+ *  an orphan rather than closing a walk that no longer exists. Firmware clears
+ *  its own iterator on CMD_APP_START, so a reconnect can never resume it. */
+export function abandonContactsIter(ctx: FeatureContext): void {
+  ctx.rt.contactsIter.iterOpen = false;
+  ctx.rt.contactsIter.syncSeen = [];
   closeContactsBulk(ctx);
+}
+
+/** Clear the iterator counters + any pending resync (called on stop). */
+export function resetContactsIter(ctx: FeatureContext): void {
+  abandonContactsIter(ctx);
   ctx.rt.contactsIter.iterTotal = 0;
   ctx.rt.contactsIter.iterCount = 0;
   ctx.rt.contactsIter.syncSeen = [];
@@ -826,6 +847,7 @@ export const contactsFeature: Feature = {
         ctx.rt.contactsIter.syncSeen = [];
         ctx.log.debug(`contacts iterator starting: total=${total}`);
       }
+      ctx.rt.contactsIter.iterOpen = true;
       openContactsBulk(ctx);
       ctx.contactsSync({ phase: 'start', total });
       return;
@@ -866,6 +888,17 @@ export const contactsFeature: Feature = {
     }
     if (code === RESP.END_OF_CONTACTS) {
       const mostRecent = decodeEndOfContacts(frame);
+      // Only an END that closes an iteration we saw open may reconcile: an
+      // orphan (duplicate frame, or no preceding START) would prune every
+      // full-key contact against an empty seen-set and report a bogus
+      // `contactsSynced` whose `mostRecentLastmod` could advance a consumer's
+      // incremental-sync cursor past what it just dropped. Stock firmware sends
+      // exactly one END per START, so this is defensive.
+      if (!ctx.rt.contactsIter.iterOpen) {
+        ctx.log.warn(`ignoring RESP_END_OF_CONTACTS with no open iteration (most_recent_lastmod=${mostRecent})`);
+        return;
+      }
+      ctx.rt.contactsIter.iterOpen = false;
       ctx.log.debug(
         `contacts iterator done: ${ctx.rt.contactsIter.iterCount}/${ctx.rt.contactsIter.iterTotal} most_recent_lastmod=${mostRecent}`,
       );
