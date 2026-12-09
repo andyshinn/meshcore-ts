@@ -2385,23 +2385,27 @@ export class MeshCoreSession {
    *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
    *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
    *  region configured), a timeout when it never answers (a guest login, or
-   *  firmware without subscriptions), and the disconnect reason when the link
-   *  drops first. */
+   *  firmware without subscriptions), the disconnect reason when the link
+   *  drops first, and an Error, before sending, when no radio is attached
+   *  (including after `stop()`). */
   async subscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.SubscribeTelemetryOptions,
   ): Promise<TelemetrySubscription> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
     return telemetrySubscriptions.subscribeTelemetry(this.ctx, contactKey, opts);
   }
 
   /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
    *  when the session tracks none, after any request to the node still
-   *  awaiting its reply. Rejects when the node doesn't answer; an abort
-   *  before the request goes out changes nothing. */
+   *  awaiting its reply. Rejects when the node doesn't answer, and with an
+   *  Error, before sending, when no radio is attached (including after
+   *  `stop()`); an abort before the request goes out changes nothing. */
   async unsubscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.UnsubscribeTelemetryOptions = {},
   ): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
     return telemetrySubscriptions.unsubscribeTelemetry(this.ctx, contactKey, opts);
   }
 

@@ -79,6 +79,12 @@ describe('public surface — top-level', () => {
     const _check: import('../src/index').Features.SelfInfo | undefined = undefined;
     expect(_check).toBeUndefined();
   });
+
+  it('Features carries the telemetry subscription option types', () => {
+    const sub: import('../src/index').Features.SubscribeTelemetryOptions = { minDeltas: [], autoRenew: true };
+    const unsub: import('../src/index').Features.UnsubscribeTelemetryOptions = { replyTimeoutMs: 1 };
+    expect([sub.autoRenew, unsub.replyTimeoutMs]).toEqual([true, 1]);
+  });
 });
 
 describe('package exports map — single entry, no wildcard', () => {

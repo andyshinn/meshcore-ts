@@ -92,7 +92,7 @@ export interface TelemetryMinDelta {
   delta: number;
 }
 
-/** LPP types a node can't watch, because the firmware's LPPData helpers
+/** LPP types a node can't watch. Most because the firmware's LPPData helpers
  *  (src/helpers/sensors/LPPDataHelpers.h, getDataSize) size them differently
  *  from the CayenneLPP reading they are looked up in:
  *  - RELATIVE_HUMIDITY (104): 1 byte in the reading (0.5 %), 2 bytes (× 10)
@@ -103,8 +103,17 @@ export interface TelemetryMinDelta {
  *    humidity reading is never found (read as 0).
  *  - POLYLINE (240): variable-length in the reading, a fixed 8 bytes to
  *    LPPData.
+ *  And the three-axis types, ACCELEROMETER (113) and GYROMETER (134): 6 bytes
+ *  (X, Y, Z), which LPPData::getFloat folds into a uint32 accumulator
+ *  (LPPDataHelpers.h:125-140). The X axis is shifted out and Y and Z read as
+ *  one number, so a change on X alone is never seen.
  *  As of firmware 1.19. */
-export const LPP_TYPES_UNWATCHABLE: ReadonlySet<number> = new Set([LPP_TYPE.RELATIVE_HUMIDITY, 240]);
+export const LPP_TYPES_UNWATCHABLE: ReadonlySet<number> = new Set([
+  LPP_TYPE.RELATIVE_HUMIDITY,
+  LPP_TYPE.ACCELEROMETER,
+  LPP_TYPE.GYROMETER,
+  240,
+]);
 
 /** Encode subscription min deltas the way the node reads them back
  *  (telemHasChanged): per entry `[channel u8][type u8][value]`, the value in
@@ -127,8 +136,8 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
     }
     if (LPP_TYPES_UNWATCHABLE.has(d.type)) {
       throw new RangeError(
-        `min delta LPP type ${d.type} can't be watched: the firmware sizes it differently from the reading ` +
-          'it compares against, so the threshold would not hold',
+        `min delta LPP type ${d.type} can't be watched: the firmware misreads it in its threshold check ` +
+          '(see LPP_TYPES_UNWATCHABLE), so the threshold would not hold',
       );
     }
     if (!Number.isFinite(d.delta) || d.delta < 0) {
@@ -142,19 +151,10 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
       // Distance in metres → LPP_DISTANCE (4 bytes, × 1000, unsigned).
       writeScaled(entry, 2, 4, d.delta, lppMultiplier(LPP_TYPE.DISTANCE), false, d);
     } else {
-      // LPPData::putFloat keeps at most a uint32; wider types (6-byte axes)
-      // carry it in their low 4 bytes, which is where getFloat reads it. A
-      // signed type that fills its whole field reads back negative once the
-      // top bit is set, so it gets one bit less.
-      writeScaled(
-        entry,
-        2 + Math.max(0, size - 4),
-        Math.min(size, 4),
-        d.delta,
-        lppMultiplier(d.type),
-        size <= 4 && lppIsSigned(d.type),
-        d,
-      );
+      // Every watchable type other than GPS is at most 4 bytes (the wider
+      // ones are in LPP_TYPES_UNWATCHABLE). A signed type reads back negative
+      // once the top bit of its field is set, so it gets one bit less.
+      writeScaled(entry, 2, size, d.delta, lppMultiplier(d.type), lppIsSigned(d.type), d);
     }
     parts.push(entry);
   }

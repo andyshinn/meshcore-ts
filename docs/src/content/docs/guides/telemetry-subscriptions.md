@@ -47,8 +47,8 @@ if it had refused.
 
 ### Readings the node can't watch
 
-As of firmware 1.19, the node's threshold check sizes two LPP types
-differently from the reading it looks them up in
+As of firmware 1.19, the node's threshold check misreads four LPP types.
+It sizes two of them differently from the reading it looks them up in
 (`LPPDataHelpers.h` `getDataSize`):
 
 - **Relative humidity** (`LPP_TYPE.RELATIVE_HUMIDITY`) is 1 byte in the
@@ -57,7 +57,15 @@ differently from the reading it looks them up in
 - **Polyline** (type 240) has a variable length in the reading but a fixed
   8 bytes to the check.
 
-`subscribeTelemetry` and `encodeTelemetryMinDeltas` reject both with
+The other two are three-axis values:
+
+- **Accelerometer** (`LPP_TYPE.ACCELEROMETER`) and **gyrometer**
+  (`LPP_TYPE.GYROMETER`) are 6 bytes (X, Y, Z), but the check reads them
+  through a 32-bit value (`LPPData::getFloat`). The X axis is shifted out and
+  Y and Z are read as one number, so a change on X alone never triggers a
+  push.
+
+`subscribeTelemetry` and `encodeTelemetryMinDeltas` reject all four with
 `RangeError` (`Protocol.LPP_TYPES_UNWATCHABLE`). Watch out for them in the
 node's reading, too: the node walks its reading record by record, and steps
 one byte too far past a humidity record. Every value it reports **after** a
@@ -95,24 +103,36 @@ one's reply. Requests to different nodes don't wait for each other.
   default region (`region default <name>`) unless your request arrived with a
   scope. A 1.19 sensor also refuses GPS movement alerts to a shared read-only
   login.
-- **A push lands as a login or status reply.** The companion matches a
-  pending login or `GET_STATUS` reply by the node's 4-byte key prefix only
-  (companion `MyMesh.cpp` `onContactResponse`), not by tag. If the node sends
-  a push while one of those replies is pending, the companion delivers the
-  push as that reply instead of as a `telemetryPush`. The radio then stops
-  waiting for the real reply, so that request fails:
-  - Usually the push becomes a failed login, or a status response holding
-    the push bytes.
-  - When the push timestamp's low byte is 0, the push becomes a *successful*
-    login. Its permissions byte comes from the timestamp, so it can claim
-    admin. The push tag sits where a real reply has the node's clock. The
-    session recognises its own push tag there and rejects the login with
-    `Errors.TelemetryPushAsLoginError`; log in again.
-  - The session can't catch every case. It can't recognise a push tag from
-    an earlier connection, and a few pushes match the legacy 8-byte login
-    reply, which carries no tag.
+- **A push or subscription reply lands as a login or status reply.** The
+  companion matches a pending login or `GET_STATUS` reply by the node's
+  4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by
+  tag. If the node sends a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while
+  one of those replies is pending, the companion delivers it as that reply.
+  The radio then stops waiting for the real reply, so that request fails:
+  - Usually it becomes a failed login, or a status response holding the
+    push bytes.
+  - When the byte after its tag is 0, it becomes a *successful* login. That
+    happens when a push timestamp's low byte is 0, when a granted lifetime's
+    low byte is 0 (256 s, 512 s, …), and on every UNSUBSCRIBE reply. Its
+    permissions byte comes from the payload, so a push can claim admin. Its
+    tag (the push tag, or the request's tag) sits where a real reply has the
+    node's clock. The session recognises its own tags there and rejects the
+    login with `Errors.TelemetryPushAsLoginError` (`kind` is `'push'`,
+    `'subscribe'` or `'unsubscribe'`); log in again. An UNSUBSCRIBE reply
+    taken this way still completes the `unsubscribeTelemetry` call. A
+    SUBSCRIBE reply can't be recovered, so that call times out.
+  - The session keeps recognising a push tag for 5 minutes after it stops
+    routing it (after an unsubscribe), and until the node's lease ends plus
+    5 minutes after a disconnect. It recognises a request's tag while it
+    waits for the reply, and for 5 minutes after the wait gives up.
+  - The session can't catch every case. A push or reply that arrives after
+    those windows, or after the app restarts, isn't recognised, and a few
+    pushes match the legacy 8-byte login reply, which carries no tag. In the
+    rare case that the node's clock equals one of those tags, a real login
+    is rejected; log in again.
 
-  Avoid logging in again or polling status on a node while it is pushing.
+  Avoid logging in again or polling status on a node while it is pushing or
+  a subscribe or unsubscribe to it is in flight.
 
 ## Expiry and renewal
 
@@ -137,11 +157,19 @@ the subscription still lapses, `telemetrySubscriptionEnded` fires with
 `subscribeTelemetry` again on the same node does the same thing by hand, and
 can change the thresholds.
 
-While a request to the node is still waiting for its reply, the session holds
-back `'expired'`. The node may have applied a renewal just before the old
-grant ran out, with its reply arriving just after. If the reply extends the
-subscription, nothing ends. If the request fails, the subscription ends then.
-The reply wait is bounded by `replyTimeoutMs`.
+The session counts each lease from when it sent the request, not from when
+the reply arrived. The node starts its lease when it applies the request,
+which is never earlier, so the session's `expiresAt` never runs past the
+node's and a renewal goes out before the node's lease ends, however slow the
+reply was.
+
+While a subscribe or renewal to the node is waiting for its reply, the
+session holds back `'expired'`. The node may have applied a renewal just
+before the old grant ran out, with its reply arriving just after. If the
+reply extends the subscription, nothing ends. If the request fails, the
+subscription ends then. The reply wait is bounded by `replyTimeoutMs`. An
+unsubscribe in flight, or a subscribe still queued behind one, doesn't hold
+back `'expired'`.
 
 ## Unsubscribe and disconnects
 
@@ -160,8 +188,11 @@ the session stops, every subscription ends with `reason: 'disconnected'`.
 A `subscribeTelemetry` or `unsubscribeTelemetry` call still in progress
 rejects with the disconnect reason. This holds even if the node's grant
 arrived in the same moment, so nothing from the old connection is installed.
-The node keeps pushing until its expiry, but the session no longer knows the
+The node keeps pushing until its expiry, but the session no longer routes the
 tag, so log in and subscribe again after reconnecting.
+
+After `stop()`, or while no radio is connected, `subscribeTelemetry` and
+`unsubscribeTelemetry` reject with an Error before sending anything.
 
 `session.getTelemetrySubscription(key)` and `session.getTelemetrySubscriptions()`
 return what the session is tracking.

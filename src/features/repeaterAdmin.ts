@@ -49,7 +49,7 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
-import { pushTagContactFor, routeTelemetryPush } from './telemetryPushes';
+import { routeTelemetryPush, telemetryLoginImpostor } from './telemetryPushes';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -353,7 +353,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
 
 // ---- Private helpers ---------------------------------------------------
 
-function lookupRepeaterContact(
+export function lookupRepeaterContact(
   ctx: FeatureContext,
   contactKey: string,
 ): { ok: true; publicKeyHex: string; kind: ContactKind } | { ok: false; error: string } {
@@ -385,6 +385,13 @@ export interface BinaryRequestOptions {
   signal?: AbortSignal;
   /** Fires once, when RESP_SENT arrives for this request. */
   onSent?: (info: RequestSentInfo) => void;
+}
+
+/** {@link BinaryRequestOptions} plus internal hooks for feature modules. */
+export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
+  /** Fires with the request tag (wire byte order hex) in the RESP_SENT
+   *  turn, before the node's reply can arrive. */
+  onTag?: (tagHex: string) => void;
 }
 
 /** Write a pre-built request frame, park an admin RESP_SENT slot for it, then
@@ -474,7 +481,7 @@ export function sendBinaryReq(
   ctx: FeatureContext,
   contactKey: string,
   reqData: Buffer,
-  opts: BinaryRequestOptions = {},
+  opts: InternalBinaryRequestOptions = {},
 ): Promise<Buffer> {
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) return Promise.reject(new Error(contact.error));
@@ -484,11 +491,17 @@ export function sendBinaryReq(
   } catch (err) {
     return Promise.reject(err);
   }
-  const { onSent } = opts;
+  const { onSent, onTag } = opts;
   return sendTaggedReq(ctx, frame, 'binary request', {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
-    onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
+    onSent:
+      onSent || onTag
+        ? (sent) => {
+            onTag?.(sent.expectedAckHex);
+            onSent?.({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs });
+          }
+        : undefined,
   });
 }
 
@@ -1241,15 +1254,22 @@ export const repeaterAdminFeature: Feature = {
     if (code === PUSH.LOGIN_SUCCESS) {
       const parsed = parseLoginSuccess(frame);
       if (!parsed) return;
-      // A telemetry push that reached the radio while a login to its node was
-      // pending is reported as that login's reply (TelemetryPushAsLoginError).
-      // Its push tag sits where a real reply has the node's clock, and the
-      // role byte is a timestamp byte, so it must not log us in.
+      // A telemetry push, or the reply to a SUBSCRIBE / UNSUBSCRIBE, that
+      // reached the radio while a login to its node was pending is reported
+      // as that login's reply (TelemetryPushAsLoginError). Its push or
+      // request tag sits where a real reply has the node's clock, and the
+      // role byte is a payload byte, so it must not log us in.
       const tag = parsed.serverTagHex;
-      const pushContact = tag !== null ? pushTagContactFor(ctx, tag, parsed.pubKeyPrefixHex) : undefined;
-      if (tag !== null && pushContact !== undefined) {
-        ctx.log.warn(`login reply from ${pushContact} is a telemetry push (tag ${tag}); login failed`);
-        ctx.admin.rejectLogin(parsed.pubKeyPrefixHex, new TelemetryPushAsLoginError(pushContact, tag));
+      const impostor = tag !== null ? telemetryLoginImpostor(ctx, tag, parsed.pubKeyPrefixHex) : undefined;
+      if (tag !== null && impostor !== undefined) {
+        ctx.log.warn(`login reply from ${impostor.contactKey} is a telemetry ${impostor.kind} (tag ${tag}); login failed`);
+        ctx.admin.rejectLogin(
+          parsed.pubKeyPrefixHex,
+          new TelemetryPushAsLoginError(impostor.contactKey, tag, impostor.kind),
+        );
+        // Every UNSUBSCRIBE reply means the node dropped the subscription, so
+        // this one still answers the request it belongs to (if it is waiting).
+        if (impostor.kind === 'unsubscribe') ctx.admin.resolveTag(tag, Buffer.alloc(0));
         return;
       }
       ctx.admin.resolveLogin(parsed.pubKeyPrefixHex, parsed);
