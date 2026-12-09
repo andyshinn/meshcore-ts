@@ -138,6 +138,11 @@ const REQUEST_TIMEOUT_MS = 5_000;
 // tombstone is dropped after this long so later commands get their own.
 const ACK_TOMBSTONE_MS = 5_000;
 
+// How long the handshake's GET_CUSTOM_VARS probe holds its reply slots when
+// neither its reply nor a later command's arrives: a waiter's timeout plus
+// the tombstone time it would otherwise get.
+const GPS_PROBE_GIVE_UP_MS = REQUEST_TIMEOUT_MS + ACK_TOMBSTONE_MS;
+
 interface PendingAck {
   resolve: (result: AckResult) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -253,11 +258,12 @@ export class MeshCoreSession {
   /** Resolved when RESP_CONTACTS_START arrives during the handshake, so the
    *  channel-enumeration loop can wait for the contact total and avoid the
    *  progress bar jumping backwards when total grows mid-sync. */
-  /** The handshake's GET_CUSTOM_VARS probe, until RESP_CONTACTS_START shows
-   *  its reply was lost or the link goes: `abort` gives up its reply slots
-   *  (tombstone included), `settled` resolves once it has its answer or gave
-   *  up. */
-  private gpsProbe: { abort: (reason: Error) => void; settled: Promise<void> } | null = null;
+  /** The handshake's GET_CUSTOM_VARS probe while it holds its reply slots.
+   *  `after`: commands stamped above it were written after the probe.
+   *  `abort` frees the slots. `settled` resolves once they are gone: true
+   *  when the probe was answered or its reply is known lost, false when it
+   *  was given up on with its reply still possibly in flight. */
+  private gpsProbe: { after: number; abort: (reason: Error) => void; settled: Promise<boolean> } | null = null;
   private contactsStartWaiter: {
     resolve: () => void;
     timer: ReturnType<typeof setTimeout>;
@@ -808,6 +814,13 @@ export class MeshCoreSession {
     if (answered !== -1 && (exportSeq === undefined || this.pendingAcks[answered].seq < exportSeq)) {
       const entry = this.pendingAcks[answered];
       this.takeAck(answered, { ok: entry.answerOk ?? true, answeredBy: code }, answers);
+      // The radio answers in order: a GPS probe still waiting when a
+      // GET_CONTACTS written after it is answered lost its reply. Free its
+      // slots now, in this frame's turn, so a RESP_ERR later in the same
+      // transport read reaches the command it answers.
+      if (code === RESP.CONTACTS_START && this.gpsProbe && entry.seq > this.gpsProbe.after) {
+        this.gpsProbe.abort(new Error('GET_CUSTOM_VARS reply lost'));
+      }
       if (entry.consumeAnswer) return;
     }
 
@@ -939,7 +952,7 @@ export class MeshCoreSession {
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
     setGpsCapability(this.ctx, undefined);
-    // The teardown below settles the probe; nothing is left to free.
+    // The teardown below frees the probe's slots.
     this.gpsProbe = null;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
@@ -1302,7 +1315,18 @@ export class MeshCoreSession {
       // without the command answers RESP_ERR, which leaves `gps` undefined. A
       // failed write or a lost reply only leaves `gps` undefined too: the
       // handshake goes on either way.
+      //
+      // The probe has no tombstone: it holds its slots until it is answered,
+      // a later GET_CONTACTS is (see onPacket), the link goes, or
+      // GPS_PROBE_GIVE_UP_MS passes. So `settled` marks the moment no reply
+      // can be mistaken for the probe's, which requestCustomVars() waits for.
       const probe = new AbortController();
+      const after = nextReplySeq(this);
+      let gaveUp = false;
+      const giveUp = setTimeout(() => {
+        gaveUp = true;
+        probe.abort(new ProtocolTimeoutError(RESP.CUSTOM_VARS));
+      }, GPS_PROBE_GIVE_UP_MS);
       let probeWritten!: () => void;
       const probeWrite = new Promise<void>((resolve) => {
         probeWritten = resolve;
@@ -1310,23 +1334,30 @@ export class MeshCoreSession {
       const probeSettled = this.requestTypedOrAck(
         encodeGetCustomVar(),
         RESP.CUSTOM_VARS,
-        REQUEST_TIMEOUT_MS,
+        // Longer than giveUp, which aborts first.
+        2 * GPS_PROBE_GIVE_UP_MS,
         undefined,
         (f) => applyCustomVars(this.ctx, f, { live: this.liveGuard(gen) }),
         probeWritten,
         probe.signal,
-      ).then(
-        (reply) => {
-          if ('ack' in reply && !reply.ack.closed) {
-            this.log.debug(`handshake GET_CUSTOM_VARS refused: ${repeaterAdmin.describeErrCode(reply.ack.errorCode)}`);
-          }
-        },
-        (err: unknown) => {
-          if (!probe.signal.aborted) this.log.debug(`handshake GET_CUSTOM_VARS: ${(err as Error).message}`);
-        },
-      );
-      // Kept after it settles: a probe that timed out still holds a tombstone.
-      this.gpsProbe = { abort: (reason: Error) => probe.abort(reason), settled: probeSettled };
+      )
+        .then(
+          (reply) => {
+            if ('ack' in reply && !reply.ack.closed) {
+              this.log.debug(`handshake GET_CUSTOM_VARS refused: ${repeaterAdmin.describeErrCode(reply.ack.errorCode)}`);
+            }
+          },
+          (err: unknown) => {
+            this.log.debug(`handshake GET_CUSTOM_VARS: ${(err as Error).message}`);
+          },
+        )
+        .then(() => {
+          clearTimeout(giveUp);
+          if (this.gpsProbe === gpsProbe) this.gpsProbe = null;
+          return !gaveUp;
+        });
+      const gpsProbe = { after, abort: (reason: Error) => probe.abort(reason), settled: probeSettled };
+      this.gpsProbe = gpsProbe;
       await probeWrite;
       await sleep(WRITE_GAP_MS);
       live();
@@ -1341,7 +1372,7 @@ export class MeshCoreSession {
         this.log.warn(`handshake GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
       // A probe still waiting when GET_CONTACTS is answered lost its reply;
-      // contactsSync frees its slot as RESP_CONTACTS_START is dispatched.
+      // onPacket frees its slots as RESP_CONTACTS_START is dispatched.
       await contactsStart;
       await sleep(WRITE_GAP_MS);
       live();
@@ -1432,13 +1463,6 @@ export class MeshCoreSession {
    *  matches the old inline `updateSyncProgress` / `resolveWaiter` calls. */
   private contactsSync(s: ContactsSyncSignal): void {
     if (s.phase === 'start') {
-      // The radio answers in order, so a GPS probe still waiting when
-      // RESP_CONTACTS_START (to a GET_CONTACTS written after it) arrives lost
-      // its reply. Free its slot (and any tombstone) now, in this frame's
-      // turn, so it can't take the RESP_ERR meant for a later command even
-      // when that frame is dispatched from the same transport read.
-      this.gpsProbe?.abort(new Error('GET_CUSTOM_VARS reply lost'));
-      this.gpsProbe = null;
       if (s.total !== null) this.updateSyncProgress({ contacts: { done: 0, total: s.total } });
       this.resolveWaiter('contactsStartWaiter');
     } else if (s.phase === 'progress') {
@@ -2152,19 +2176,29 @@ export class MeshCoreSession {
    *  without the command), ProtocolTimeoutError when the radio doesn't answer,
    *  or an Error when no radio is attached. Each reply also sets
    *  DeviceCapabilities.gps, unless the link dropped before it was applied.
+   *  Called while the connect handshake's own read is pending, it waits for
+   *  that read's reply (or for proof it was lost) before writing, and rejects
+   *  ProtocolTimeoutError if the handshake gives up on it, or an Error if the
+   *  link drops meanwhile.
    *
    *  @param key Ignored by the firmware, which always returns every setting.
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
+    const gen = this.connectionGen;
     // While the handshake's probe waits for its reply, a second read can't be
     // told apart from it: if the probe's reply is lost, the probe would take
-    // this one's. Write after it settles.
-    if (this.gpsProbe) {
-      await this.gpsProbe.settled;
-      if (!this.isCommandable()) throw new Error('no radio attached');
+    // this one's, and if this one were written after the probe gave up, a
+    // late probe reply would be taken as this one's. Write once the probe's
+    // reply is in or known lost; give up when the probe did.
+    const probe = this.gpsProbe;
+    if (probe) {
+      const clear = await probe.settled;
+      if (gen !== this.connectionGen || !this.isCommandable()) {
+        throw new Error('the connection closed before the request was sent');
+      }
+      if (!clear) throw new ProtocolTimeoutError(RESP.CUSTOM_VARS);
     }
-    const gen = this.connectionGen;
     const frame = await this.requestOrError(encodeGetCustomVar(key), RESP.CUSTOM_VARS);
     // The link dropped between the reply and here, or a listener drops it
     // part-way: answer the caller, but leave session state (and its events)

@@ -138,6 +138,59 @@ describe('the handshake GPS probe', () => {
     expect(result).toBe(false);
   });
 
+  it('a requestCustomVars() queued past the probe timeout still gets its own reply, not the late probe reply', async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(6_000); // past a request's 5 s timeout
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+
+    deliver(transport, gpsOff()); // the probe's reply, late
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
+    deliver(transport, gpsOn()); // the caller's
+
+    await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it('a requestCustomVars() queued behind a probe that is given up on rejects without writing', async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    vars.catch(() => {});
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    await expect(vars).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+  });
+
+  it('a RESP_CONTACTS_START not answering a GET_CONTACTS written after the probe keeps the probe waiting', async () => {
+    const { session, transport } = await untilProbeSent();
+    expect(transport.sent.some((f) => f[0] === CMD_GET_CONTACTS)).toBe(false);
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+
+    deliver(transport, contactsStart()); // from some earlier walk
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+    deliver(transport, gpsOff()); // the probe's reply
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, gpsOn());
+    await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it('a requestCustomVars() queued behind the probe rejects when the link is replaced meanwhile', async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    vars.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+
+    transport.setState('idle');
+    transport.setState('connected');
+    await vi.advanceTimersByTimeAsync(0);
+
+    await expect(vars).rejects.toThrow('the connection closed before the request was sent');
+  });
+
   it('a probe reply delivered after a transport disconnect leaves gps undefined', async () => {
     const { session, transport } = await untilProbeSent();
     transport.setState('idle');
