@@ -40,8 +40,10 @@ const sub = await session.subscribeTelemetry(key, {
 smallest change that triggers a push, in the type's unit. The node accepts 3
 to 14 bytes of thresholds. Most types take 4 bytes, so you can watch three
 values; `subscribeTelemetry` throws `RangeError` before sending anything the
-node would refuse. Thresholds are rounded to the firmware's resolution
-(0.01 V, 0.1 °C, …). `timeoutSecs` must be at least 1: a node handed 0
+node would refuse. Thresholds are truncated to the firmware's resolution
+(0.01 V, 0.1 °C, …), as the firmware does, so a reading that moves by more
+than your threshold still pushes: a `delta` of 0.6 on a switch is sent as 0,
+and its 0 → 1 change pushes. `timeoutSecs` must be at least 1: a node handed 0
 replaces its subscription with one that has already expired, then answers as
 if it had refused.
 

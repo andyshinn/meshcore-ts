@@ -85,8 +85,9 @@ export interface TelemetryMinDelta {
   /** LPP type id, e.g. `LPP_TYPE.VOLTAGE`. */
   type: number;
   /** Smallest change that triggers a push, in the type's unit (V, °C, %, …),
-   *  at least 0. Rounded to the type's firmware resolution (0.01 V, 0.1 °C,
-   *  …). For `LPP_TYPE.GPS` it is a distance in metres: firmware 1.19
+   *  at least 0. Truncated to the type's firmware resolution (0.01 V,
+   *  0.1 °C, …), which still pushes on any reading change larger than
+   *  `delta`. For `LPP_TYPE.GPS` it is a distance in metres: firmware 1.19
    *  sensors push when the node has moved further than this; repeaters, and
    *  sensors before 1.19, have no movement detection. */
   delta: number;
@@ -176,7 +177,14 @@ function writeScaled(
   signed: boolean,
   d: TelemetryMinDelta,
 ): void {
-  const scaled = Math.round(value * multiplier);
+  // Truncate, as LPPData::putFloat does (`uint32_t v = value * multiplier`,
+  // LPPDataHelpers.h:142-148). Readings come in the same steps and the node
+  // pushes on a strictly greater change (telemHasChanged, simple_repeater/
+  // MyMesh.cpp:264), so truncation pushes exactly when a reading moves by
+  // more than `value`; rounding up would swallow a one-step change (a SWITCH
+  // delta of 0.6 → 1, so 0 → 1 never pushes). The epsilon only absorbs
+  // double error (0.29 × 100 = 28.999999999999996).
+  const scaled = Math.floor(value * multiplier + 1e-6);
   if (scaled >= 2 ** (size * 8 - (signed ? 1 : 0))) {
     throw new RangeError(`min delta ${value} for channel ${d.channel} type ${d.type} does not fit in ${size} bytes`);
   }
