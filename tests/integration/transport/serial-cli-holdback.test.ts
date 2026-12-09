@@ -252,4 +252,42 @@ describe('runCli tag hold-back over serial', () => {
     port.reply('00|Heltec V3');
     await q;
   });
+
+  // Regression (cross-review): the hook's error handler read `.message`, so a
+  // rejection without a reason threw from the handler: an unhandled rejection.
+  it.each([
+    ['rejects with no reason', () => Promise.reject()],
+    [
+      'throws null',
+      () => {
+        throw null;
+      },
+    ],
+  ])('runs runCli as usual when the transport hook %s', async (_name, hook) => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+    const port = new StallablePort();
+    const transport = new SerialTransport(port);
+    transport.whenWritten = hook as () => Promise<void>;
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    onTestFinished(() => session.stop());
+    await flush();
+
+    // send() stays pending for the CLI frame, so nothing awaits the hook's
+    // promise yet when it fails.
+    const send = transport.send.bind(transport);
+    transport.send = (bytes) => (bytes[0] === Protocol.CMD.RUN_CLI_COMMAND ? new Promise<void>(() => {}) : send(bytes));
+    cliRt(session).nextTag = 0;
+    const p = session.runCli('ver');
+    await flush();
+    port.reply('00|v1.19.0');
+    await expect(p).resolves.toBe('v1.19.0');
+    await flush();
+    expect(unhandled).toEqual([]);
+  });
 });

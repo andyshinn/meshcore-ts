@@ -703,12 +703,14 @@ export class MeshCoreSession {
       // fails counts the frame as written when send() settles.
       let written: Promise<void> | undefined;
       if (onWriteSettled && waitWritten && this.transport.whenWritten) {
+        // The hook may throw or reject with anything, null included.
+        const describe = (err: unknown) => (err instanceof Error ? err.message : String(err));
         try {
-          written = this.transport.whenWritten().catch((err: unknown) => {
-            this.log.warn(`transport whenWritten failed: ${(err as Error).message}`);
+          written = Promise.resolve(this.transport.whenWritten()).catch((err: unknown) => {
+            this.log.warn(`transport whenWritten failed: ${describe(err)}`);
           });
         } catch (err) {
-          this.log.warn(`transport whenWritten threw: ${(err as Error).message}`);
+          this.log.warn(`transport whenWritten threw: ${describe(err)}`);
         }
       }
       write.catch((err) => {
