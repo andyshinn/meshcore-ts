@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { AdminSessionStore } from '../../src/features/adminSessions';
 import { createChannelsRuntime } from '../../src/features/channels';
+import { createCompanionCliRuntime } from '../../src/features/companionCli';
 import { createContactsIterRuntime } from '../../src/features/contacts';
 import { createDeviceAdminRuntime } from '../../src/features/deviceAdmin';
 import { createDmRuntime } from '../../src/features/directMessages';
@@ -11,6 +12,7 @@ import { PendingChannelSends } from '../../src/features/pendingChannelSends';
 import { RecentInboundChannelMessages } from '../../src/features/recentInboundChannelMessages';
 import { createAdminCorrRuntime } from '../../src/features/repeaterAdmin';
 import { createReplyOrderRuntime } from '../../src/features/replyOrder';
+import { createTelemetrySubsRuntime } from '../../src/features/telemetryPushes';
 import { DmObservations, MeshObservations } from '../../src/model/meshObservations';
 import { SessionState } from '../../src/model/state/model';
 import type { Contact } from '../../src/model/types';
@@ -68,6 +70,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     log: noopLogger,
     admin,
     rt: {
+      link: { firmwareVerCode: 0 },
       meshObs: new MeshObservations(),
       dmObs: new DmObservations(),
       pendingChannelSends: new PendingChannelSends(),
@@ -78,8 +81,10 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
       contactsIter: createContactsIterRuntime(),
       pathDisc: createPathDiagRuntime(),
       dm: createDmRuntime(),
+      telemetrySubs: createTelemetrySubsRuntime(),
       adminCorr: createAdminCorrRuntime(),
       replyOrder: createReplyOrderRuntime(),
+      companionCli: createCompanionCliRuntime(),
     },
     getTransportState: () => 'connected',
     contactsSync: () => {},

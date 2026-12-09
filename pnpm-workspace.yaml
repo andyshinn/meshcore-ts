@@ -10,3 +10,6 @@ allowBuilds:
   esbuild: true
   sharp: true
   usb: true
+
+minimumReleaseAgeExclude:
+  - '@andyshinn/meshcore-mock-radio@0.3.0'

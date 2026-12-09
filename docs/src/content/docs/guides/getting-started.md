@@ -20,6 +20,11 @@ pnpm add @andyshinn/meshcore-ts
 
 > **Node-only.** Uses `node:buffer` and `node:crypto`. Not a browser build.
 
+> **Firmware.** Tested against MeshCore companion firmware v1.19.0 (the
+> current release), v1.18.0 and v1.17.1, and the repeater and sensor firmware
+> of the same releases. Older companion firmware still connects; features it
+> lacks are reported through `DeviceCapabilities` or refused by the radio.
+
 ## Construct a session and send a message
 
 The exported `Transports.Loopback` lets you run the whole flow without hardware —

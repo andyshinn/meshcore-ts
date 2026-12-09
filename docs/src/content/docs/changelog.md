@@ -7,6 +7,145 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+_Companion and repeater firmware v1.19.0 support. 1.19 changes no companion
+frame layout; the session now handles the behaviour it changed, and is tested
+against v1.19.0 and v1.18.0. See **For consumers**._
+
+### Added
+
+- **`session.runCli(command, opts?)` runs a command on the radio's own CLI.**
+  Firmware v1.18+ (`FIRMWARE_VER_CODE` 14) answers `CMD_RUN_CLI_COMMAND` with
+  `RESP_CODE_CLI_REPLY`, and `runCli` resolves that reply text verbatim, e.g.
+  `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. The session
+  tags each command with an `XX|` prefix the firmware reflects, so a late
+  reply to a timed-out command is dropped rather than answering the next one.
+  A caller's own `XX|` prefix is replaced on the wire by a session tag and
+  restored on the reply, so it can't collide with one.
+  New `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
+  `Models.LOCAL_CLI_TIMEOUT_MS` (5 s), the `Features.LocalCliOptions` type, and
+  `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (172) and
+  `Features.LOCAL_CLI_UNKNOWN_COMMAND`. See
+  [The radio's own CLI](../guides/events-and-state/#the-radios-own-cli).
+
+- **Read-only logins report their role.** `LoginSuccess` has a new `role`
+  field (`'guest' | 'readOnly' | 'readWrite' | 'admin'`), read from the login
+  reply's ACL byte. A v1.19 repeater or sensor grants `'readOnly'` to a login
+  with its read-only password (`set ro.password` on the remote CLI). The admin
+  session store (`session.admin.getSession(...).role`) records the same role;
+  it used to record every non-admin login as `'guest'`.
+
+- **Telemetry subscriptions.** `session.subscribeTelemetry(key, { minDeltas })`
+  asks a repeater (firmware 1.19+) or sensor (1.18+) to push its telemetry
+  when a watched reading moves by more than a threshold. Pushes arrive as
+  `telemetryPush` events, routed by a per-node push tag, so several nodes can
+  be subscribed at once. `unsubscribeTelemetry`, `getTelemetrySubscription`
+  and `getTelemetrySubscriptions` go with it. `telemetrySubscriptionEnded`
+  reports expiry, unsubscribe and disconnect. Subscriptions last at most 1 h
+  on a repeater; pass `autoRenew: true` to have the session re-subscribe.
+  `Protocol` gains `REQ_TYPE.SUBSCRIBE` / `UNSUBSCRIBE`, `LPP_TYPE`, the
+  request builders and reply decoders, and the firmware LPP sizing helpers
+  (`lppDataSize`, `lppMultiplier`, `lppIsSigned`). See the
+  [Telemetry subscriptions guide](../guides/telemetry-subscriptions/).
+  Requests to one node go out one at a time, so the session's record matches
+  the subscription the node kept. Leases are counted from when each request
+  was sent, so a slow reply never makes the session renew after the node's
+  lease ended. `Errors.TelemetryPushAsLoginError` reports a login that the
+  companion answered with one of the node's pushes, or with its reply to a
+  SUBSCRIBE or UNSUBSCRIBE (`kind`). `Protocol.LPP_TYPES_UNWATCHABLE` lists
+  the LPP types the firmware can't watch (humidity, polyline, accelerometer,
+  gyrometer). `Features.SubscribeTelemetryOptions` and
+  `Features.UnsubscribeTelemetryOptions` type the options.
+
+### Changed
+
+- **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
+  inbound DM or remote-CLI text that contains a control character other than
+  tab, LF or CR (NUL included), with no ACK and no CLI reply. `sendDmText` and
+  `sendDmTextWithRetry` now resolve `ok: false` for such text, and
+  `repeaterSendCli` rejects, without writing anything. The new
+  `Protocol.findRefusedTextChar` and `Protocol.refusedTextError` run the same
+  check, for apps that want to flag the text before sending.
+  Channel text is not checked: v1.19 does not check it either.
+- **A trace no longer resolves from another reply with the same tag.**
+  `repeaterTracePath` waited under the same key as binary requests, so a
+  `PUSH_BINARY_RESPONSE` whose tag matched the caller-chosen trace tag (a
+  request reply, or a telemetry push) resolved the trace with raw bytes.
+  Trace waiters are now matched against `PUSH_TRACE_DATA` only, through the
+  new `AdminSessionStore.awaitTrace` / `resolveTrace` / `rejectTrace`.
+- **`encodeAddUpdateContact` throws on an all-zero public key.** That is the
+  key of an empty firmware slot. v1.19 skips such slots in every lookup, so
+  each write would add a contact that can never be found or removed.
+- **A disconnect right after `start()` tears the connection down.** On a
+  transport already connected at `start()`, the session accepted commands at
+  once but recorded the connection a microtask later, so a link drop in
+  between ended nothing: a telemetry grant from the dead link still
+  installed a subscription, and the firmware ver code read on it gated
+  `runCli` on the next connection. The session now owns the connection
+  before `start()` returns. The `'connected'` broadcast and handshake are
+  still deferred a microtask; a `stop()` in the same tick as `start()` now
+  fails in-flight requests as it does for any connection.
+
+### For consumers
+
+- **`runCli` resolves `'Unknown command'` rather than rejecting** when the
+  radio's CLI doesn't know the command, and `''` when the command wrote no
+  reply. It throws before sending on firmware older than v1.18 (as reported
+  on the current connection) and on a command that contains NUL or, without
+  its leading spaces, is not 2-172 UTF-8 bytes (175 for a command that
+  carries its own `XX|` prefix).
+- **`AdminRole` is now `AclRole`.** `AdminSessionState.role` can be
+  `'readOnly'` or `'readWrite'` as well as `'admin'` and `'guest'`. A
+  `switch` over it needs the two new cases; code that treated "not admin" as
+  guest keeps working.
+- **`sendDmText`, `sendDmTextWithRetry` and `repeaterSendCli` refuse control
+  characters.** Strip or replace characters below U+0020 other than `\t`,
+  `\n` and `\r` before sending (for example ANSI escape sequences).
+- **Remote CLI replies are still at most 160 bytes.** A v1.19 repeater can
+  write a 162-byte reply, but the companion cuts the text of
+  `CONTACT_MSG_RECV_V3` to 160 bytes, so the session never sees more.
+- **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
+  `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
+  count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
+  `Error events` (`ERR_EVENT_DIAG1`) means a v1.19 repeater dropped an inbound
+  text that failed its UTF-8 check.
+- **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
+  granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
+  again if you still want pushes.
+- **A guest login, or a repeater before 1.19, never answers a subscribe.** The
+  call rejects with a timeout. A node with no flood-scope region rejects with
+  `Errors.TelemetrySubscribeRefusedError`.
+- **Subscriptions don't survive a reconnect.** They end with
+  `reason: 'disconnected'`; log in and subscribe again.
+- **A push can be taken for a pending login or status reply.** The companion
+  matches those replies by the node's key prefix only (companion
+  `MyMesh.cpp` `onContactResponse`), so a push that arrives while a login or
+  `GET_STATUS` to the same node is pending is delivered as that reply: a
+  failed login, or a status response holding the push bytes. When a push
+  timestamp's low byte is 0 it becomes a successful login. The same goes
+  for the node's reply to a SUBSCRIBE or UNSUBSCRIBE (every UNSUBSCRIBE
+  reply reads as a guest login). The session recognises its own push and
+  request tags in that reply, including a push tag for 5 minutes after an
+  unsubscribe and until the node's lease ends after a disconnect, and
+  rejects the login with `Errors.TelemetryPushAsLoginError` instead. Avoid
+  logging in again or polling status on a node while it is pushing or a
+  subscribe or unsubscribe to it is in flight.
+- **Humidity can't be watched, and hides what follows it.** Firmware 1.19
+  reads a 1-byte humidity value as 2 bytes in its threshold check, so
+  `subscribeTelemetry` rejects `LPP_TYPE.RELATIVE_HUMIDITY` (and polyline)
+  with `RangeError`. Thresholds on values the node reports after a humidity
+  reading (a BME280's pressure, later channels) never trigger.
+- **Accelerometer and gyrometer can't be watched.** Firmware 1.19 reads their
+  6-byte X/Y/Z values through a 32-bit number, losing the X axis, so
+  `subscribeTelemetry` rejects both with `RangeError`.
+- **`subscribeTelemetry` and `unsubscribeTelemetry` reject when no radio is
+  attached**, including after `stop()` with the transport still open, and
+  send nothing.
+- **`timeoutSecs` must be at least 1.** A node handed 0 replaces its
+  subscription with one that has already expired, then answers as if it had
+  refused.
+
 ## 0.11.0
 
 _Fixes from running the session against a mock radio that answers like

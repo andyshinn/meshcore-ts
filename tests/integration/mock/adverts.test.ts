@@ -1,6 +1,5 @@
 import { AUTO_ADD, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
-import { commandsSinceMark, outTypesSinceMark, recordHeard } from './support/frames';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Adverts heard by the radio mid-session, one test per row of the mock's
@@ -102,7 +101,7 @@ describe('manual add: a new node is reported, not stored', () => {
     await settle(5_000);
 
     expect(radio).toHavePushed('NEW_ADVERT', { name: 'Carol' });
-    expect(commandsSinceMark(radio, 'GET_CONTACTS')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('GET_CONTACTS', undefined, { since: 'mark' });
   });
 
   test('with the radio auto-add config read back, a refused type starts no contacts walk', async ({
@@ -121,7 +120,7 @@ describe('manual add: a new node is reported, not stored', () => {
     await settle(5_000);
 
     expect(radio).toHavePushed('NEW_ADVERT', { name: 'Carol' });
-    expect(commandsSinceMark(radio, 'GET_CONTACTS')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('GET_CONTACTS', undefined, { since: 'mark' });
   });
 
   test('a type with its auto-add bit set is still stored', async ({ world, radio, transport }) => {
@@ -153,10 +152,11 @@ describe('table full, AUTO_ADD_OVERWRITE_OLDEST set', () => {
     radio.hears(dave);
     await advanceUntil(() => session.state.getContact(keyOf(dave)) !== null, { what: 'Dave in the contacts' });
 
-    expect(outTypesSinceMark(radio).filter((t) => t === 'CONTACT_DELETED' || t === 'ADVERT')).toEqual([
-      'CONTACT_DELETED',
-      'ADVERT',
-    ]);
+    const pushed = radio.frameLog
+      .since()
+      .filter((f) => f.dir === 'out')
+      .map((f) => f.type);
+    expect(pushed.filter((t) => t === 'CONTACT_DELETED' || t === 'ADVERT')).toEqual(['CONTACT_DELETED', 'ADVERT']);
     expect(radio).toHavePushed('CONTACT_DELETED', { publicKey: alice.publicKey });
     expect(events.of('contactEvicted')).toEqual([['Alice']]);
     expect(events.of('contactRemoved')).toEqual([[keyOf(alice)]]);
@@ -303,8 +303,6 @@ describe('sendSelfAdvert', () => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, hill, { snr: 9.5, rssi: -72 });
     world.link(hill, alice, { snr: 4, rssi: -101 });
-    const heardByHill = recordHeard(world, hill);
-    const heardByAlice = recordHeard(world, alice);
     const { session } = await connect({ radio, transport });
 
     await expect(session.sendSelfAdvert(true)).resolves.toEqual({ ok: true });
@@ -313,8 +311,8 @@ describe('sendSelfAdvert', () => {
     expect(radio).toHaveReceivedCommand('SEND_SELF_ADVERT', { flood: true });
     expect(radio).toHaveSentOnAir('ADVERT', { routeType: 'FLOOD', hops: 0 });
     expect(hill).toHaveSentOnAir('ADVERT', { routeType: 'FLOOD', hops: 1 });
-    expect(heardByHill.map((e) => [e.from, e.payloadType])).toContainEqual([radio.id, 'ADVERT']);
-    expect(heardByAlice.map((e) => [e.from, e.payloadType])).toContainEqual([hill.id, 'ADVERT']);
+    expect(hill).toHaveHeard('ADVERT', { from: radio.id });
+    expect(alice).toHaveHeard('ADVERT', { from: hill.id });
   });
 
   test('zero-hop: heard by the neighbour only, not relayed', async ({ world, radio, transport }) => {
@@ -322,8 +320,6 @@ describe('sendSelfAdvert', () => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, hill, { snr: 9.5, rssi: -72 });
     world.link(hill, alice, { snr: 4, rssi: -101 });
-    const heardByHill = recordHeard(world, hill);
-    const heardByAlice = recordHeard(world, alice);
     const { session } = await connect({ radio, transport });
 
     await expect(session.sendSelfAdvert(false)).resolves.toEqual({ ok: true });
@@ -333,8 +329,8 @@ describe('sendSelfAdvert', () => {
     expect(radio).toHaveSentOnAir('ADVERT', { routeType: 'DIRECT', hops: 0 });
     expect(radio).not.toHaveSentOnAir('ADVERT', { routeType: 'FLOOD' });
     expect(hill).not.toHaveSentOnAir('ADVERT');
-    expect(heardByHill.map((e) => e.payloadType)).toEqual(['ADVERT']);
-    expect(heardByAlice).toEqual([]);
+    expect(hill).toHaveHeard('ADVERT', { from: radio.id });
+    expect(alice).not.toHaveHeard('ADVERT');
   });
 
   test('the default is flood', async ({ radio, transport }) => {
@@ -450,7 +446,7 @@ describe('auto-add config', () => {
       session.setAutoAddConfig({ chat: true, repeater: true, room: true, sensor: true, overwriteOldest: true }),
     ).resolves.toBe(false);
     await expect(session.requestAutoAddConfig()).resolves.toBeUndefined();
-    expect(commandsSinceMark(radio, 'SET_AUTOADD_CONFIG')).toEqual([]);
-    expect(commandsSinceMark(radio, 'GET_AUTOADD_CONFIG')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('SET_AUTOADD_CONFIG', undefined, { since: 'mark' });
+    expect(radio).not.toHaveReceivedCommand('GET_AUTOADD_CONFIG', undefined, { since: 'mark' });
   });
 });

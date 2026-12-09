@@ -5,6 +5,7 @@ import { firstReceptionMeta, routingFromPathLen } from '../model/messageMeta';
 import { buildPath } from '../model/paths';
 import { ADMIN_SENT_TIMEOUT_MS } from '../model/timeouts';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
+import { refusedTextError } from '../protocol/buffer';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
@@ -112,12 +113,15 @@ function dmTextBudget(attempt: number | undefined): number {
   return (attempt ?? 0) > 3 ? MAX_DM_TEXT_BYTES - 2 : MAX_DM_TEXT_BYTES;
 }
 
-/** Error text for a DM body over the budget for `attempt`, or undefined when
- *  it fits. */
-function dmTextTooLong(text: string, attempt?: number): string | undefined {
+/** Error text for a DM body the radio or the recipient would not deliver:
+ *  over the budget for `attempt`, or holding a control character a firmware
+ *  ≥ v1.19 recipient drops (see findRefusedTextChar). Undefined when it can
+ *  go out. */
+function dmTextRefusal(text: string, attempt?: number): string | undefined {
   const budget = dmTextBudget(attempt);
   const textBytes = Buffer.byteLength(text, 'utf8');
-  return textBytes > budget ? `direct message text is ${textBytes} bytes, max ${budget}` : undefined;
+  if (textBytes > budget) return `direct message text is ${textBytes} bytes, max ${budget}`;
+  return refusedTextError(text, 'direct message text');
 }
 
 // CMD_SEND_TXT_MSG payload (firmware: companion_radio/MyMesh.cpp):
@@ -363,8 +367,10 @@ export function dequeueDmSend(ctx: FeatureContext, id: string): void {
 /** Send a DM to a contact. Returns ok on transport-level write success; the
  *  message state machine continues asynchronously: RESP_SENT flips 'sending'
  *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
- *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes (2 fewer when `attempt` > 3) is
- *  refused (`ok: false`) before anything is written. */
+ *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes (2 fewer when `attempt` > 3), or with
+ *  a control character other than tab, LF or CR (a firmware ≥ v1.19 recipient
+ *  drops it without an ACK; see findRefusedTextChar), is refused
+ *  (`ok: false`) before anything is written. */
 export async function sendDmText(
   ctx: FeatureContext,
   contactKey: string,
@@ -380,8 +386,8 @@ export async function sendDmText(
   // The firmware discards a frame over MAX_FRAME_SIZE without answering, so
   // the send would sit in 'sending' until the ACK wait gave up; a body that
   // fits the frame but not MAX_TEXT_LEN gets RESP_ERR (TABLE_FULL) instead.
-  const tooLong = dmTextTooLong(text, opts.attempt);
-  if (tooLong) return { ok: false, error: tooLong };
+  const refused = dmTextRefusal(text, opts.attempt);
+  if (refused) return { ok: false, error: refused };
 
   const frame = encodeSendDmText({
     destPublicKeyHex: contact.publicKeyHex,
@@ -407,8 +413,8 @@ export async function sendDmText(
  *  the radio hands us a different out_path (the PUSH_PATH_UPDATED it sends just
  *  before the ACK), emit a `pathLearned` event so the renderer can
  *  prompt-or-toast; the send resolves once that path is known. Text over
- *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes is refused up front, like
- *  {@link sendDmText}. */
+ *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes, or with a control character other
+ *  than tab, LF or CR, is refused up front, like {@link sendDmText}. */
 export async function sendDmTextWithRetry(
   ctx: FeatureContext,
   contactKey: string,
@@ -425,8 +431,8 @@ export async function sendDmTextWithRetry(
   // A 159–160-byte text still fits attempts 0–3; sendDmText refuses it for
   // attempt 4 (the fifth, made only when the contact had a path), which then
   // ends the retry without writing that attempt.
-  const tooLong = dmTextTooLong(text);
-  if (tooLong) return { ok: false, error: tooLong };
+  const refused = dmTextRefusal(text);
+  if (refused) return { ok: false, error: refused };
   const initialPathHex = initial.outPathHex ?? '';
   const initialManual = initial.pathManual === true;
   const hadPath = initialPathHex.length > 0;

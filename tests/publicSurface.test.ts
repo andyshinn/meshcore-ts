@@ -44,6 +44,18 @@ describe('public surface — top-level', () => {
     expect(pkg.Models.ADMIN_REPLY_TIMEOUT_MS).toBe(20_000);
   });
 
+  it('exposes telemetry subscriptions', () => {
+    expect(pkg.Ports.EventName.TELEMETRY_PUSH).toBe('telemetryPush');
+    expect(pkg.Ports.EventName.TELEMETRY_SUBSCRIPTION_ENDED).toBe('telemetrySubscriptionEnded');
+    expect(pkg.Errors.TelemetrySubscribeRefusedError).toBeTypeOf('function');
+    expect(pkg.Errors.TelemetryPushAsLoginError).toBeTypeOf('function');
+    expect(pkg.Protocol.LPP_TYPES_UNWATCHABLE.has(pkg.Protocol.LPP_TYPE.RELATIVE_HUMIDITY)).toBe(true);
+    expect(pkg.Protocol.REQ_TYPE.SUBSCRIBE).toBe(0x08);
+    expect(pkg.Protocol.buildSubscribeReqData).toBeTypeOf('function');
+    expect(pkg.Protocol.TELEM_SUBSCRIBE_MAX_SECS).toBe(3600);
+    expect(pkg.MeshCoreSession.prototype.subscribeTelemetry).toBeTypeOf('function');
+  });
+
   it('registers the CLI event names', () => {
     expect(pkg.Ports.EventName.CLI_SEND_STATE).toBe('cliSendState');
     expect(pkg.Ports.EventName.CLI_UNMATCHED).toBe('cliUnmatched');
@@ -66,6 +78,12 @@ describe('public surface — top-level', () => {
   it('Features types are reachable at compile time', () => {
     const _check: import('../src/index').Features.SelfInfo | undefined = undefined;
     expect(_check).toBeUndefined();
+  });
+
+  it('Features carries the telemetry subscription option types', () => {
+    const sub: import('../src/index').Features.SubscribeTelemetryOptions = { minDeltas: [], autoRenew: true };
+    const unsub: import('../src/index').Features.UnsubscribeTelemetryOptions = { replyTimeoutMs: 1 };
+    expect([sub.autoRenew, unsub.replyTimeoutMs]).toEqual([true, 1]);
   });
 });
 

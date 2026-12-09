@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { contactKindToAdvType } from '../model/contacts';
-import { ProtocolError } from '../model/errors';
+import { ProtocolError, TelemetryPushAsLoginError } from '../model/errors';
 import {
   ADMIN_REPLY_TIMEOUT_MS,
   ADMIN_SENT_TIMEOUT_MS,
@@ -10,6 +10,7 @@ import {
   SELF_TELEMETRY_TIMEOUT_MS,
 } from '../model/timeouts';
 import type { CliSendPhase, Contact, ContactKind } from '../model/types';
+import { refusedTextError } from '../protocol/buffer';
 import { ANON_REQ_TYPE, ERR_CODE, PUSH, REQ_TYPE, RESP, STATS_TYPE, TXT_TYPE } from '../protocol/codes';
 import {
   type AclEntry,
@@ -48,6 +49,7 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
+import { routeTelemetryPush, telemetryLoginImpostor } from './telemetryPushes';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -351,7 +353,7 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
 
 // ---- Private helpers ---------------------------------------------------
 
-function lookupRepeaterContact(
+export function lookupRepeaterContact(
   ctx: FeatureContext,
   contactKey: string,
 ): { ok: true; publicKeyHex: string; kind: ContactKind } | { ok: false; error: string } {
@@ -383,6 +385,13 @@ export interface BinaryRequestOptions {
   signal?: AbortSignal;
   /** Fires once, when RESP_SENT arrives for this request. */
   onSent?: (info: RequestSentInfo) => void;
+}
+
+/** {@link BinaryRequestOptions} plus internal hooks for feature modules. */
+export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
+  /** Fires with the request tag (wire byte order hex) in the RESP_SENT
+   *  turn, before the node's reply can arrive. */
+  onTag?: (tagHex: string) => void;
 }
 
 /** Write a pre-built request frame, park an admin RESP_SENT slot for it, then
@@ -472,7 +481,7 @@ export function sendBinaryReq(
   ctx: FeatureContext,
   contactKey: string,
   reqData: Buffer,
-  opts: BinaryRequestOptions = {},
+  opts: InternalBinaryRequestOptions = {},
 ): Promise<Buffer> {
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) return Promise.reject(new Error(contact.error));
@@ -482,11 +491,17 @@ export function sendBinaryReq(
   } catch (err) {
     return Promise.reject(err);
   }
-  const { onSent } = opts;
+  const { onSent, onTag } = opts;
   return sendTaggedReq(ctx, frame, 'binary request', {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
-    onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
+    onSent:
+      onSent || onTag
+        ? (sent) => {
+            onTag?.(sent.expectedAckHex);
+            onSent?.({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs });
+          }
+        : undefined,
   });
 }
 
@@ -802,7 +817,7 @@ export async function repeaterLogin(
     throw err;
   }
   const result = await wait;
-  const role: AdminRole = result.isAdmin ? 'admin' : 'guest';
+  const role: AdminRole = result.role;
   ctx.admin.setSession({
     contactKey,
     publicKeyHex: lookup.publicKeyHex,
@@ -958,7 +973,11 @@ export interface RepeaterCliOptions {
  *  timed out, was aborted or was superseded could answer the next one. While
  *  such a reply is owed, a reply that arrives too soon after this command was
  *  sent to be its answer is diverted to `cliUnmatched` instead (see
- *  {@link RepeaterCliOptions.staleReplyGuardMs}). */
+ *  {@link RepeaterCliOptions.staleReplyGuardMs}).
+ *
+ *  A command with a control character other than tab, LF or CR rejects before
+ *  anything is written: firmware ≥ v1.19 drops it unanswered (see
+ *  findRefusedTextChar). */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -969,6 +988,10 @@ export async function repeaterSendCli(
   if (signal?.aborted) throw signal.reason;
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
+  // A firmware ≥ v1.19 node drops such a command without replying, so it
+  // would only time out.
+  const refused = refusedTextError(command, 'CLI command');
+  if (refused) throw new Error(refused);
 
   const expectReply = opts.expectReply !== false;
   const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
@@ -1101,7 +1124,7 @@ export async function repeaterTracePath(
   const tagHex = Buffer.alloc(4);
   tagHex.writeUInt32LE(opts.tag >>> 0, 0);
   const tag = tagHex.toString('hex');
-  const wait = ctx.admin.awaitTag<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
+  const wait = ctx.admin.awaitTrace<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
   // As in repeaterLogin: a RESP_ERR may reject `wait` mid-write.
   wait.catch(() => {});
   // CMD_SEND_TRACE_PATH answers with RESP_SENT (or RESP_ERR ILLEGAL_ARG /
@@ -1109,14 +1132,14 @@ export async function repeaterTracePath(
   const slot = parkAdminSent(ctx, 'trace', {
     onSent: () => {},
     fail: (err) => {
-      if (err instanceof ProtocolError) ctx.admin.rejectTag(tag, err);
+      if (err instanceof ProtocolError) ctx.admin.rejectTrace(tag, err);
     },
   });
   try {
     await ctx.writeFrame(buildSendTracePath({ tag: opts.tag, authCode: opts.authCode, flags: opts.flags, path }));
   } catch (err) {
     unparkAdminSent(ctx, slot);
-    ctx.admin.rejectTag(tag, err as Error);
+    ctx.admin.rejectTrace(tag, err as Error);
   }
   return wait;
 }
@@ -1230,7 +1253,26 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.LOGIN_SUCCESS) {
       const parsed = parseLoginSuccess(frame);
-      if (parsed) ctx.admin.resolveLogin(parsed.pubKeyPrefixHex, parsed);
+      if (!parsed) return;
+      // A telemetry push, or the reply to a SUBSCRIBE / UNSUBSCRIBE, that
+      // reached the radio while a login to its node was pending is reported
+      // as that login's reply (TelemetryPushAsLoginError). Its push or
+      // request tag sits where a real reply has the node's clock, and the
+      // role byte is a payload byte, so it must not log us in.
+      const tag = parsed.serverTagHex;
+      const impostor = tag !== null ? telemetryLoginImpostor(ctx, tag, parsed.pubKeyPrefixHex) : undefined;
+      if (tag !== null && impostor !== undefined) {
+        ctx.log.warn(`login reply from ${impostor.contactKey} is a telemetry ${impostor.kind} (tag ${tag}); login failed`);
+        ctx.admin.rejectLogin(
+          parsed.pubKeyPrefixHex,
+          new TelemetryPushAsLoginError(impostor.contactKey, tag, impostor.kind),
+        );
+        // Every UNSUBSCRIBE reply means the node dropped the subscription, so
+        // this one still answers the request it belongs to (if it is waiting).
+        if (impostor.kind === 'unsubscribe') ctx.admin.resolveTag(tag, Buffer.alloc(0));
+        return;
+      }
+      ctx.admin.resolveLogin(parsed.pubKeyPrefixHex, parsed);
       return;
     }
     if (code === PUSH.LOGIN_FAIL) {
@@ -1242,12 +1284,16 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.BINARY_RESPONSE) {
       const parsed = parseBinaryResponse(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed.payload);
+      // No awaiter holds the tag: it may be a telemetry push (its push tag
+      // where a reply's tag goes, see protocol/telemetrySubscription.ts).
+      if (parsed && !ctx.admin.resolveTag(parsed.tagHex, parsed.payload)) {
+        routeTelemetryPush(ctx, parsed.tagHex, parsed.payload);
+      }
       return;
     }
     if (code === PUSH.TRACE_DATA) {
       const parsed = parseTraceData(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed);
+      if (parsed) ctx.admin.resolveTrace(parsed.tagHex, parsed);
       return;
     }
     if (code === PUSH.RAW_DATA) {

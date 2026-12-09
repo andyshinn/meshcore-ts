@@ -1,0 +1,339 @@
+import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshcore-mock-radio';
+import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
+import { describe, expect } from 'vitest';
+import { Errors, Protocol } from '../../../src/index.js';
+import { connect, keyOf, settle, test } from './support/mockRadio';
+import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
+
+// Telemetry subscriptions (REQ_TYPE_SUBSCRIBE / UNSUBSCRIBE) against a
+// simple_repeater (fw-1.19: examples/simple_repeater/MyMesh.cpp:461-503 and the
+// push loop at :1458-1499) and a simple_sensor (SensorMesh.cpp:280-319,
+// :1126-1174). The node reads its sensors every 60 s and pushes
+// [push_tag][timestamp][LPP] when a watched value moved by more than its min
+// delta; the companion hands the push over as an unmatched
+// PUSH_BINARY_RESPONSE, which the session routes by push tag.
+
+const { LPP_TYPE, TELEM_CHANNEL_SELF } = Protocol;
+
+/** Watch the node's own battery voltage, pushing on a change over 0.05 V. */
+const VOLTAGE_DELTA = [{ channel: TELEM_CHANNEL_SELF, type: LPP_TYPE.VOLTAGE, delta: 0.05 }];
+
+type Fixtures = Pick<MockRadioFixtures, 'world' | 'radio' | 'transport'>;
+
+/** A repeater with a default region (needed for SUBSCRIBE), logged in with `password`. */
+async function repeaterLoggedIn(
+  { world, radio, transport }: Fixtures,
+  opts: { reach?: Reach; password?: string; defaultRegion?: string | null; acl?: 'read-only' } = {},
+) {
+  const region = opts.defaultRegion === undefined ? '#ops' : opts.defaultRegion;
+  const hill = world.repeater({
+    name: 'Hilltop',
+    password: 'hunter2',
+    battMv: 4020,
+    telemetry: [{ channel: 2, type: 'TEMPERATURE', value: 21.5 }],
+    ...(region !== null ? { regions: [region], defaultRegion: region } : {}),
+    ...(opts.acl ? { acl: [{ node: radio, role: opts.acl }] } : {}),
+  });
+  placeNode(world, radio, hill, opts.reach ?? 'direct');
+  radio.knows(hill);
+  const connected = await connect({ radio, transport });
+  const key = keyOf(hill);
+  await untilSettled(connected.session.repeaterLogin(key, opts.password ?? 'hunter2'));
+  await settle(1_000);
+  connected.events.clear();
+  const requests: RepeaterRequestEvent[] = [];
+  hill.on('request', (e) => requests.push(e));
+  return { ...connected, hill, key, requests };
+}
+
+describe.each(REACHES)('repeater telemetry subscription (fw-1.19), %s', (reach) => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('subscribe, receive pushes on change, unsubscribe', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport }, { reach });
+
+    // 7200 s asked; the repeater caps it at TELEM_SUBSCRIBE_MAX_SECS.
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 7200 }));
+    expect(sub).toMatchObject({ contactKey: key, grantedSecs: 3600, scopeName: '#ops', autoRenew: false });
+    expect(Protocol.isPushTag(Buffer.from(sub.pushTagHex, 'hex').readUInt32LE(0))).toBe(true);
+    expect(sub.expiresAt - sub.subscribedAt).toBe(3_600_000);
+    expect(session.getTelemetrySubscription(key)).toEqual(sub);
+    expect(radio).toHaveReceivedCommand('SEND_BINARY_REQ', (c) => c.data[0] === REQ_TYPE.SUBSCRIBE);
+
+    // First read: every watched value differs from the zeroed snapshot.
+    await settle(65_000);
+    const pushes = () => events.of('telemetryPush').map(([p]) => p);
+    expect(pushes()).toHaveLength(1);
+    expect(pushes()[0]).toMatchObject({ contactKey: key, pushTagHex: sub.pushTagHex });
+    expect(pushes()[0].fields.map((f) => [f.channel, f.name, f.value])).toEqual([
+      [1, 'Voltage', 4.02],
+      [2, 'Temperature', 21.5],
+    ]);
+    expect(Math.abs(pushes()[0].timestamp - Math.floor(Date.now() / 1000))).toBeLessThanOrEqual(65);
+    expect(hill).toHaveSentOnAir('RESPONSE');
+
+    // Unchanged (and a change under the delta): no push.
+    hill.state.battMv = 4050;
+    await settle(120_000);
+    expect(pushes()).toHaveLength(1);
+
+    // Over the delta: one push.
+    hill.state.battMv = 3900;
+    await settle(60_000);
+    expect(pushes()).toHaveLength(2);
+    expect(pushes()[1].fields[0]).toMatchObject({ name: 'Voltage', value: 3.9 });
+
+    await untilSettled(session.unsubscribeTelemetry(key));
+    expect(events.of('telemetrySubscriptionEnded').map(([e]) => e)).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'unsubscribed' },
+    ]);
+    expect(session.getTelemetrySubscription(key)).toBeNull();
+    hill.state.battMv = 3500;
+    await settle(120_000);
+    expect(pushes()).toHaveLength(2);
+  });
+});
+
+describe('repeater telemetry subscription (fw-1.19)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('a read-only client may subscribe', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport }, { password: '', acl: 'read-only' });
+    expect(session.admin.getSession(key)).toMatchObject({ aclPermissionsBits: PERM_ACL.READ_ONLY });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    expect(sub.grantedSecs).toBe(3600);
+  });
+
+  test('a guest gets no reply, so subscribe and unsubscribe time out', async ({ world, radio, transport }) => {
+    const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport }, { password: '' });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest' });
+
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
+    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toThrow(/timed out/);
+    expect(requests.map((r) => [r.reqType, r.replied])).toEqual([
+      [REQ_TYPE.SUBSCRIBE, false],
+      [REQ_TYPE.UNSUBSCRIBE, false],
+    ]);
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+
+  test('a repeater without a default region refuses', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport }, { defaultRegion: null });
+    const result = untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    await expect(result).rejects.toBeInstanceOf(Errors.TelemetrySubscribeRefusedError);
+    expect(session.getTelemetrySubscription(key)).toBeNull();
+  });
+
+  test('min deltas the node would refuse are rejected before sending', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport });
+    await expect(session.subscribeTelemetry(key, { minDeltas: [] })).rejects.toThrow(RangeError);
+    expect(radio).not.toHaveReceivedCommand('SEND_BINARY_REQ');
+  });
+
+  test('without auto-renew the subscription expires on both ends', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 150 }));
+    expect(sub.grantedSecs).toBe(150);
+    await settle(65_000);
+    expect(events.of('telemetryPush')).toHaveLength(1);
+
+    await settle(90_000);
+    expect(events.of('telemetrySubscriptionEnded').map(([e]) => e)).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'expired' },
+    ]);
+    expect(session.getTelemetrySubscription(key)).toBeNull();
+
+    // The node has stopped too: a change past expiry pushes nothing.
+    hill.state.battMv = 3000;
+    await settle(180_000);
+    expect(events.of('telemetryPush')).toHaveLength(1);
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(1);
+  });
+
+  test('auto-renew re-subscribes with the same tag before expiry', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(
+      session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 300, autoRenew: true }),
+    );
+
+    await settle(19 * 60_000);
+    const subscribes = radio.frameLog.ofType('SEND_BINARY_REQ', 'in');
+    // Renewed at 80 % of 300 s, counted from each request's send: every
+    // 240 s, so four times in 19 minutes.
+    expect(subscribes.length).toBe(5);
+    const now = session.getTelemetrySubscription(key);
+    expect(now).toMatchObject({ pushTagHex: sub.pushTagHex, grantedSecs: 300, autoRenew: true });
+    expect(now?.expiresAt).toBeGreaterThan(Date.now());
+    expect(events.of('telemetrySubscriptionEnded')).toEqual([]);
+
+    // Pushes still arrive under the same tag.
+    events.clear();
+    hill.state.battMv = 3700;
+    await settle(60_000);
+    expect(events.of('telemetryPush').map(([p]) => p.pushTagHex)).toEqual([sub.pushTagHex]);
+  });
+
+  test('auto-renew that fails lets the subscription expire with the error', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(
+      session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 300, autoRenew: true }),
+    );
+    // The node stops answering SUBSCRIBE (e.g. out of range).
+    hill.requestHandlers.set(REQ_TYPE.SUBSCRIBE, () => undefined);
+
+    await settle(6 * 60_000);
+    expect(events.of('telemetrySubscriptionEnded').map(([e]) => e)).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'expired', error: expect.stringMatching(/timed out/) },
+    ]);
+    expect(session.getTelemetrySubscription(key)).toBeNull();
+  });
+
+  test('concurrent subscriptions to two nodes route pushes by tag', async ({ world, radio, transport }) => {
+    const nodes = ['North', 'South'].map((name, i) => {
+      const node = world.repeater({
+        name,
+        password: 'pw',
+        battMv: 4000 + i * 100,
+        regions: ['#ops'],
+        defaultRegion: '#ops',
+      });
+      world.link(radio, node, { snr: 9, rssi: -70 });
+      radio.knows(node);
+      return node;
+    });
+    const { session, events } = await connect({ radio, transport });
+    const keys = nodes.map(keyOf);
+    for (const key of keys) await untilSettled(session.repeaterLogin(key, 'pw'));
+    const subs = [];
+    for (const key of keys) subs.push(await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA })));
+    expect(subs[0].pushTagHex).not.toBe(subs[1].pushTagHex);
+
+    await settle(65_000);
+    const byKey = new Map(events.of('telemetryPush').map(([p]) => [p.contactKey, p]));
+    expect(byKey.get(keys[0])?.fields[0].value).toBe(4);
+    expect(byKey.get(keys[1])?.fields[0].value).toBe(4.1);
+    expect(byKey.get(keys[0])?.pushTagHex).toBe(subs[0].pushTagHex);
+    expect(byKey.get(keys[1])?.pushTagHex).toBe(subs[1].pushTagHex);
+  });
+
+  test('a link drop in the turn the grant arrives installs nothing', async ({ world, radio, transport }) => {
+    // Drop the link from inside the session's own frame handling, right after
+    // it has taken in the SUBSCRIBE reply: the grant is in hand, but the
+    // session has already torn the connection down when it would commit it.
+    let dropOnGrant = false;
+    const onData = transport.onData.bind(transport);
+    transport.onData = (cb) =>
+      onData((chunk) => {
+        cb(chunk);
+        if (dropOnGrant && chunk[0] === 0x8c) {
+          dropOnGrant = false;
+          transport.faults.disconnect();
+        }
+      });
+    const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
+    dropOnGrant = true;
+    const result = untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, autoRenew: true }));
+    await expect(result).rejects.toThrow('transport disconnected');
+    expect(radio).toHaveReceivedCommand('SEND_BINARY_REQ', (c) => c.data[0] === REQ_TYPE.SUBSCRIBE);
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+    expect(events.of('telemetrySubscriptionEnded')).toEqual([]);
+    // No renewal fires later on the dead subscription.
+    await settle(2 * 3600_000);
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(1);
+  });
+
+  test('a disconnect ends tracked subscriptions', async ({ world, radio, transport }) => {
+    const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, autoRenew: true }));
+    session.stop();
+    expect(events.of('telemetrySubscriptionEnded').map(([e]) => e)).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'disconnected' },
+    ]);
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+});
+
+describe('repeater telemetry subscription (fw-1.18)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
+
+  test('a 1.18 repeater does not know SUBSCRIBE and never answers', async ({ world, radio, transport }) => {
+    const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
+    expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.SUBSCRIBE, false]]);
+  });
+});
+
+/** A sensor with a default region, logged in with `password`. */
+async function sensorLoggedIn({ world, radio, transport }: Fixtures, password = 'password') {
+  const probe = world.sensor({
+    name: 'Soil Probe',
+    battMv: 3870,
+    guestPassword: 'guest',
+    roPassword: 'ro',
+    defaultRegion: '#farm',
+    telemetry: [{ channel: 2, type: 'TEMPERATURE', value: 18.5 }],
+  });
+  placeNode(world, radio, probe, 'direct');
+  radio.knows(probe);
+  const connected = await connect({ radio, transport });
+  const key = keyOf(probe);
+  await untilSettled(connected.session.repeaterLogin(key, password));
+  await settle(1_000);
+  connected.events.clear();
+  return { ...connected, probe, key };
+}
+
+const TEMP_DELTA = [{ channel: 2, type: LPP_TYPE.TEMPERATURE, delta: 0.5 }];
+
+describe('sensor telemetry subscription (fw-1.19)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('admin subscribes and gets pushes when the watched reading moves', async ({ world, radio, transport }) => {
+    const { session, events, probe, key } = await sensorLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA, timeoutSecs: 600 }));
+    expect(sub).toMatchObject({ grantedSecs: 600, scopeName: '#farm' });
+
+    await settle(65_000);
+    const pushes = () => events.of('telemetryPush').map(([p]) => p);
+    expect(pushes().map((p) => p.fields.map((f) => [f.channel, f.name, f.value]))).toEqual([
+      [
+        [1, 'Voltage', 3.87],
+        [2, 'Temperature', 18.5],
+      ],
+    ]);
+
+    // Voltage isn't watched: a battery change alone pushes nothing.
+    probe.battMv = 3500;
+    await settle(120_000);
+    expect(pushes()).toHaveLength(1);
+  });
+
+  test('a guest-password login gets no reply', async ({ world, radio, transport }) => {
+    const { session, key } = await sensorLoggedIn({ world, radio, transport }, 'guest');
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA }))).rejects.toThrow(/timed out/);
+  });
+
+  test('a shared read-only login may subscribe, but not to GPS movement', async ({ world, radio, transport }) => {
+    const { session, key } = await sensorLoggedIn({ world, radio, transport }, 'ro');
+    const gps = [{ channel: 1, type: LPP_TYPE.GPS, delta: 25 }];
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: gps }))).rejects.toBeInstanceOf(
+      Errors.TelemetrySubscribeRefusedError,
+    );
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA }));
+    expect(sub.scopeName).toBe('#farm');
+  });
+});
+
+describe('sensor telemetry subscription (fw-1.18)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
+
+  test('a 1.18 sensor subscribes and does not cap the lifetime', async ({ world, radio, transport }) => {
+    const { session, events, key } = await sensorLoggedIn({ world, radio, transport });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA, timeoutSecs: 7200 }));
+    expect(sub.grantedSecs).toBe(7200);
+    await settle(65_000);
+    expect(events.of('telemetryPush')).toHaveLength(1);
+    await untilSettled(session.unsubscribeTelemetry(key));
+    expect(events.of('telemetrySubscriptionEnded').map(([e]) => e.reason)).toEqual(['unsubscribed']);
+  });
+});

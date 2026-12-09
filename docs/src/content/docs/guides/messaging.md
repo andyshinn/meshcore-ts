@@ -36,6 +36,11 @@ firmware appends the attempt number after the text, leaving 158 bytes, so
 `sendDmText` with `attempt` above 3 is held to that, and a 159–160-byte text
 sent with `sendDmTextWithRetry` gets four attempts instead of five.
 
+They also refuse text containing a control character other than tab, LF or CR
+(an ANSI escape, a NUL). Firmware v1.19 and later drops such a DM on arrival
+without an ACK, so it would only ever time out. `repeaterSendCli` rejects such
+a command for the same reason. Channel text is not checked.
+
 `RESP_SENT` has no correlation id either, so DM sends, CLI sends and repeater
 admin requests are paired with it in the order they were written. A send whose
 `RESP_SENT` hasn't come within 5 s keeps its place for another 5 s, so a late

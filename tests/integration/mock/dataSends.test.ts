@@ -13,7 +13,7 @@ const hashOf = (node: { publicKey: Uint8Array }) => toHex(node.publicKey.subarra
 
 /** A second radio, with a session of its own, that `radio` reaches through a repeater. */
 async function farRadio(world: World, radio: MockRadio, opts: { direct?: boolean } = {}) {
-  const peer = world.radio({ id: 'peer', name: 'Peer', channels: ['Public'] });
+  const peer = world.radio({ name: 'Peer', channels: ['Public'] });
   const hill = world.repeater({ name: 'Hilltop' });
   world.link(radio, hill, { snr: 9.5, rssi: -72 });
   world.link(hill, peer, { snr: 4, rssi: -101 });
@@ -182,7 +182,7 @@ describe('sendRawPacket', () => {
     });
 
     expect(radio).toHaveReceivedCommand('SEND_RAW_PACKET', { priority: 1 });
-    expect(radio).toHaveSentOnAir('ADVERT', (e: { raw: Uint8Array }) => toHex(e.raw) === packetHex);
+    expect(radio).toHaveSentOnAir('ADVERT', { raw: (raw) => toHex(raw) === packetHex });
     expect(hill).toHaveSentOnAir('ADVERT', { hops: 1 });
     expect(peer).toHavePushed('ADVERT', { publicKey: alice.publicKey });
   });

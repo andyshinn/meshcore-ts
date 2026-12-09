@@ -88,6 +88,19 @@ describe('contacts encoders', () => {
     ).toThrow(/32B/);
   });
 
+  it('encodeAddUpdateContact rejects an all-zero public key (an empty firmware slot)', () => {
+    expect(() =>
+      encodeAddUpdateContact({
+        publicKeyHex: '00'.repeat(32),
+        advType: 1,
+        flags: 0,
+        outPathHex: '',
+        name: 'Bob',
+        timestampUnix: 5,
+      }),
+    ).toThrow(/all zero/);
+  });
+
   it('encodeAddUpdateContact omits the GPS tail when not provided (136 bytes)', () => {
     const out = encodeAddUpdateContact({
       publicKeyHex: pk,

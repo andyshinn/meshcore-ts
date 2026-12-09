@@ -6,6 +6,7 @@ import { type AutoAddFlagsInput, autoAddFeature, requestAutoAddConfig, setAutoAd
 import { battStorageFeature, encodeGetBattAndStorage } from '../features/battStorage';
 import * as channelMessages from '../features/channelMessages';
 import * as channels from '../features/channels';
+import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
   closeContactsBulk,
@@ -52,6 +53,8 @@ import { nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
+import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
+import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
 import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
@@ -72,6 +75,7 @@ import type {
   RawPacket,
   SyncProgress,
   TelemetryPerms,
+  TelemetrySubscription,
   TransportState,
 } from '../model/types';
 import { DEFAULT_SYNC_PROGRESS } from '../model/types';
@@ -228,9 +232,12 @@ export class MeshCoreSession {
   readonly rt: SessionRuntime;
 
   private connected = false;
-  /** True between start() and stop(). Only the deferred already-connected drive
-   *  in start() reads it, to avoid firing into a session the caller stopped in
-   *  the same tick it started. */
+  /** True from a start() on an already-connected transport until the connect
+   *  branch runs for that connection (or the connection goes). start() takes
+   *  ownership of the connection at once (`connected` is set) but defers the
+   *  connect branch's work and broadcast; see start(). */
+  private connectDeferred = false;
+  /** True between start() and stop(). */
   private started = false;
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
@@ -333,34 +340,49 @@ export class MeshCoreSession {
     channels.rebuildIndexes(this.ctx);
     // If the transport already happens to be connected at start (e.g. auto-
     // reconnect on app launch, or a serial port the caller opened before
-    // constructing the session), drive it through the same handler a live
-    // idle -> connected transition takes. Doing the work inline here instead
-    // meant this path silently skipped everything onTransportState's connect
-    // branch does beyond the handshake — the presence clear, the liveness
-    // poll, and the `transportState` broadcast consumers subscribe to. One
-    // choke point cannot drift out of sync with itself; the branch's
-    // wasConnected edge guard keeps the handshake and the poll to one run.
+    // constructing the session), drive it through the same connect branch a
+    // live idle -> connected transition takes. Doing the work inline here
+    // instead meant this path silently skipped everything that branch does
+    // beyond the handshake — the presence clear, the liveness poll, and the
+    // `transportState` broadcast consumers subscribe to.
     //
-    // Deferred by a microtask rather than run inline, which matters twice:
+    // The connection is owned NOW: `connected` is set before start() returns,
+    // because commands are accepted from this point (isCommandable() asks the
+    // transport, not the latch). Setting it later left a window in which a
+    // disconnect matched no connected edge, so nothing was torn down: the
+    // connection generation the telemetry guard checks stayed put, and a
+    // firmware ver code read on the dead link outlived it.
+    //
+    // The connect branch's work and broadcast are deferred by a microtask
+    // (`connectDeferred`), which matters twice:
     //
     //  - Consumers routinely subscribe AFTER start() in the same tick. A
     //    broadcast from inside start() reaches nobody; one from a microtask
     //    reaches every handler attached anywhere in that tick.
     //  - A transport that announces an already-open port itself queues that
     //    announcement when it is CONSTRUCTED (SerialTransport does, see
-    //    transports/serialTransport.ts), so it runs ahead of this one, sets
-    //    `connected` on the way through, and leaves this a no-op. Exactly one
-    //    'connected' either way — no de-duplication of the event bus needed,
-    //    so genuinely repeated states from a transport still reach consumers.
+    //    transports/serialTransport.ts), so it runs ahead of this one. That
+    //    announcement runs the deferred branch (onTransportState) and leaves
+    //    this a no-op. Exactly one 'connected' either way — no de-duplication
+    //    of the event bus needed, so genuinely repeated states from a
+    //    transport still reach consumers.
     //
-    // A transport that never announces (any Transport already in 'connected'
-    // when it is handed over) leaves `connected` false, and this drives it.
+    // A disconnect before either runs takes the disconnect branch as for any
+    // other connection, and cancels the deferred work.
     if (this.transport.getState() === 'connected') {
+      this.connected = true;
+      this.connectDeferred = true;
       queueMicrotask(() => {
-        // Stopped since, already driven by the transport's own announcement,
-        // or no longer connected at all: nothing left for us to do.
-        if (!this.started || this.connected) return;
-        if (this.transport.getState() !== 'connected') return;
+        // Already run by the transport's own announcement, or the connection
+        // went (disconnect or stop()) first: nothing left for us to do.
+        if (!this.connectDeferred) return;
+        if (this.transport.getState() !== 'connected') {
+          // Gone without an announcement: end the connection we took.
+          this.connectDeferred = false;
+          this.connected = false;
+          this.tearDownConnection('transport disconnected');
+          return;
+        }
         this.onTransportState('connected');
       });
     }
@@ -385,6 +407,7 @@ export class MeshCoreSession {
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
     repeaterAdmin.resetAdmin(this.ctx, 'session stopped');
+    resetTelemetrySubscriptions(this.ctx, 'session stopped');
     deviceAdmin.resetDeviceAdmin(this.ctx, 'session stopped');
     pathDiagnostics.resetPathDiagnostics(this.ctx, 'session stopped');
     // Outgoing sends nobody has relayed yet must not survive the session:
@@ -404,6 +427,7 @@ export class MeshCoreSession {
     // awaiters would ride out their full timeouts. `session.stop()` followed by
     // `port.close()` is the shipped teardown order in the examples, so this is
     // the common path, not a corner.
+    this.connectDeferred = false;
     if (this.connected) this.tearDownConnection('session stopped');
     // Forget the connected edge too. `connected` exists to make
     // onTransportState's connect branch run once per connect; a stopped
@@ -424,8 +448,8 @@ export class MeshCoreSession {
    *
    *  Deliberately NOT `this.connected`. That field is an edge latch whose only
    *  job is keeping onTransportState's connect/disconnect branches to one run
-   *  apiece; it flips one microtask after `start()` on a transport that was
-   *  already connected (the deferred drive in start()). Gating commands on it
+   *  apiece. It used to flip one microtask after `start()` on a transport that
+   *  was already connected (start() now sets it at once). Gating commands on it
    *  made `session.start()` followed by an awaited command IN THE SAME TICK
    *  silently return false without ever writing the frame — and since start()
    *  is synchronous and non-awaitable, that is the natural call shape. It hit
@@ -809,9 +833,14 @@ export class MeshCoreSession {
   }
 
   private onTransportState = (state: TransportState): void => {
+    // start() on an already-connected transport takes the connection at once
+    // and leaves the connect branch to run here (see start()); a disconnect
+    // first tears that connection down like any other.
+    const deferred = this.connectDeferred;
+    this.connectDeferred = false;
     const wasConnected = this.connected;
     this.connected = state === 'connected';
-    if (this.connected && !wasConnected) {
+    if (this.connected && (!wasConnected || deferred)) {
       this.log.info('transport connected — running handshake');
       channels.clearPresence(this.ctx);
       void this.handshake();
@@ -847,6 +876,8 @@ export class MeshCoreSession {
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
     this.connectionGen += 1;
+    // The next connection may be to an upgraded (or different) radio.
+    this.rt.link.firmwareVerCode = 0;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -883,6 +914,8 @@ export class MeshCoreSession {
     directMessages.resetDmState(this.ctx, reason);
     // Fail in-flight admin awaiters + drop login sessions.
     repeaterAdmin.resetAdmin(this.ctx, reason);
+    // Telemetry subscriptions are tracked per connection, like logins.
+    resetTelemetrySubscriptions(this.ctx, reason);
     // Resolve in-flight getContactByKey lookups as misses. Left queued, their
     // pre-disconnect stamps would claim the first RESP_ERR after a reconnect.
     while (failPendingContactByKey(this.ctx));
@@ -1337,8 +1370,9 @@ export class MeshCoreSession {
   /** Send a DM to a contact. Returns ok on transport-level write success; the
    *  message state machine continues asynchronously: RESP_SENT flips 'sending'
    *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
-   *  `Features.MAX_DM_TEXT_BYTES` UTF-8 bytes (2 fewer when `opts.attempt` > 3)
-   *  is refused before writing. */
+   *  `Features.MAX_DM_TEXT_BYTES` UTF-8 bytes (2 fewer when `opts.attempt` > 3),
+   *  or with a control character other than tab, LF or CR (firmware ≥ v1.19
+   *  recipients drop it), is refused before writing. */
   async sendDmText(
     contactKey: string,
     text: string,
@@ -1349,7 +1383,7 @@ export class MeshCoreSession {
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
-   *  behavior. Oversize text is refused up front, as for sendDmText. */
+   *  behavior. Text sendDmText would refuse is refused up front. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
     return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
   }
@@ -2232,6 +2266,32 @@ export class MeshCoreSession {
     return repeaterAdmin.requestSelfTelemetry(this.ctx, opts.timeoutMs);
   }
 
+  /** Run one command on the connected radio's own CLI (CMD_RUN_CLI_COMMAND,
+   *  firmware v1.18+) and resolve the reply text verbatim, e.g.
+   *  `runCli('get tz.offset')` → `'> 0'`. Nothing goes on the air. Resolves
+   *  `'Unknown command'` when the CLI does not handle the command and `''`
+   *  when it handled it without writing a reply. Use `reboot()` rather than
+   *  `runCli('reboot')`: the radio reboots without replying.
+   *
+   *  The session tags the command with a rotating `XX|` prefix the firmware
+   *  reflects, takes only the reply carrying it and strips it, so a late reply
+   *  to an earlier command is dropped. A command with its own `XX|` prefix is
+   *  sent as is and resolves with that prefix on the reply. Leading spaces are
+   *  dropped, as the firmware would.
+   *
+   *  Throws an Error before sending when the radio reported a firmware ver
+   *  code below 14 on the current connection, and a RangeError when `command`
+   *  contains NUL or, without leading spaces, is not 2-172 UTF-8 bytes (175
+   *  with its own prefix). Rejects with ProtocolError on RESP_ERR (firmware without the
+   *  command answers ERR_CODE_UNSUPPORTED_CMD and the message says
+   *  "unsupported"), ProtocolTimeoutError after `timeoutMs` (default
+   *  `Models.LOCAL_CLI_TIMEOUT_MS`), `signal.reason` on abort, or an Error when
+   *  no radio is attached. */
+  async runCli(command: string, opts: companionCli.LocalCliOptions = {}): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.runCli(this.ctx, command, opts);
+  }
+
   /** Login to a repeater via CMD_SEND_LOGIN — the radio routes it (direct when
    *  the contact's out_path is known, flood otherwise). An empty `password` is a
    *  guest login. Returns the effective mode so the UI can label the toast
@@ -2314,7 +2374,8 @@ export class MeshCoreSession {
    *  (`reboot`, `poweroff`, `clkreboot`, `start ota`) — those resolve `''` as
    *  soon as the radio confirms the send. `timeoutMs` and `signal` bound the
    *  wait; the defaults are `Models.CLI_REPLY_TIMEOUT_MS` and
-   *  `Models.ADMIN_SENT_TIMEOUT_MS`. */
+   *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command with a control character other
+   *  than tab, LF or CR rejects up front: firmware ≥ v1.19 drops it unanswered. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);
   }
@@ -2327,6 +2388,59 @@ export class MeshCoreSession {
   /** CMD_GET_STATS — local stats for the directly-connected device. */
   async repeaterGetLocalStats(subtype: keyof typeof STATS_TYPE): Promise<LocalStats> {
     return repeaterAdmin.repeaterGetLocalStats(this.ctx, subtype);
+  }
+
+  // ---- Telemetry subscriptions -------------------------------------------
+
+  /** Subscribe to telemetry pushes from a repeater (firmware 1.19+) or sensor
+   *  (1.18+). Log in first with the read-only role or higher. The node pushes
+   *  when a watched value (`opts.minDeltas`) moves by more than its delta,
+   *  checked once a minute; each push fires `telemetryPush`. Resolves the
+   *  grant (lifetime, scope region). The subscription lasts the granted time
+   *  (at most 1 h on a repeater); pass `autoRenew: true` to have the session
+   *  re-subscribe before it lapses, otherwise call this again. Either way
+   *  `telemetrySubscriptionEnded` fires when the session stops tracking it.
+   *
+   *  Requests to one node go out one at a time: a call made while another
+   *  subscribe, renewal or unsubscribe to that node awaits its reply waits
+   *  its turn.
+   *
+   *  Rejects with RangeError for a lifetime under 1 s or min deltas the node
+   *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
+   *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
+   *  region configured), a timeout when it never answers (a guest login, or
+   *  firmware without subscriptions), the disconnect reason when the link
+   *  drops first, and an Error, before sending, when no radio is attached
+   *  (including after `stop()`). */
+  async subscribeTelemetry(
+    contactKey: string,
+    opts: telemetrySubscriptions.SubscribeTelemetryOptions,
+  ): Promise<TelemetrySubscription> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return telemetrySubscriptions.subscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
+   *  when the session tracks none, after any request to the node still
+   *  awaiting its reply. Rejects when the node doesn't answer, and with an
+   *  Error, before sending, when no radio is attached (including after
+   *  `stop()`); an abort before the request goes out changes nothing. */
+  async unsubscribeTelemetry(
+    contactKey: string,
+    opts: telemetrySubscriptions.UnsubscribeTelemetryOptions = {},
+  ): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return telemetrySubscriptions.unsubscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** The live telemetry subscription to `contactKey`, or null. */
+  getTelemetrySubscription(contactKey: string): TelemetrySubscription | null {
+    return telemetrySubscriptions.getTelemetrySubscription(this.ctx, contactKey);
+  }
+
+  /** Every live telemetry subscription. */
+  getTelemetrySubscriptions(): TelemetrySubscription[] {
+    return telemetrySubscriptions.listTelemetrySubscriptions(this.ctx);
   }
 }
 

@@ -53,3 +53,42 @@ export class ProtocolTimeoutError extends Error {
     this.name = 'ProtocolTimeoutError';
   }
 }
+
+/** A node answered REQ_TYPE_SUBSCRIBE with a granted timeout of 0: it has no
+ *  flood-scope region to push under (no default region and an unscoped
+ *  request), the min deltas were rejected, or (firmware 1.19 sensor) a shared
+ *  read-only login asked for GPS movement alerts. */
+export class TelemetrySubscribeRefusedError extends Error {
+  constructor(public readonly contactKey: string) {
+    super(
+      `telemetry subscription refused by ${contactKey}: the node has no scope region to push under, ` +
+        'or it rejected the min deltas',
+    );
+    this.name = 'TelemetrySubscribeRefusedError';
+  }
+}
+
+/** A login to a node was answered by one of its telemetry pushes, or by its
+ *  reply to a telemetry SUBSCRIBE / UNSUBSCRIBE, instead of its login reply.
+ *  The companion matches a pending login by the node's key prefix only
+ *  (companion_radio/MyMesh.cpp onContactResponse), so whatever that node
+ *  sends first takes the login's place. It is reported as PUSH_LOGIN_SUCCESS
+ *  when the byte after the tag is 0 (a push timestamp's low byte, a grant's
+ *  low byte, or any UNSUBSCRIBE reply), carrying the push or request tag
+ *  where the server's clock goes. The radio then no longer waits for the
+ *  real login reply, so the login can't complete; log in again. `kind` says
+ *  what the tag was. */
+export class TelemetryPushAsLoginError extends Error {
+  constructor(
+    public readonly contactKey: string,
+    public readonly tagHex: string,
+    public readonly kind: 'push' | 'subscribe' | 'unsubscribe' = 'push',
+  ) {
+    super(
+      `login to ${contactKey} failed: the radio delivered ${
+        kind === 'push' ? 'a telemetry push' : `the reply to a telemetry ${kind} request`
+      } (tag ${tagHex}) as the login reply; log in again`,
+    );
+    this.name = 'TelemetryPushAsLoginError';
+  }
+}
