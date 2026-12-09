@@ -180,27 +180,49 @@ describe('session.runCli', () => {
     await expect(p).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
   });
 
-  it('sends a caller-prefixed command as is and resolves the reply with its prefix', async () => {
+  it("sends a caller-prefixed command under a generated tag and restores the caller's prefix", async () => {
     const { session, transport } = connected();
     const a = session.runCli('ab|frobnicate');
     const b = session.runCli(' cd|get name');
     await flush();
-    expect(cliTexts(transport)).toEqual(['ab|frobnicate', 'cd|get name']);
-    deliver(transport, cliReply('cd|> Node'));
-    deliver(transport, cliReply('ab|Unknown command'));
+    expect(cliTexts(transport)).toEqual(['00|frobnicate', '01|get name']);
+    deliver(transport, cliReply('01|> Node'));
+    deliver(transport, cliReply('00|Unknown command'));
     await expect(a).resolves.toBe('ab|Unknown command');
     await expect(b).resolves.toBe('cd|> Node');
   });
 
-  it('skips a generated tag that a caller-prefixed command has in flight', async () => {
+  it("never matches a reply on the caller's own prefix", async () => {
     const { session, transport } = connected();
-    const a = session.runCli('00|get name');
-    const b = session.runCli('ver');
+    const p = session.runCli('ab|ver', { timeoutMs: 50 });
     await flush();
-    expect(cliTexts(transport)).toEqual(['00|get name', '01|ver']);
-    deliver(transport, cliReply('01|v1.19.0'));
+    deliver(transport, cliReply('ab|v1.19.0'));
+    await expect(p).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+  });
+
+  it('keeps a non-ASCII caller prefix byte for byte', async () => {
+    const { session, transport } = connected();
+    const p = session.runCli('é|get name');
+    await flush();
+    expect(cliTexts(transport)).toEqual(['00|get name']);
     deliver(transport, cliReply('00|> Node'));
-    await expect(Promise.all([a, b])).resolves.toEqual(['00|> Node', 'v1.19.0']);
+    await expect(p).resolves.toBe('é|> Node');
+  });
+
+  // Regression (review 2, finding 2): a caller prefix went on the wire as is,
+  // so `00|ver` matched the late reply to a timed-out command tagged `00`.
+  it("drops a late reply to a generated tag that equals a later caller's prefix", async () => {
+    const { session, transport } = connected();
+    const first = session.runCli('get name', { timeoutMs: 10 });
+    await expect(first).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+    expect(cliTexts(transport)).toEqual(['00|get name']);
+    const second = session.runCli('00|ver');
+    await flush();
+    expect(cliTexts(transport)[1]).toBe('01|ver');
+    deliver(transport, cliReply('00|> Old name'));
+    expect(await settled(second)).toBe(false);
+    deliver(transport, cliReply('01|v1.19.0'));
+    await expect(second).resolves.toBe('00|v1.19.0');
   });
 
   it('tags a command too short to read as a prefix (`ab|c`)', async () => {

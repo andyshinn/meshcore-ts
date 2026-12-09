@@ -42,6 +42,9 @@ describe('runCli on fw-1.19', () => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.runCli('frobnicate'))).resolves.toBe('Unknown command');
     await expect(drive(session.runCli('ab|frobnicate'))).resolves.toBe('ab|Unknown command');
+    // The radio sees the session's tag in place of the caller's prefix.
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringMatching(/^[0-9A-Za-z]{2}\|frobnicate$/) });
+    expect(radio).not.toHaveReceivedCommand('RUN_CLI_COMMAND', { command: 'ab|frobnicate' });
     // A handled command keeps the prefix too (fw: MyMesh.cpp:2073-2078).
     await expect(drive(session.runCli('ab|get tz.offset'))).resolves.toBe('ab|> 0.0');
   });
@@ -60,7 +63,7 @@ describe('runCli on fw-1.19', () => {
     await expect(drive(session.runCli(command))).resolves.toBe('OK');
     // StrHelper::strncpy into node_name[32] (fw: MyMesh.cpp:2108).
     expect(radio.state.prefs.nodeName).toBe('x'.repeat(31));
-    // With its own prefix the command needs no tag and may use all 175 bytes.
+    // With its own prefix the tag is written over it, so it may use all 175 bytes.
     const prefixed = `ab|set name ${'y'.repeat(163)}`;
     expect(Buffer.byteLength(prefixed)).toBe(175);
     await expect(drive(session.runCli(prefixed))).resolves.toBe('ab|OK');

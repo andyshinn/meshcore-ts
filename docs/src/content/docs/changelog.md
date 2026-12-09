@@ -21,6 +21,8 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. The session
   tags each command with an `XX|` prefix the firmware reflects, so a late
   reply to a timed-out command is dropped rather than answering the next one.
+  A caller's own `XX|` prefix is replaced on the wire by a session tag and
+  restored on the reply, so it can't collide with one.
   New `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
   `Models.LOCAL_CLI_TIMEOUT_MS` (5 s), the `Features.LocalCliOptions` type, and
   `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (172) and
