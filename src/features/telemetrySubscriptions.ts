@@ -1,6 +1,5 @@
 import type { Buffer } from 'node:buffer';
 import { ProtocolError, TelemetrySubscribeRefusedError } from '../model/errors';
-import { ADMIN_REPLY_TIMEOUT_MS } from '../model/timeouts';
 import type { TelemetrySubscription } from '../model/types';
 import {
   buildSubscribeReqData,
@@ -108,6 +107,14 @@ async function sendTelemetryReq(
   }
 }
 
+/** Whether `err`, from a telemetry request, is the radio's RESP_ERR: the
+ *  request never went on the air. A ProtocolError otherwise only comes from
+ *  the reply wait, and an abort rejects with the caller's reason, which may
+ *  be anything. */
+function radioRefusedSend(err: unknown, signal: AbortSignal | undefined): boolean {
+  return err instanceof ProtocolError && !signal?.aborted;
+}
+
 /** Send one SUBSCRIBE for `contactKey` with `pushTag`; resolve the grant and
  *  when the request was written. The node starts its lease when it applies
  *  the request, which is after that, so a lease counted from `sentAt` never
@@ -122,28 +129,26 @@ async function requestSubscription(
 ): Promise<{ grantedSecs: number; scopeName: string; sentAt: number }> {
   const reqData = buildSubscribeReqData({ pushTag, timeoutSecs, minDeltas });
   const rt = ctx.rt.telemetrySubs;
-  const sentAt = Date.now();
-  // Until the node answers, it may hold a lease from this request that no
-  // entry records; a node grants at most what was asked (MyMesh.cpp:478).
   const generation = rt.generation;
-  const prior = rt.unansweredLeaseEnd.get(contactKey);
-  const bound = sentAt + (opts.replyTimeoutMs ?? ADMIN_REPLY_TIMEOUT_MS) + timeoutSecs * 1000;
-  rt.unansweredLeaseEnd.set(contactKey, Math.max(prior ?? 0, bound));
-  // Once answered (a grant the caller records, or a refusal, which leaves
-  // the node's lease alone) or never sent, this request adds nothing.
-  const restore = (): void => {
-    if (rt.generation !== generation) return; // a reset already consumed it
-    if (prior === undefined) rt.unansweredLeaseEnd.delete(contactKey);
-    else rt.unansweredLeaseEnd.set(contactKey, prior);
-  };
+  const leaseMs = timeoutSecs * 1000; // a node grants at most this (MyMesh.cpp:478)
+  // Until this operation commits, the node may hold a lease from this
+  // request that no entry records (see whileSubscribing, which clears it).
+  rt.inFlightLeaseMs.set(contactKey, leaseMs);
+  const sentAt = Date.now();
   let body: Buffer;
   try {
     body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
   } catch (err) {
-    if (err instanceof ProtocolError) restore();
+    // Unless the radio refused to send it, the request may reach the node,
+    // now or later: it may push for up to the time asked from about now (a
+    // request still crossing the mesh is covered by the reset's
+    // TELEMETRY_TAG_GUARD_MS on top).
+    if (!radioRefusedSend(err, opts.signal) && rt.generation === generation) {
+      const prior = rt.unansweredLeaseEnd.get(contactKey) ?? 0;
+      rt.unansweredLeaseEnd.set(contactKey, Math.max(prior, Date.now() + leaseMs));
+    }
     throw err;
   }
-  restore();
   const resp = parseSubscribeResponse(body);
   if (!resp || resp.grantedSecs === 0) throw new TelemetrySubscribeRefusedError(contactKey);
   return { ...resp, sentAt };
@@ -164,6 +169,8 @@ async function whileSubscribing<T>(ctx: FeatureContext, contactKey: string, op: 
     // Not ours after a reset (the connection it belonged to is gone).
     if (rt.subscribing.get(contactKey) === token) {
       rt.subscribing.delete(contactKey);
+      // Answered and committed, refused, or recorded as unanswered by now.
+      rt.inFlightLeaseMs.delete(contactKey);
       const entry = rt.byContact.get(contactKey);
       if (entry && Date.now() >= entry.sub.expiresAt) endSubscription(ctx, entry, 'expired');
     }
@@ -307,7 +314,7 @@ async function subscribeNow(
     // refused it, or the radio refused to send (RESP_ERR), so don't keep
     // routing it. (A timeout keeps the route: the node may have accepted
     // and only the reply was lost.)
-    const definitive = err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError;
+    const definitive = err instanceof TelemetrySubscribeRefusedError || radioRefusedSend(err, opts.signal);
     if (definitive && existingTag === undefined && rt.generation === generation) {
       dropRouting(ctx, contactKey);
     }

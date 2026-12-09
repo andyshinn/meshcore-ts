@@ -56,12 +56,13 @@ export interface TelemetrySubsRuntime {
    *  current lease when it answers. Holds back `'expired'` (see
    *  telemetrySubscriptions scheduleTimers). Valued by the operation's token. */
   subscribing: Map<string, object>;
-  /** Latest a node may keep pushing under a lease from a SUBSCRIBE (or
-   *  renewal) whose grant hasn't reached us: set when the request goes out
-   *  (send time + reply wait + the time asked for, which a node never
-   *  exceeds), and put back once the node answers, since an answered grant
-   *  is tracked in `byContact`. Lets a reset guard the push tag for as long
-   *  as such a lease could run. */
+  /** Time asked for by the SUBSCRIBE or renewal to each contact that is on
+   *  the air or not yet committed. A node grants at most that, so if the link
+   *  drops now it may push for that long from about now. */
+  inFlightLeaseMs: Map<string, number>;
+  /** Latest a node may keep pushing under a lease from a SUBSCRIBE or renewal
+   *  that got no reply (timed out or aborted): give-up time + time asked
+   *  for. Kept until a reset, or an acknowledged unsubscribe. */
   unansweredLeaseEnd: Map<string, number>;
 }
 
@@ -91,6 +92,7 @@ export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
     resetReason: 'disconnected',
     guardTags: new Map(),
     subscribing: new Map(),
+    inFlightLeaseMs: new Map(),
     unansweredLeaseEnd: new Map(),
   };
 }
@@ -221,6 +223,7 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   rt.resetReason = reason;
   const now = Date.now();
   const leaseEnd = new Map(rt.unansweredLeaseEnd);
+  for (const [key, ms] of rt.inFlightLeaseMs) leaseEnd.set(key, Math.max(now + ms, leaseEnd.get(key) ?? 0));
   for (const [key, entry] of rt.byContact) {
     leaseEnd.set(key, Math.max(entry.sub.expiresAt, leaseEnd.get(key) ?? 0));
   }
@@ -232,5 +235,6 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   rt.contactByTag.clear();
   rt.queues.clear();
   rt.subscribing.clear();
+  rt.inFlightLeaseMs.clear();
   rt.unansweredLeaseEnd.clear();
 }

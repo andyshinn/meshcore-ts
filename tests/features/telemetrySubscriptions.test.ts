@@ -693,6 +693,58 @@ describe('push tags in other replies', () => {
     expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
   });
 
+  it('a disconnect while a grant is between its reply and its commit still guards the tag', async () => {
+    vi.useFakeTimers();
+    // Reset after each number of microtask turns, so one of them lands after
+    // the reply resolves but before the subscription is recorded.
+    for (let turns = 0; turns < 12; turns++) {
+      const { ctx } = setup();
+      const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch((e: unknown) => e);
+      answer(ctx, grant(3600));
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+      const tagHex =
+        [...ctx.rt.telemetrySubs.contactByTag.keys()][0] ?? pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
+      resetTelemetrySubscriptions(ctx, 'link lost');
+      await p;
+      const guard = ctx.rt.telemetrySubs.guardTags.get(tagHex);
+      expect(guard?.until, `reset after ${turns} turns`).toBeGreaterThanOrEqual(Date.now() + 3_600_000);
+    }
+  });
+
+  it('a lost grant is bounded from when the wait gave up, not from the write', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const t0 = Date.now();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600, replyTimeoutMs: 1000 }).catch(
+      (e: unknown) => e,
+    );
+    // The radio is slow to confirm the send; the reply wait only starts then.
+    await vi.advanceTimersByTimeAsync(4_000);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await p).toBeInstanceOf(Error);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(
+      t0 + 5_000 + 3_600_000 + TELEMETRY_TAG_GUARD_MS,
+    );
+  });
+
+  it('an abort after the request went out keeps the lease bound, whatever the abort reason', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const ac = new AbortController();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600, signal: ac.signal }).catch(
+      (e: unknown) => e,
+    );
+    sentOnly(ctx);
+    ac.abort(new ProtocolError(ERR_CODE.BAD_STATE, 'caller gave up'));
+    expect(await p).toBeInstanceOf(ProtocolError);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(Date.now() + 3_600_000);
+  });
+
   it('a grant shorter than asked for bounds the guard after a disconnect by the grant', async () => {
     vi.useFakeTimers();
     const { ctx } = setup();
