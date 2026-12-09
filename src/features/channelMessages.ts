@@ -306,8 +306,9 @@ export const channelMessagesFeature: Feature = {
       }
     }
 
-    // Deterministic id: re-receipts of the same flood message via different
-    // paths collide here so upsertMessage merges them into one row.
+    // Deterministic id: a second delivery of the same message (the radio's
+    // seen-table wrapped, or the radio rebooted) collides here so upsertMessage
+    // merges it into one row — or drops it, if the consumer removed the id.
     const bodyHash = createHash('sha1').update(parsed.cleanBody).digest('hex').slice(0, 12);
     const id = `chmsg-${channel.key}-${parsed.timestampUnix}-${bodyHash}`;
 
@@ -328,7 +329,14 @@ export const channelMessagesFeature: Feature = {
     };
     // A re-delivery of a stored message keeps its first reception's hops /
     // direct; its paths are unioned in by upsertMessage.
-    ctx.state.upsertMessage(message);
+    const stored = ctx.state.upsertMessage(message);
+    if (!stored) {
+      // The consumer removed this id (SessionState.removeMessage): don't store
+      // or announce it, and don't track it for late path copies.
+      ctx.log.debug(`channel msg ${id} suppressed`);
+      if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
+      return;
+    }
     // Remember the delivery so a copy that arrives later over a longer route
     // (its 0x88 frame lands after this handler ran) is still merged in.
     if (channelHashByte != null) {

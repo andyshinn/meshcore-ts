@@ -110,5 +110,30 @@ Messages are kept in the in-memory state model, keyed by conversation:
 const messages = session.state.getMessagesForKey('c:<pubkeyhex>');
 ```
 
+## Deleting messages
+
+`session.state.removeMessage(id)` drops a message from the store and returns
+whether it was there. It also **suppresses** the id: later deliveries of it
+are dropped without being stored, and `messageUpserted` / `messages` don't
+fire for them. That matters because inbound ids are deterministic (a channel
+message's id comes from its channel, timestamp and text; a DM's from its
+sender, timestamp and text), so the same message can be delivered again under
+the same id — after the radio's seen-packet table wraps on a busy mesh, after
+the radio reboots, or when a DM sender retries. Pass `{ suppress: false }` to
+only drop the row.
+
+The store is in-memory and starts empty each session, so seed it with the ids
+your own storage has deleted before the session starts delivering messages:
+
+```ts
+session.state.suppressMessageIds(await db.deletedMessageIds());
+session.start();
+```
+
+`removeMessage` and `suppressMessageIds` emit nothing — your app made the
+change, so it already knows. `suppressedMessageIds()` lists the set and
+`unsuppressMessageIds(ids)` lifts entries, e.g. to expire ones old enough that
+the message no longer circulates.
+
 See [Events & state](../events-and-state/) for the full list of readers and
 events, and the [API reference](../../api/readme/) for exact signatures.

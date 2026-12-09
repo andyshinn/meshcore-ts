@@ -65,6 +65,15 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   the LPP types the firmware can't watch (humidity, polyline, accelerometer,
   gyrometer). `Features.SubscribeTelemetryOptions` and
   `Features.UnsubscribeTelemetryOptions` type the options.
+- **Deleting a message from the session store now sticks.**
+  `session.state.removeMessage(id, { suppress? })` drops a message and, by
+  default, suppresses its id so a later delivery of the same message (channel
+  and inbound DM ids are deterministic) is neither stored nor announced on
+  `messageUpserted` / `messages`. `suppressMessageIds(ids)` seeds the set from
+  your own deletions at startup; `unsuppressMessageIds(ids)`,
+  `isMessageSuppressed(id)` and `suppressedMessageIds()` manage it.
+  `insertMessage` and `upsertMessage` now return whether they stored the
+  message. See [Deleting messages](../guides/messaging/#deleting-messages).
 
 - **Typed helpers for the radio's own CLI.** Over `runCli`, the session can
   now read and change the settings firmware 1.19 added to the companion CLI:

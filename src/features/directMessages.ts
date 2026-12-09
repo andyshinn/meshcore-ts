@@ -686,17 +686,22 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   // normally moves it first — see upsertOnRadioContact), the merge moves the
   // row to this contact's key.
   const previousKey = existing?.key;
-  ctx.state.upsertMessage(message);
-  const stored = ctx.state.getMessage(message.id) ?? message;
-  ctx.events.emit('messageUpserted', stored);
-  if (previousKey !== undefined && previousKey !== contact.key) {
-    ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+  if (ctx.state.upsertMessage(message)) {
+    const stored = ctx.state.getMessage(message.id) ?? message;
+    ctx.events.emit('messageUpserted', stored);
+    if (previousKey !== undefined && previousKey !== contact.key) {
+      ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+    }
+    ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
+    ctx.log.debug(
+      `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +
+        `body=${JSON.stringify(parsed.body.slice(0, 60))}`,
+    );
+  } else {
+    // The consumer removed this id (SessionState.removeMessage): a retry of a
+    // deleted DM is dropped, not stored or announced.
+    ctx.log.debug(`contact msg ${id} from=${prefix} suppressed`);
   }
-  ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
-  ctx.log.debug(
-    `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +
-      `body=${JSON.stringify(parsed.body.slice(0, 60))}`,
-  );
   // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
   // pulling until NO_MORE_MESSAGES.
   if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
