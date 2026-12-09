@@ -144,9 +144,10 @@ describe('subscribeTelemetry', () => {
     answer(ctx, Buffer.alloc(12));
     await expect(p).rejects.toBeInstanceOf(TelemetrySubscribeRefusedError);
     expect(listTelemetrySubscriptions(ctx)).toEqual([]);
-    // The freshly minted push tag is forgotten: the node holds nothing under it.
-    expect(ctx.rt.telemetrySubs.tagByContact.size).toBe(0);
-    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+    // The minted tag stays routed: the node stored it before refusing, so
+    // any lease it held for us now pushes under it (issue #98).
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(1);
+    resetTelemetrySubscriptions(ctx);
   });
 
   it('rejects invalid deltas without writing', async () => {
@@ -508,6 +509,82 @@ describe('push routes for requests that never left', () => {
     expect(await p).toBeInstanceOf(Error);
     expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(1);
     resetTelemetrySubscriptions(ctx);
+  });
+});
+
+// Firmware writes the SUBSCRIBE's push tag before validating the request
+// (simple_repeater MyMesh.cpp:465, simple_sensor SensorMesh.cpp:281), so a
+// refused SUBSCRIBE moves the lease the node already holds onto the new tag.
+describe('a SUBSCRIBE the node refuses still moves its lease onto the new tag (#98)', () => {
+  /** Subscribe for `secs`, then drop the link: the node keeps that lease. */
+  async function leaseLeftByEarlierConnection(ctx: FeatureContext, secs: number): Promise<string> {
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: secs });
+    answer(ctx, grant(secs));
+    const sub = await p;
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    return sub.pushTagHex;
+  }
+
+  it('routes pushes under the refused tag, and re-subscribing reuses it', async () => {
+    vi.useFakeTimers();
+    const { ctx, pushes, writes } = setup();
+    const oldTag = await leaseLeftByEarlierConnection(ctx, 600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    const minted = pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0);
+    expect(minted).not.toBe(oldTag);
+    answer(ctx, Buffer.alloc(12));
+    await expect(p).rejects.toBeInstanceOf(TelemetrySubscribeRefusedError);
+    // The node now pushes the old lease under the minted tag.
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResponse(minted, pushBody(1, '01740192')), ctx);
+    expect(pushes).toMatchObject([{ contactKey: KEY, pushTagHex: minted }]);
+    // A later subscribe keeps the tag the node now holds.
+    const again = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    expect(pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0)).toBe(minted);
+    answer(ctx, grant(600));
+    expect((await again).pushTagHex).toBe(minted);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('after another disconnect, the refused tag stays guarded for the moved lease', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 });
+    const minted = pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0);
+    answer(ctx, Buffer.alloc(12));
+    await expect(p).rejects.toBeInstanceOf(TelemetrySubscribeRefusedError);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    // Bounded by the old hour-long lease, not by the 60 s asked for.
+    expect(ctx.rt.telemetrySubs.guardTags.get(minted)).toMatchObject({ contactKey: KEY, kind: 'push' });
+    expect(ctx.rt.telemetrySubs.guardTags.get(minted)?.until).toBeGreaterThanOrEqual(
+      Date.now() + 3_600_000 + TELEMETRY_TAG_GUARD_MS - 1000,
+    );
+  });
+
+  it('an unanswered SUBSCRIBE under a fresh tag is bounded by the moved lease too', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 }).catch((e: unknown) => e);
+    const minted = pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(await p).toBeInstanceOf(Error);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(minted)?.until).toBeGreaterThanOrEqual(
+      Date.now() + 3_600_000 - ADMIN_REPLY_TIMEOUT_MS + TELEMETRY_TAG_GUARD_MS - 1000,
+    );
+  });
+
+  it('a send the radio refuses (RESP_ERR) moves nothing and drops the minted tag', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
+    await expect(p).rejects.toBeInstanceOf(ProtocolError);
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+    expect(ctx.rt.telemetrySubs.unansweredLeaseEnd.size).toBe(0);
   });
 });
 

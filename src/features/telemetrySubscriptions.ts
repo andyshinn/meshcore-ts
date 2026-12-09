@@ -77,6 +77,20 @@ function newPushTag(ctx: FeatureContext): number {
   }
 }
 
+/** Latest the node may still push for `contactKey` under a lease the session
+ *  no longer routes (one an earlier connection left): the latest such push
+ *  tag guard's end, less the guard margin. 0 when there is none. */
+function priorPushLeaseEnd(ctx: FeatureContext, contactKey: string): number {
+  const now = Date.now();
+  let end = 0;
+  for (const g of ctx.rt.telemetrySubs.guardTags.values()) {
+    if (g.kind === 'push' && g.contactKey === contactKey && g.until > now) {
+      end = Math.max(end, g.until - TELEMETRY_TAG_GUARD_MS);
+    }
+  }
+  return end;
+}
+
 /** Send a SUBSCRIBE or UNSUBSCRIBE and resolve the reply body. Its request
  *  tag is guarded against login replies (see telemetryLoginImpostor) while
  *  the reply is awaited, and for TELEMETRY_TAG_GUARD_MS after the wait gives
@@ -270,7 +284,12 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
  *  would refuse, TelemetrySubscribeRefusedError when the node answers with a
  *  0 lifetime, and a timeout error when it doesn't answer: a guest login, or
  *  firmware without subscriptions (repeaters before 1.19), gets no reply at
- *  all. Rejects with the disconnect reason when the link drops first. */
+ *  all. Rejects with the disconnect reason when the link drops first.
+ *
+ *  A refused SUBSCRIBE still moves any lease the node holds for this client
+ *  onto the request's push tag (the firmware stores the tag before checking
+ *  the request), so the session keeps routing that tag: pushes from a lease
+ *  an earlier connection left still arrive as `telemetryPush`. */
 export function subscribeTelemetry(
   ctx: FeatureContext,
   contactKey: string,
@@ -319,20 +338,28 @@ async function subscribeNow(
   const tagHex = pushTagHexOf(pushTag);
   rt.tagByContact.set(contactKey, pushTag);
   rt.contactByTag.set(tagHex, contactKey);
+  // A node writes the push tag before it checks the request, so even one it
+  // refuses moves the lease it already holds for us (say, from the previous
+  // connection) onto a tag minted now (MyMesh.cpp:465, SensorMesh.cpp:281;
+  // issue #98). Only a grant replaces that lease.
+  const movedLeaseEnd = existingTag === undefined ? priorPushLeaseEnd(ctx, contactKey) : 0;
 
   let grant: { grantedSecs: number; scopeName: string; sentAt: number };
   try {
     grant = await requestSubscription(ctx, contactKey, pushTag, timeoutSecs, minDeltas, opts);
   } catch (err) {
-    // The node holds no subscription under a tag minted just now when it
-    // refused it, or the radio refused to send (RESP_ERR), so don't keep
-    // routing it. (A timeout keeps the route: the node may have accepted
-    // and only the reply was lost. So does an abort, whatever its reason:
-    // the caller's reason may be either of these error types.)
-    const definitive =
-      !opts.signal?.aborted && (err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError);
-    if (definitive && existingTag === undefined && rt.generation === generation) {
-      dropRouting(ctx, contactKey);
+    if (existingTag === undefined && rt.generation === generation) {
+      if (radioRefusedSend(err, opts.signal)) {
+        // RESP_ERR: the request never went on the air, so the node pushes
+        // under nothing minted now.
+        dropRouting(ctx, contactKey);
+      } else if (movedLeaseEnd > Date.now()) {
+        // Refused, unanswered or aborted: the node may now push under the
+        // minted tag for the rest of its old lease. Keep routing it (and so
+        // reuse it next time), and bound its guard after a reset by that
+        // lease too.
+        rt.unansweredLeaseEnd.set(contactKey, Math.max(rt.unansweredLeaseEnd.get(contactKey) ?? 0, movedLeaseEnd));
+      }
     }
     throw err;
   }
