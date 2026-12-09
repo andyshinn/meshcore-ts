@@ -227,6 +227,22 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   against login replies for the rest of the old lease when the session knows
   it. ([#98](https://github.com/andyshinn/meshcore-ts/issues/98))
 
+- **A late `NOT_FOUND` from a timed-out `getContactByKey` no longer fails
+  the next command.** The radio answers a lookup for a contact it doesn't
+  hold with `RESP_ERR` `NOT_FOUND`, which names no request. When that answer
+  arrived after the lookup's 5 s timeout, it was taken as the answer to
+  whatever command was waiting next: a setter or typed request rejected with
+  `NOT_FOUND`, or another lookup resolved `null` for a contact the radio has.
+  A timed-out lookup now keeps its place for another 5 s, as other commands
+  already do, so an answer that late is dropped. One later still can be taken
+  as the next command's, as before. Only `NOT_FOUND` (or a `RESP_ERR` with no
+  error byte) can answer a lookup, so other errors still reach their own
+  command. Lookups for the same key are now sent one at a time: a second
+  lookup for a key is written once the first is answered or given up on, and
+  its 5 s timeout starts then. A lookup still waiting to be written when the
+  link drops or `stop()` is called resolves `null` without being sent.
+  ([#102](https://github.com/andyshinn/meshcore-ts/issues/102))
+
 - **A reply-expecting `repeaterSendCli` rejects at once when the send fails.**
   When the radio answered the command's send with `RESP_ERR`, the command
   waited out the whole 30 s reply timeout and then rejected with

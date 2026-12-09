@@ -267,9 +267,11 @@ export function describeErrCode(errorCode: number | undefined): string {
   return name ? `${name} (${hex})` : hex;
 }
 
-/** Fail the oldest admin send with the RESP_ERR the session routed to it. */
-export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | undefined): void {
-  const head = takeAdminSent(ctx);
+/** Fail the oldest admin send with the RESP_ERR the session routed to it.
+ *  If the head is a tombstone, `onDropped` marks the next waiter (see
+ *  takeAdminSent). */
+export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | undefined, onDropped?: () => void): void {
+  const head = takeAdminSent(ctx, onDropped);
   if (!head) return;
   head.fail(new ProtocolError(errorCode, `${head.label} rejected by radio: ${describeErrCode(errorCode)}`));
 }
@@ -278,15 +280,18 @@ export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | und
  *  return it. A tombstone drops the reply instead (returns undefined); the
  *  next live waiter in write order would have received it otherwise, so that
  *  waiter is marked `replyMaybeTaken`. DM sends answer with RESP_SENT too, so
- *  that waiter may be a DM slot rather than the next admin send. */
-function takeAdminSent(ctx: FeatureContext): PendingAdminSent | undefined {
+ *  that waiter may be a DM slot rather than the next admin send. `onDropped`
+ *  replaces that marking: a RESP_ERR can also answer the ack FIFO or a
+ *  lookup, so the session marks across those queues. */
+function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdminSent | undefined {
   const queue = ctx.rt.adminCorr.adminSentQueue;
   const head = queue.shift();
   if (!head) return undefined;
   clearTimeout(head.timer);
   if (!head.tombstone) return head;
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
-  markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
+  if (onDropped) onDropped();
+  else markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
   return undefined;
 }
 

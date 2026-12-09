@@ -8,7 +8,12 @@
 // takes a stamp from this one per-session counter when it is queued, which is
 // immediately before its frame is written. When a RESP_SENT or RESP_ERR could
 // belong to more than one queue, the entry with the smallest stamp sent the
-// oldest command still waiting for an answer, so it owns the reply.
+// oldest command still waiting for an answer, so it owns the reply. A waiter
+// that times out stays queued as a tombstone for a while, on every one of
+// these queues, so its late answer is dropped instead of being taken as the
+// answer to the next command. One exception: the handshake's GET_CUSTOM_VARS
+// probe leaves no tombstone but holds its live slots for its timeout plus the
+// tombstone time instead (see the session's GPS_PROBE_GIVE_UP_MS).
 
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {
