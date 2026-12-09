@@ -8,6 +8,7 @@ import {
   repeaterAdminFeature,
   repeaterLogin,
   repeaterTracePath,
+  sendBinaryReq,
 } from '../../src/features/repeaterAdmin';
 import { pushTagHexOf, resetTelemetrySubscriptions, TELEMETRY_TAG_GUARD_MS } from '../../src/features/telemetryPushes';
 import {
@@ -20,7 +21,7 @@ import {
 import { ProtocolError, TelemetryPushAsLoginError, TelemetrySubscribeRefusedError } from '../../src/model/errors';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
-import { ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
+import { CMD, ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
 import { addContact, makeFeatureCtx, PK } from '../support/featureCtx';
 import { flush, makeSession } from '../support/harness';
@@ -77,6 +78,24 @@ function voltageDeltaOf(write: Buffer): number {
 }
 
 const volts = (delta: number) => [{ channel: 1, type: LPP_TYPE.VOLTAGE, delta }];
+
+/** PUSH_LOGIN_SUCCESS as the companion builds it from a node reply whose
+ *  byte after the tag is 0 (RESP_SERVER_LOGIN_OK): `body` is the reply
+ *  after its 4-byte request tag. */
+function loginSuccessFromReply(tagHex: string, body: Buffer): Buffer {
+  const data = Buffer.concat([Buffer.from(tagHex, 'hex'), body, Buffer.alloc(16)]);
+  return Buffer.concat([
+    Buffer.from([PUSH.LOGIN_SUCCESS, data[6]]),
+    Buffer.from(PK.slice(0, 12), 'hex'),
+    data.subarray(0, 4),
+    Buffer.from([data[7], data[12]]),
+  ]);
+}
+
+/** How many CMD_SEND_LOGIN frames have been written. */
+function loginWrites(writes: readonly Buffer[]): number {
+  return writes.filter((w) => w[0] === CMD.SEND_LOGIN).length;
+}
 
 function binaryResponse(tagHex: string, body: Buffer): Buffer {
   return Buffer.concat([Buffer.from([PUSH.BINARY_RESPONSE, 0]), Buffer.from(tagHex, 'hex'), body]);
@@ -1041,19 +1060,6 @@ describe('push tags in other replies', () => {
     await expect(login).resolves.toMatchObject({ role: 'admin' });
   });
 
-  /** PUSH_LOGIN_SUCCESS as the companion builds it from a node reply whose
-   *  byte after the tag is 0 (RESP_SERVER_LOGIN_OK): `body` is the reply
-   *  after its 4-byte request tag. */
-  function loginSuccessFromReply(tagHex: string, body: Buffer): Buffer {
-    const data = Buffer.concat([Buffer.from(tagHex, 'hex'), body, Buffer.alloc(16)]);
-    return Buffer.concat([
-      Buffer.from([PUSH.LOGIN_SUCCESS, data[6]]),
-      Buffer.from(PREFIX, 'hex'),
-      data.subarray(0, 4),
-      Buffer.from([data[7], data[12]]),
-    ]);
-  }
-
   it('an UNSUBSCRIBE reply taken as the login reply rejects the login and still answers the unsubscribe', async () => {
     const { ctx, admin, ended } = setup();
     const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
@@ -1144,14 +1150,18 @@ describe('push tags in other replies', () => {
 
   it('an UNSUBSCRIBE whose RESP_SENT came after its timeout still cannot log in with its reply', async () => {
     vi.useFakeTimers();
-    const { ctx, admin } = setup();
+    const { ctx, admin, writes } = setup();
     const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
     expect(await u).toBeInstanceOf(Error);
     const login = repeaterLogin(ctx, KEY, '').catch((e: unknown) => e);
-    // The late RESP_SENT for the unsubscribe (dropped by its tombstone), then
-    // the login's own; then the node's unsubscribe reply lands on the login.
+    // The late RESP_SENT for the unsubscribe, dropped by its tombstone. It
+    // might be another send's, so the login still waits.
     const reqTag = sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - ADMIN_SENT_TIMEOUT_MS);
+    expect(loginWrites(writes)).toBe(1);
+    // The login's RESP_SENT; then a node reply later than the wait covered
+    // lands on the login, and its guarded tag still gives it away.
     sentOnly(ctx);
     repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromReply(reqTag, Buffer.alloc(10)), ctx);
     expect(await login).toMatchObject({ name: 'TelemetryPushAsLoginError', tagHex: reqTag, kind: 'unsubscribe' });
@@ -1192,5 +1202,143 @@ describe('push tags in other replies', () => {
     repeaterAdminFeature.handle(PUSH.TRACE_DATA, traceFrame, ctx);
     await expect(trace).resolves.toMatchObject({ tagHex: sub.pushTagHex });
     resetTelemetrySubscriptions(ctx);
+  });
+});
+
+describe('logins wait out telemetry requests whose tag is not certain', () => {
+  const PREFIX = PK.slice(0, 12);
+
+  /** A real admin login reply from the node (its clock is no tag of ours). */
+  function realLoginReply(): Buffer {
+    return Buffer.concat([
+      Buffer.from([PUSH.LOGIN_SUCCESS, 0x03]),
+      Buffer.from(PREFIX, 'hex'),
+      Buffer.from('00e8176b', 'hex'),
+      Buffer.from([0x03, 0x01]),
+    ]);
+  }
+
+  it("a login with no telemetry request outstanding is written in the caller's turn", async () => {
+    const { ctx, writes } = setup();
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    expect(loginWrites(writes)).toBe(1);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
+  it('a login waits for a pending RESP_SENT, then goes out at once and still catches the reply', async () => {
+    const { ctx, admin, writes } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY);
+    const login = repeaterLogin(ctx, KEY, '').catch((e: unknown) => e);
+    await flush();
+    expect(loginWrites(writes)).toBe(0);
+    const reqTag = sentOnly(ctx);
+    await flush();
+    expect(loginWrites(writes)).toBe(1);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromReply(reqTag, Buffer.alloc(10)), ctx);
+    expect(await login).toMatchObject({ name: 'TelemetryPushAsLoginError', kind: 'unsubscribe' });
+    expect(admin.getSession(KEY)).toBeNull();
+    await expect(u).resolves.toBeUndefined();
+  });
+
+  it('a request the radio refuses (RESP_ERR) never went out, so the login goes out at once', async () => {
+    const { ctx, writes } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
+    expect(await u).toBeInstanceOf(ProtocolError);
+    await flush();
+    expect(loginWrites(writes)).toBe(1);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
+  it('a lost RESP_SENT: the node answers under an unknown tag before the login goes out, which then succeeds', async () => {
+    vi.useFakeTimers();
+    const { ctx, admin, writes } = setup();
+    // The UNSUBSCRIBE's RESP_SENT is lost. The SUBSCRIBE queued behind it
+    // goes out when it times out, and its RESP_SENT goes to the
+    // unsubscribe's tombstone, so neither request's tag is known for sure.
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const s = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await u).toBeInstanceOf(Error);
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(loginWrites(writes)).toBe(0);
+    // The node's UNSUBSCRIBE reply, under the tag the session never learned:
+    // with no login pending, the companion pushes it unmatched.
+    reply(ctx, 'deadbeef', Buffer.alloc(10));
+    expect(admin.getSession(KEY)).toBeNull();
+    // At most ADMIN_REPLY_TIMEOUT_MS after the subscribe was written.
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 3_000 - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    expect(await s).toBeInstanceOf(Error);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a RESP_SENT that a tombstone ahead may have taken the real one of does not end the wait', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    // An unrelated request whose RESP_SENT times out, leaving a tombstone.
+    const other = sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS - 1_000);
+    expect(await other).toBeInstanceOf(Error);
+    // The tombstone drops one RESP_SENT (late, or the unsubscribe's own), so
+    // the next one may belong to whatever was sent after the unsubscribe.
+    sentOnly(ctx);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(loginWrites(writes)).toBe(0);
+    // ADMIN_REPLY_TIMEOUT_MS after the unsubscribe was written.
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - ADMIN_SENT_TIMEOUT_MS + 1_000 - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void u;
+    void login;
+  });
+
+  it('never waits more than ADMIN_REPLY_TIMEOUT_MS, even for a request started meanwhile', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const u1 = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await u1).toBeInstanceOf(Error);
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(14_000);
+    const u2 = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 14_000 - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void u2;
+    void login;
+  });
+
+  it('a request to another contact does not hold back the login', async () => {
+    const { ctx, state, writes } = setup();
+    const other = addContact(state, {
+      key: `c:${'ff'.repeat(32)}`,
+      kind: 'repeater',
+      name: 'Valley',
+      publicKeyHex: 'ff'.repeat(32),
+    });
+    const u = unsubscribeTelemetry(ctx, other.key).catch((e: unknown) => e);
+    void repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    expect(loginWrites(writes)).toBe(1);
+    void u;
   });
 });

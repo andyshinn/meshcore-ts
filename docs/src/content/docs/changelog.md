@@ -61,7 +61,10 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   was sent, so a slow reply never makes the session renew after the node's
   lease ended. `Errors.TelemetryPushAsLoginError` reports a login that the
   companion answered with one of the node's pushes, or with its reply to a
-  SUBSCRIBE or UNSUBSCRIBE (`kind`). `Protocol.LPP_TYPES_UNWATCHABLE` lists
+  SUBSCRIBE or UNSUBSCRIBE (`kind`). While the radio's `RESP_SENT` for such
+  a request is lost or late, so its tag is uncertain, a `repeaterLogin` to
+  that node waits up to 20 s before sending, rather than risk taking the
+  request's reply as a login. `Protocol.LPP_TYPES_UNWATCHABLE` lists
   the LPP types the firmware can't watch (humidity, polyline, accelerometer,
   gyrometer). `Features.SubscribeTelemetryOptions` and
   `Features.UnsubscribeTelemetryOptions` type the options.

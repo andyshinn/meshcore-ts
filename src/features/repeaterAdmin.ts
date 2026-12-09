@@ -49,7 +49,12 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
-import { routeTelemetryPush, telemetryLoginImpostor } from './telemetryPushes';
+import {
+  hasUnresolvedTelemetryReq,
+  routeTelemetryPush,
+  telemetryLoginImpostor,
+  untilTelemetryReqsResolved,
+} from './telemetryPushes';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -412,8 +417,11 @@ export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
    *  turn, before the node's reply can arrive. Unlike `onSent` it also fires
    *  when the wait was aborted before RESP_SENT, or when RESP_SENT came after
    *  the wait for it timed out: the request is on the air all the same, and
-   *  the node's reply will carry this tag. */
-  onTag?: (tagHex: string) => void;
+   *  the node's reply will carry this tag. `certain` is false when the
+   *  RESP_SENT may not be this request's: it came after its wait timed out,
+   *  or a tombstone ahead may have dropped this request's own (see
+   *  markNextReplyMaybeTaken), so it may belong to another send. */
+  onTag?: (tagHex: string, certain: boolean) => void;
 }
 
 /** Write a pre-built request frame, park an admin RESP_SENT slot for it, then
@@ -445,7 +453,7 @@ function sendTaggedReq(
     timeoutMs?: number;
     signal?: AbortSignal;
     onSent?: (sent: SentAck) => void;
-    onTag?: (tagHex: string) => void;
+    onTag?: (tagHex: string, certain: boolean) => void;
   } = {},
 ): Promise<Buffer> {
   const { signal } = opts;
@@ -476,7 +484,7 @@ function sendTaggedReq(
         // timeout instead of being cancelled.
         claimMeshRequestSlot(ctx, () => {});
         try {
-          opts.onTag?.(tag);
+          opts.onTag?.(tag, !entry.replyMaybeTaken);
         } catch (err) {
           ctx.log.warn(`${label}: onTag callback threw: ${(err as Error).message}`);
         }
@@ -496,7 +504,7 @@ function sendTaggedReq(
       // RESP_SENT came after its own timeout: the request is on the air, so
       // the caller still learns its tag. The slot is not claimed: the
       // tombstone drops this RESP_SENT as it always has.
-      onLateSent: (sent) => opts.onTag?.(sent.expectedAckHex),
+      onLateSent: (sent) => opts.onTag?.(sent.expectedAckHex, false),
       fail: (err) => settle(() => reject(err)),
     });
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -800,7 +808,14 @@ function emitTelemetryFromBinary(ctx: FeatureContext, contactKey: string, lpp: B
  *  PUSH_LOGIN_FAIL.
  *
  *  `mode`/`effective` are UI labels derived from the contact's current path
- *  state (Direct / Flood / N-hop), not a second dispatch decision. */
+ *  state (Direct / Flood / N-hop), not a second dispatch decision.
+ *
+ *  While a telemetry SUBSCRIBE / UNSUBSCRIBE to the contact has a request tag
+ *  the session can't be sure of (its RESP_SENT is still due, came late, or
+ *  may have been credited to another send), the login waits before it is
+ *  sent, for at most ADMIN_REPLY_TIMEOUT_MS: the companion would deliver
+ *  that request's reply as the login's, and an unknown tag can't be told
+ *  apart from the node's clock (see telemetryPushes, untilTelemetryReqsResolved). */
 export async function repeaterLogin(
   ctx: FeatureContext,
   contactKey: string,
@@ -823,6 +838,12 @@ export async function repeaterLogin(
         ? 'direct' // known 0-hop route = direct
         : 'path';
 
+  // Checked first so a login with nothing to wait for is written in the
+  // caller's turn, as before.
+  if (hasUnresolvedTelemetryReq(ctx, contactKey)) {
+    ctx.log.debug(`login to ${contactKey} waits for a telemetry request whose tag is not yet certain`);
+    await untilTelemetryReqsResolved(ctx, contactKey);
+  }
   const prefix = lookup.publicKeyHex.slice(0, 12);
   // `rejectMine` fails only this login's awaiter: a rejection keyed by prefix
   // alone would hit a newer login to the same repeater.
