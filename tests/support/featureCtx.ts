@@ -53,6 +53,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     },
     writeExpectingReply: async (frame: Buffer) => {
       writes.push(frame);
+      return () => {};
     },
     // A bare-ack request (no `expect`) writes and resolves as if the radio
     // answered RESP_OK; typed requests aren't modelled here.

@@ -1145,7 +1145,11 @@ export class MeshCoreSession {
   }
 
   /** See FeatureContext.writeExpectingReply. */
-  private async writeExpectingReply(frame: Buffer, replyCode: number, onErr?: (ack: AckResult) => void): Promise<void> {
+  private async writeExpectingReply(
+    frame: Buffer,
+    replyCode: number,
+    onErr?: (ack: AckResult) => void,
+  ): Promise<() => void> {
     const { promise, entry } = this.awaitAck(REQUEST_TIMEOUT_MS);
     entry.errOnly = true;
     entry.answeredBy = replyCode;
@@ -1158,6 +1162,7 @@ export class MeshCoreSession {
       this.popPendingAck(entry);
       throw err;
     }
+    return () => this.popPendingAck(entry);
   }
 
   /** See FeatureContext.writeAckSink. */
