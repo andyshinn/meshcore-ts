@@ -10,7 +10,7 @@ export {
   NORDIC_UART,
 } from './transports/bleTransport';
 export { encodeSerialFrame, SerialDeframer } from './transports/serialFraming';
-export type { SerialPortLike } from './transports/serialTransport';
+export type { SerialPortLike, SerialTransportOptions } from './transports/serialTransport';
 export { SerialTransport as Serial } from './transports/serialTransport';
 export type { SocketLike, TcpTransportOptions } from './transports/tcpTransport';
 export {

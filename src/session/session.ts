@@ -587,6 +587,8 @@ export class MeshCoreSession {
       opts.match,
       opts.onReply,
       opts.onWriteSettled,
+      undefined,
+      true,
     );
     if ('frame' in reply) return reply.frame;
     throw new ProtocolError(reply.ack.errorCode);
@@ -600,8 +602,9 @@ export class MeshCoreSession {
    *  for the next ack waiter. The two waiters share one write-order stamp, a
    *  timer and a settle guard; whichever fires first removes the other.
    *  Rejects ProtocolTimeoutError on timeout, or the write error.
-   *  `onWriteSettled` runs when the write completes or fails, even after the
-   *  promise has settled. Aborting `signal` gives up the request's place in
+   *  `onWriteSettled` runs when the write completes or fails (with
+   *  `waitWritten`, once the transport's `whenWritten`, if any, resolves
+   *  too), even after the promise has settled. Aborting `signal` gives up the request's place in
    *  both FIFOs, tombstone included, for when the caller knows its answer was
    *  lost; a pending promise rejects with `signal.reason`. */
   private requestTypedOrAck(
@@ -612,6 +615,7 @@ export class MeshCoreSession {
     onReply?: (frame: Buffer) => void,
     onWriteSettled?: () => void,
     signal?: AbortSignal,
+    waitWritten = false,
   ): Promise<TypedOrAck> {
     return new Promise<TypedOrAck>((resolve, reject) => {
       let settled = false;
@@ -693,24 +697,50 @@ export class MeshCoreSession {
         },
         { once: true },
       );
-      this.writeFrame(frame)
-        .catch((err) => {
-          // A write that fails after the timeout never reached the radio, so no
-          // answer is coming for its tombstone.
-          this.popPendingAck(ackEntry);
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          removeTyped();
-          reject(err as Error);
-        })
-        .finally(() => {
+      const write = this.writeFrame(frame);
+      // writeFrame hands the frame to transport.send() synchronously, so this
+      // covers it and the frames before it, not any written after. A hook that
+      // fails counts the frame as written when send() settles.
+      let written: Promise<void> | undefined;
+      if (onWriteSettled && waitWritten && this.transport.whenWritten) {
+        // The hook may throw or reject with anything, null included.
+        const describe = (err: unknown) => (err instanceof Error ? err.message : String(err));
+        try {
+          written = Promise.resolve(this.transport.whenWritten()).catch((err: unknown) => {
+            this.log.warn(`transport whenWritten failed: ${describe(err)}`);
+          });
+        } catch (err) {
+          this.log.warn(`transport whenWritten threw: ${describe(err)}`);
+        }
+      }
+      write.catch((err) => {
+        // A write that fails after the timeout never reached the radio, so no
+        // answer is coming for its tombstone.
+        this.popPendingAck(ackEntry);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeTyped();
+        reject(err as Error);
+      });
+      if (onWriteSettled) {
+        const writeSettled = () => {
           try {
-            onWriteSettled?.();
+            onWriteSettled();
           } catch (err) {
             this.log.warn(`onWriteSettled threw: ${(err as Error).message}`);
           }
-        });
+        };
+        // A transport whose send() resolves on queueing (serial) reports when
+        // the bytes left the host; only this callback, and only with
+        // `waitWritten` (runCli's tag hold-back), waits for it.
+        write
+          .then(
+            () => written,
+            () => undefined,
+          )
+          .then(writeSettled, writeSettled);
+      }
     });
   }
 
