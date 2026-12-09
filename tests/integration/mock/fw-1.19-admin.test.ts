@@ -1,5 +1,6 @@
 import { PERM_ACL, type RepeaterNode, type SensorNode, type World } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
+import { encodeSendDmText } from '../../../src/features/directMessages.js';
 import { Protocol } from '../../../src/index.js';
 import { connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, untilSettled } from './support/remoteAdmin';
@@ -178,9 +179,14 @@ describe('fw-1.19 repeater: GET_STATUS', () => {
     const before = field(events.of('repeaterStatus')[0][0].fields, 'Error events') as number;
     expect(before & Protocol.ERR_EVENT.DIAG1).toBe(0);
 
-    // 0x01 is not one of the allowed \t \n \r controls: firmware drops the text
-    // without a reply, so the command times out.
-    await expect(untilSettled(session.repeaterSendCli(key, 'ver\x01', { timeoutMs: 10_000 }))).rejects.toThrow(/timed out/);
+    // 0x01 is not one of the allowed \t \n \r controls. The library refuses it
+    // up front; write the raw CMD_SEND_TXT_MSG ourselves so the repeater sees it,
+    // drops it without a reply, and raises DIAG1.
+    await expect(session.repeaterSendCli(key, 'ver\x01')).rejects.toThrow(/control character/);
+    await transport.send(
+      encodeSendDmText({ destPublicKeyHex: key.slice(2), text: 'ver\x01', txtType: Protocol.TXT_TYPE.CLI_DATA }),
+    );
+    await settle(10_000);
 
     await session.sendStatusReq(key);
     await settle(5_000);
