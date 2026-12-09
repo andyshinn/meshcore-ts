@@ -50,7 +50,12 @@ The node answers in one of three ways:
   way to tell these apart.
 
 A node keeps one subscription per client. Subscribing again to the same node
-renews or replaces it.
+renews or replaces it. A refused renewal doesn't end a running subscription:
+the node keeps the old expiry, scope and deltas, but it has already switched
+to the refused request's push tag, so the library follows the new tag
+(`getTelemetrySubscription(key).pushTag` reports it). When renewals overlap,
+the library orders the answers by when you sent the requests, as the node
+does, not by when the answers arrive.
 
 ## Receive pushes
 
@@ -160,7 +165,15 @@ once a minute).
 and reply bodies, for use with `session.sendBinaryRequest`. The session
 methods above handle the bookkeeping for you. Pushes reach the app as
 unmatched `PUSH_BINARY_RESPONSE` frames, and their push tag is the only way to
-tell which node sent one. Push tags must be at or above `0x80000000`
-(`subscribeTelemetry` rejects a lower `pushTag`): the radio tags its own
-requests with its clock time, which stays below that until 2038, so the two
-can't be confused.
+tell which node sent one.
+
+The radio tags its own requests (binary, status, anon) with its clock time, and
+those replies arrive with the same opcode. To keep the two apart, the library
+picks push tags on the far side of the 32-bit space from the radio's clock
+(read from the tags of its recent requests, else the host clock), and
+`subscribeTelemetry` rejects a custom `pushTag` within 2^29 seconds (about 17
+years, `Features.PUSH_TAG_MIN_CLOCK_DISTANCE`) of it. A request waiting on a
+tag always gets the frame first. The remaining limit: if the radio's clock
+jumps by decades onto a live push tag, a push could be taken for that
+request's reply. The library logs a warning when a request tag equals a live
+push tag. Trace replies use a different opcode and never mix with pushes.

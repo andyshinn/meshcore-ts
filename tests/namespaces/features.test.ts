@@ -10,14 +10,16 @@ describe('Features namespace barrel', () => {
     expect(Features).toBeTypeOf('object');
   });
 
-  it('exposes only the text budget and companion CLI limits as values', () => {
+  it('exposes only the text budget, companion CLI limits and push-tag clock distance as values', () => {
     expect(Object.keys(Features).sort()).toEqual([
       'MAX_CHANNEL_TEXT_BYTES',
       'MAX_COMPANION_BLE_NAME_BYTES',
       'MAX_COMPANION_CLI_COMMAND_BYTES',
       'MAX_DM_TEXT_BYTES',
+      'PUSH_TAG_MIN_CLOCK_DISTANCE',
       'channelTextBudget',
     ]);
+    expect(Features.PUSH_TAG_MIN_CLOCK_DISTANCE).toBe(2 ** 29);
     expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(Features.channelTextBudget).toBeTypeOf('function');

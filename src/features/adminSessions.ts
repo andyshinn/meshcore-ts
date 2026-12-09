@@ -33,6 +33,12 @@ interface Pending<T> {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 
+/** Which push a tag awaiter waits for. The companion reuses u32 tags across
+ *  opcodes (PUSH_BINARY_RESPONSE and PUSH_TRACE_DATA), and a trace tag is
+ *  caller-chosen, so awaiters are keyed by kind: a binary response can never
+ *  resolve a trace awaiter, or the reverse. */
+export type TagKind = 'binary' | 'trace';
+
 export class AdminSessionStore {
   private readonly sessions = new Map<string, AdminSessionState>();
   // Pending awaiters keyed by `tagHex` (4-byte u32 LE in lowercase hex). Login
@@ -58,8 +64,8 @@ export class AdminSessionStore {
 
   /** Park an awaiter for a future PUSH_BINARY_RESPONSE / login push. The
    *  resolver gets the parsed payload when the matching tag arrives. */
-  awaitTag<T>(tagHex: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
-    return this.awaitKey<T>(`tag:${tagHex.toLowerCase()}`, timeoutMs);
+  awaitTag<T>(tagHex: string, timeoutMs = DEFAULT_TIMEOUT_MS, kind: TagKind = 'binary'): Promise<T> {
+    return this.awaitKey<T>(tagKey(tagHex, kind), timeoutMs);
   }
 
   awaitLogin<T>(pubKeyPrefixHex: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
@@ -104,8 +110,8 @@ export class AdminSessionStore {
     });
   }
 
-  resolveTag(tagHex: string, value: unknown): boolean {
-    return this.resolveKey(`tag:${tagHex.toLowerCase()}`, value);
+  resolveTag(tagHex: string, value: unknown, kind: TagKind = 'binary'): boolean {
+    return this.resolveKey(tagKey(tagHex, kind), value);
   }
 
   resolveLogin(pubKeyPrefixHex: string, value: unknown): boolean {
@@ -114,8 +120,8 @@ export class AdminSessionStore {
 
   /** Reject and drop a pending tag awaiter, so a late reply carrying the tag
    *  finds nothing to wake. Returns false when no awaiter holds the tag. */
-  rejectTag(tagHex: string, err: Error): boolean {
-    return this.rejectKey(`tag:${tagHex.toLowerCase()}`, err);
+  rejectTag(tagHex: string, err: Error, kind: TagKind = 'binary'): boolean {
+    return this.rejectKey(tagKey(tagHex, kind), err);
   }
 
   rejectLogin(pubKeyPrefixHex: string, err: Error): boolean {
@@ -149,4 +155,8 @@ export class AdminSessionStore {
     this.pending.clear();
     this.sessions.clear();
   }
+}
+
+function tagKey(tagHex: string, kind: TagKind): string {
+  return kind === 'binary' ? `tag:${tagHex.toLowerCase()}` : `tag:${kind}:${tagHex.toLowerCase()}`;
 }
