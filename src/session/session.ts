@@ -821,7 +821,13 @@ export class MeshCoreSession {
     } else if (oldest === lookupSeq) {
       failPendingContactByKey(this.ctx);
     } else {
-      directMessages.failOldestDmSend(this.ctx, 'radio rejected send');
+      // Carry the error byte so a CLI send can say why: the firmware answers a
+      // CLI_DATA send NOT_FOUND when the repeater isn't in its contacts and
+      // TABLE_FULL when it couldn't queue the packet.
+      directMessages.failOldestDmSend(
+        this.ctx,
+        new ProtocolError(errorCode, `radio rejected send: ${repeaterAdmin.describeErrCode(errorCode)}`),
+      );
     }
   }
 
