@@ -181,3 +181,139 @@ describe('ack FIFO tombstones', () => {
     expect((session as unknown as { pendingAcks: unknown[] }).pendingAcks).toHaveLength(0);
   });
 });
+
+// A getContactByKey lookup is answered RESP_CONTACT or RESP_ERR NOT_FOUND
+// (CMD_GET_CONTACT_BY_KEY in upstream examples/companion_radio/MyMesh.cpp), so
+// a lookup that times out leaves a tombstone too. Without it, its late
+// NOT_FOUND fails whatever command is waiting next (#102).
+describe('getContactByKey tombstones', () => {
+  let session: MeshCoreSession;
+  let transport: LoopbackTransport;
+  const PK_A = 'aa'.repeat(32);
+  const PK_B = 'bb'.repeat(32);
+  const NOT_FOUND = Buffer.from([0x01, 0x02]);
+
+  function contactFrame(pubkeyHex: string, name: string): Buffer {
+    const frame = Buffer.alloc(148);
+    frame[0] = 0x03; // RESP_CONTACT
+    Buffer.from(pubkeyHex, 'hex').copy(frame, 1);
+    frame[33] = 1; // chat
+    frame[35] = 0xff;
+    Buffer.from(name, 'utf8').copy(frame, 100);
+    return frame;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(MeshCoreSession.prototype as unknown as { handshake: () => Promise<void> }, 'handshake').mockResolvedValue(
+      undefined,
+    );
+    ({ session, transport } = makeSession());
+    transport.setState('connected');
+    session.state.setChannels([channel]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function send(text: string) {
+    const p = session.sendChannelText(channel.key, text);
+    await vi.advanceTimersByTimeAsync(0);
+    return { p, state: track(p) };
+  }
+
+  async function timedOutLookup(pk: string): Promise<void> {
+    const lookup = session.getContactByKey(pk);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(lookup).resolves.toBeNull();
+  }
+
+  it("does not let a timed-out lookup's late NOT_FOUND fail the next command", async () => {
+    await timedOutLookup(PK_A);
+
+    const { p: b, state: bState } = await send('b');
+    deliver(transport, NOT_FOUND); // the lookup's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bState.settled).toBe(false);
+
+    deliver(transport, RESP_OK); // B's own answer
+    expect((await b).ok).toBe(true);
+  });
+
+  it("does not let a timed-out lookup's late NOT_FOUND answer a later lookup", async () => {
+    await timedOutLookup(PK_A);
+
+    const b = session.getContactByKey(PK_B);
+    const bState = track(b);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND); // A's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bState.settled).toBe(false);
+
+    deliver(transport, contactFrame(PK_B, 'Bob'));
+    expect((await b)?.publicKeyHex).toBe(PK_B);
+  });
+
+  it("clears a lookup's tombstone when its late RESP_CONTACT arrives", async () => {
+    await timedOutLookup(PK_A);
+
+    deliver(transport, contactFrame(PK_A, 'Alice')); // the late found-answer
+    const { p: b } = await send('b');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG); // B's own answer, not dropped
+    const rb = await b;
+    expect(rb.ok).toBe(false);
+    expect(rb.errorCode).toBe(0x06);
+  });
+
+  it('lets later commands get their own RESP_ERR once the tombstone of a lost reply expires', async () => {
+    await timedOutLookup(PK_A);
+    await vi.advanceTimersByTimeAsync(5_000); // A's answer never comes
+
+    const { p: b } = await send('b');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG);
+    expect((await b).errorCode).toBe(0x06);
+  });
+
+  it('does not chain lookup tombstones when a lost reply makes the next lookup time out', async () => {
+    await timedOutLookup(PK_A);
+
+    // A's answer was lost, so A's tombstone takes B's NOT_FOUND and B times out.
+    const b = session.getContactByKey(PK_B);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(b).resolves.toBeNull();
+
+    // B's answer may have been the one A's tombstone took, so B leaves no
+    // tombstone: C, sent straight away, gets its own answer.
+    const { p: c } = await send('c');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG);
+    expect((await c).errorCode).toBe(0x06);
+  });
+
+  it('removes the tombstone of a lookup whose write fails after its timeout', async () => {
+    vi.spyOn(transport, 'send').mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error('write failed')), 6_000)),
+    );
+    const lookup = session.getContactByKey(PK_A).catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await lookup).toBeNull();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const { p: b } = await send('b');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG); // B's own answer, not dropped
+    expect((await b).errorCode).toBe(0x06);
+  });
+
+  it('removes lookup tombstones on disconnect', async () => {
+    await timedOutLookup(PK_A);
+
+    transport.setState('idle');
+    transport.setState('connected');
+    const { p: b } = await send('b');
+    deliver(transport, RESP_ERR_ILLEGAL_ARG);
+    expect((await b).errorCode).toBe(0x06);
+  });
+});

@@ -8,7 +8,10 @@
 // takes a stamp from this one per-session counter when it is queued, which is
 // immediately before its frame is written. When a RESP_SENT or RESP_ERR could
 // belong to more than one queue, the entry with the smallest stamp sent the
-// oldest command still waiting for an answer, so it owns the reply.
+// oldest command still waiting for an answer, so it owns the reply. A waiter
+// that times out stays queued as a tombstone for a while, on every one of
+// these queues, so its late answer is dropped instead of being taken as the
+// answer to the next command.
 
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {

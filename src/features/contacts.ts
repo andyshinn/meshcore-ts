@@ -266,6 +266,10 @@ export function decodeAdvert(frame: Buffer): string | null {
 
 const GET_CONTACT_BY_KEY_TIMEOUT_MS = 5_000;
 
+/** How long a timed-out lookup keeps its place as a tombstone (see
+ *  retireContactByKey). Matches the session's ACK_TOMBSTONE_MS. */
+const GET_CONTACT_BY_KEY_TOMBSTONE_MS = 5_000;
+
 /** Idle timeout for an open bulk-sync window: a walk silent this long is given
  *  up (its waiters resolve and the next walk may go). The radio streams
  *  records back to back, so a healthy walk never comes close. */
@@ -357,6 +361,14 @@ export interface PendingContactByKey {
   seq: number;
   resolve: (record: ContactRecord | null) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** The lookup timed out. The entry holds its place so its late answer (a
+   *  RESP_CONTACT or a RESP_ERR NOT_FOUND) is dropped here instead of
+   *  settling the next command. */
+  tombstone?: boolean;
+  /** A tombstone ahead of this lookup dropped a RESP_ERR that may have been
+   *  this lookup's (the tombstone's own answer was lost), so it leaves no
+   *  tombstone behind if it times out. */
+  replyMaybeTaken?: boolean;
 }
 
 /** A single-contact refresh, from the moment it is scheduled until its lookup
@@ -1064,6 +1076,24 @@ export function resetContactsIter(ctx: FeatureContext): void {
 function removePendingContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
   const i = ctx.rt.contactsIter.pendingContactByKey.indexOf(entry);
   if (i !== -1) ctx.rt.contactsIter.pendingContactByKey.splice(i, 1);
+  clearTimeout(entry.timer);
+}
+
+/** A lookup timed out. The firmware answers every CMD_GET_CONTACT_BY_KEY at
+ *  once (RESP_CONTACT, or RESP_ERR NOT_FOUND), so the answer is most likely
+ *  late rather than lost: leave the entry in place as a tombstone that drops
+ *  it, so a late NOT_FOUND can't fail the next command (#102). The tombstone
+ *  expires after GET_CONTACT_BY_KEY_TOMBSTONE_MS in case the answer was lost.
+ *  A lookup marked `replyMaybeTaken` is removed outright: its own answer may
+ *  already have gone to a tombstone, and a second tombstone would take the
+ *  next command's answer too. */
+function retireContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
+  if (entry.replyMaybeTaken) {
+    removePendingContactByKey(ctx, entry);
+    return;
+  }
+  entry.tombstone = true;
+  entry.timer = setTimeout(() => removePendingContactByKey(ctx, entry), GET_CONTACT_BY_KEY_TOMBSTONE_MS);
 }
 
 /** Resolve a pending getContactByKey whose pubkey matches this RESP_CONTACT
@@ -1074,6 +1104,12 @@ function resolvePendingContactByKey(ctx: FeatureContext, record: ContactRecord):
   if (i === -1) return false;
   const [entry] = ctx.rt.contactsIter.pendingContactByKey.splice(i, 1);
   clearTimeout(entry.timer);
+  // A tombstone's late answer only clears the tombstone. The record goes on
+  // as it would have with no lookup waiting.
+  if (entry.tombstone) {
+    ctx.log.debug(`late RESP_CONTACT for ${record.publicKeyHex.slice(0, 12)}: its lookup already timed out`);
+    return false;
+  }
   entry.resolve(record);
 
   // The radio sends one RESP_CONTACT per request, and the waiter resolved above
@@ -1104,11 +1140,21 @@ export function contactByKeyHeadSeq(ctx: FeatureContext): number | undefined {
 
 /** Resolve the oldest pending getContactByKey with null. The session routes a
  *  RESP_ERR (NOT_FOUND) here when this lookup is the oldest command still
- *  waiting for an answer. Returns true when a lookup was waiting. */
+ *  waiting for an answer. A tombstone drops the RESP_ERR instead; the next
+ *  live lookup would have received it otherwise, so that lookup is marked
+ *  `replyMaybeTaken`. Returns true when a lookup or its tombstone was
+ *  waiting. */
 export function failPendingContactByKey(ctx: FeatureContext): boolean {
-  const entry = ctx.rt.contactsIter.pendingContactByKey.shift();
+  const queue = ctx.rt.contactsIter.pendingContactByKey;
+  const entry = queue.shift();
   if (!entry) return false;
   clearTimeout(entry.timer);
+  if (entry.tombstone) {
+    ctx.log.debug('late RESP_ERR dropped: its getContactByKey already timed out');
+    const next = queue.find((e) => !e.replyMaybeTaken);
+    if (next && !next.tombstone) next.replyMaybeTaken = true;
+    return true;
+  }
   entry.resolve(null);
   return true;
 }
@@ -1126,14 +1172,15 @@ export function getContactByKey(ctx: FeatureContext, destPublicKeyHex: string): 
       seq: nextReplySeq(ctx),
       resolve,
       timer: setTimeout(() => {
-        removePendingContactByKey(ctx, entry);
+        retireContactByKey(ctx, entry);
         resolve(null);
       }, GET_CONTACT_BY_KEY_TIMEOUT_MS),
     };
     ctx.rt.contactsIter.pendingContactByKey.push(entry);
     ctx.writeFrame(frame).catch((err) => {
+      // A write that fails after the timeout never reached the radio, so no
+      // answer is coming for its tombstone.
       removePendingContactByKey(ctx, entry);
-      clearTimeout(entry.timer);
       reject(err as Error);
     });
   });
