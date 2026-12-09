@@ -155,13 +155,16 @@ describe('TCP connection faults', () => {
     const logsBefore = logs.length;
     await transport.connect();
     await untilSynced(session, radio, drainsBefore);
-    // The reconnect's first reply is DEVICE_INFO, read whole. A stale header
+    // The reconnect's first reply is DEVICE_INFO, read whole (the length the
+    // radio wrote, so a truncated payload fails too). A stale header
     // would have glued it into one bogus frame (code 0x3e, the '>' byte).
     const rx = logs
       .slice(logsBefore)
       .map((l) => l.message)
       .filter((m) => m.startsWith('rx code='));
-    expect(rx[0]).toMatch(/RESP_DEVICE_INFO/);
+    const deviceInfo = radio.frameLog.since().filter((e) => e.dir === 'out' && e.type === 'DEVICE_INFO');
+    expect(deviceInfo).toHaveLength(1);
+    expect(rx[0]).toBe(`rx code=0x0d (RESP_DEVICE_INFO) len=${deviceInfo[0]?.bytes.length}`);
     expect(rx.filter((m) => m.startsWith('rx code=0x3e'))).toEqual([]);
     const received = () => session.state.getMessagesForKey(keyOf(alice)).map((m) => m.body);
     await waitUntil(() => received().length > 0, { what: 'the DM after the reconnect' });
