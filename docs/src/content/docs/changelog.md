@@ -7,11 +7,14 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
-## Unreleased
+## 0.12.0
 
-_Companion and repeater firmware v1.19.0 support. 1.19 changes no companion
-frame layout; the session now handles the behaviour it changed, and is tested
-against v1.19.0 and v1.18.0. See **For consumers**._
+_Companion and repeater firmware v1.19.0 support, including telemetry
+subscriptions and the radio's own CLI. 1.19 changes no companion frame layout;
+the session now handles the behaviour it changed, and is tested against
+v1.19.0 and v1.18.0. This release also fixes late and stray replies landing on
+the wrong command, contact walks overlapping, and commands racing `stop()`.
+See **For consumers**._
 
 ### Added
 
@@ -345,6 +348,13 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   started now blocks every write to the radio, even when its transport is
   already connected; some commands used to write regardless. Writes from a
   listener during `stop()` are blocked too.
+- **`getContacts()` resolves when its walk ends, not after a fixed 10 s.**
+  A call made while another walk is running waits for it, and one still
+  queued when the link drops rejects with `connection closed before
+  GET_CONTACTS was sent`.
+- **`repeaterLogin` can wait up to 20 s before sending.** It does so only
+  while a telemetry subscribe or unsubscribe to the same node has an uncertain
+  tag; size login timeouts or spinners with that in mind.
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
   means the radio can't drive GPS. Detection happens at boot only, so a module
   attached later reads `false` until the radio reboots.
