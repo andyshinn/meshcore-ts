@@ -553,6 +553,7 @@ describe('argument and abort checks change nothing', () => {
       2 ** 31,
       '5000',
       Symbol('t'),
+      Object.create(null),
     ] as unknown as number[];
     for (const replyTimeoutMs of bad) {
       await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, replyTimeoutMs })).rejects.toThrow(RangeError);
@@ -600,6 +601,33 @@ describe('argument and abort checks change nothing', () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1_001);
     await expect(u).rejects.toThrow(/timed out/);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('reads options given as prototype getters', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    class Opts {
+      get minDeltas() {
+        return DELTAS;
+      }
+      get replyTimeoutMs() {
+        return 5000;
+      }
+    }
+    const p = subscribeTelemetry(ctx, KEY, new Opts());
+    sentOnly(ctx);
+    let settled = false;
+    p.then(
+      () => {},
+      () => {},
+    ).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(p).rejects.toThrow(/timed out/);
     resetTelemetrySubscriptions(ctx);
   });
 

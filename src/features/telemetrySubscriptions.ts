@@ -72,7 +72,9 @@ const MAX_REPLY_TIMEOUT_MS = 0x7fffffff;
 function checkReplyTimeout(replyTimeoutMs: number | undefined): void {
   if (replyTimeoutMs === undefined) return;
   if (typeof replyTimeoutMs !== 'number' || !(replyTimeoutMs >= 0 && replyTimeoutMs <= MAX_REPLY_TIMEOUT_MS)) {
-    throw new RangeError(`replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${String(replyTimeoutMs)}`);
+    throw new RangeError(
+      `replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${typeof replyTimeoutMs === 'number' ? replyTimeoutMs : typeof replyTimeoutMs}`,
+    );
   }
 }
 
@@ -295,7 +297,14 @@ export function subscribeTelemetry(
 ): Promise<TelemetrySubscription> {
   // Read the options once: what is validated here is what the queued request
   // and its renewals use, even if the caller mutates the object afterwards.
-  const opts = { ...callerOpts };
+  // Direct reads, not a spread: an options object may carry them as getters.
+  const opts: SubscribeTelemetryOptions = {
+    minDeltas: callerOpts.minDeltas,
+    timeoutSecs: callerOpts.timeoutSecs,
+    autoRenew: callerOpts.autoRenew,
+    replyTimeoutMs: callerOpts.replyTimeoutMs,
+    signal: callerOpts.signal,
+  };
   const timeoutSecs = opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS;
   const minDeltas = opts.minDeltas.map((d) => ({ channel: d.channel, type: d.type, delta: d.delta }));
   try {
