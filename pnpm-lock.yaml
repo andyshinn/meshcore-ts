@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       '@andyshinn/meshcore-mock-radio':
-        specifier: 0.1.2
-        version: 0.1.2(vitest@5.0.0)
+        specifier: 0.2.0
+        version: 0.2.0(vitest@5.0.0)
       '@biomejs/biome':
         specifier: 2.5.12
         version: 2.5.12
@@ -75,8 +75,8 @@ importers:
 
 packages:
 
-  '@andyshinn/meshcore-mock-radio@0.1.2':
-    resolution: {integrity: sha512-2vkspksq1goiYX8bQTjU459s+HTGqNgtQc9NFxyWaILtrsWJzmjuz0nOVi7sZzvt/iRASjHABj3fyJEfxDvy8Q==}
+  '@andyshinn/meshcore-mock-radio@0.2.0':
+    resolution: {integrity: sha512-ARPo8Kv5nVhcViVtdCSCkgxbyEHMDTLYnYz1cI8iiC2OARmfHGHtmj1KSD0F5HWmc1TA9K7mg7lD6dheUOu6lQ==}
     engines: {node: '>=22'}
     hasBin: true
     peerDependencies:
@@ -3940,12 +3940,15 @@ packages:
 
   yuku-ast@0.9.5:
     resolution: {integrity: sha512-Q8qW8WwQnN5Cm0ZZivdRIfv0sRLTjUq0YumXJkw8CYN1aCdICH9rk4C47/4n6kA5EqDtlj+F608twoTSV2MwdQ==}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-codegen@0.9.5:
     resolution: {integrity: sha512-zGUVyDpSK4b6c9B0yyxi2P0wujn1XZTbG9dCb7d6gyAoP63EMgyLzUwPUvwxPG5jgYqhlI7w+S3oCyapqGr4PA==}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-parser@0.9.5:
     resolution: {integrity: sha512-IBnAdNVMswWbJcM7woPluOudectJzFjJ1N8jVRxP9Uq4CIv5hZdBIcdmtRbFDYF/Ph2j2gVup4YJ4N9mh0jYFA==}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   zod@4.4.3:
     resolution: {integrity: sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==}
@@ -3955,7 +3958,7 @@ packages:
 
 snapshots:
 
-  '@andyshinn/meshcore-mock-radio@0.1.2(vitest@5.0.0)':
+  '@andyshinn/meshcore-mock-radio@0.2.0(vitest@5.0.0)':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
@@ -4164,7 +4167,7 @@ snapshots:
 
   '@astrojs/yaml2ts@0.2.4':
     dependencies:
-      yaml: 2.9.0
+      yaml: 2.9.1
 
   '@babel/helper-string-parser@7.29.7': {}
 
