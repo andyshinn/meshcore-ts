@@ -28,7 +28,7 @@ describe('runCli on fw-1.19', () => {
     );
 
     // Each command carries the session's rotating `XX|` reply tag.
-    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', (c) => /^..\|set tz\.offset 5\.5$/.test(c.command));
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringMatching(/^..\|set tz\.offset 5\.5$/) });
     expect(radio).toHaveResponded('CLI_REPLY');
     expect(world.onAir).toHaveLength(airBefore); // local: nothing transmitted
   });
@@ -107,7 +107,7 @@ describe('runCli on fw-1.18', () => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.runCli('get tz.offset'))).resolves.toBe('> 0');
     await expect(drive(session.runCli('get ble.name'))).resolves.toBe('Unknown command');
-    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', (c) => /^..\|get tz\.offset$/.test(c.command));
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringMatching(/^..\|get tz\.offset$/) });
   });
 });
 

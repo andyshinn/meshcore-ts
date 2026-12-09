@@ -182,7 +182,7 @@ describe('sendRawPacket', () => {
     });
 
     expect(radio).toHaveReceivedCommand('SEND_RAW_PACKET', { priority: 1 });
-    expect(radio).toHaveSentOnAir('ADVERT', (e: { raw: Uint8Array }) => toHex(e.raw) === packetHex);
+    expect(radio).toHaveSentOnAir('ADVERT', { raw: (raw) => toHex(raw) === packetHex });
     expect(hill).toHaveSentOnAir('ADVERT', { hops: 1 });
     expect(peer).toHavePushed('ADVERT', { publicKey: alice.publicKey });
   });
