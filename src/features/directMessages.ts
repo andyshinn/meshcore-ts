@@ -345,15 +345,18 @@ function removeDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
 
 /** Remove the oldest DM slot for the RESP_SENT / RESP_ERR in hand and return
  *  it. A tombstone drops the reply instead (returns undefined) and marks the
- *  next waiter in write order, on either RESP_SENT queue, `replyMaybeTaken`. */
-function takeDmSend(ctx: FeatureContext): DmSendSlot | undefined {
+ *  next waiter in write order, on either RESP_SENT queue, `replyMaybeTaken`,
+ *  or calls `onDropped` to do that marking instead (a RESP_ERR can answer
+ *  queues a RESP_SENT can't, so the session marks across those). */
+function takeDmSend(ctx: FeatureContext, onDropped?: () => void): DmSendSlot | undefined {
   const queue = ctx.rt.dm.dmSendQueue;
   const head = queue.shift();
   if (!head) return undefined;
   clearTimeout(head.timer);
   if (!head.tombstone) return head;
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: send id=${head.id} already timed out`);
-  markNextReplyMaybeTaken(queue, ctx.rt.dm.adminHooks.sentWaiters?.() ?? []);
+  if (onDropped) onDropped();
+  else markNextReplyMaybeTaken(queue, ctx.rt.dm.adminHooks.sentWaiters?.() ?? []);
   return undefined;
 }
 
@@ -607,10 +610,10 @@ function reportCliState(
  *  failure as an Error (the session passes a ProtocolError carrying the
  *  firmware's error byte) so a CLI send can reject with it; a DM only records
  *  the 'failed' state either way. */
-export function failOldestDmSend(ctx: FeatureContext, reason: string | Error): void {
+export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, onDropped?: () => void): void {
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
-  const messageId = takeDmSend(ctx)?.id;
+  const messageId = takeDmSend(ctx, onDropped)?.id;
   if (!messageId) return;
   emitSendState(ctx, messageId, 'failed', text, error);
   ctx.log.warn(`send failed id=${messageId}: ${text}`);

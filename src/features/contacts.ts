@@ -1116,13 +1116,19 @@ function resolvePendingContactByKey(ctx: FeatureContext, record: ContactRecord):
   // at most one entry matches and the record is its answer.
   const entry = queue.find((e) => e.publicKeyHex === record.publicKeyHex);
   if (!entry) return false;
-  removePendingContactByKey(ctx, entry);
   // A tombstone's late answer only clears the tombstone. The record goes on
-  // as it would have with no lookup waiting.
+  // as it would have with no lookup waiting. While a contacts walk is open,
+  // though, the record may be one of the walk's rows rather than the lookup's
+  // answer, and clearing the tombstone then would let the lookup's own late
+  // NOT_FOUND fail the next command. So the tombstone stays until it drops a
+  // RESP_ERR or expires.
   if (entry.tombstone) {
+    if (ctx.rt.contactsIter.iterOpen) return false;
+    removePendingContactByKey(ctx, entry);
     ctx.log.debug(`late RESP_CONTACT for ${record.publicKeyHex.slice(0, 12)}: its lookup already timed out`);
     return false;
   }
+  removePendingContactByKey(ctx, entry);
   entry.resolve(record);
 
   // The radio sends one RESP_CONTACT per request, and the waiter resolved above

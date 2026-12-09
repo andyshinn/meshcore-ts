@@ -344,6 +344,40 @@ describe('getContactByKey tombstones', () => {
     expect((await d).ok).toBe(true);
   });
 
+  it('marks a lookup when an ack tombstone drops a NOT_FOUND it could have been answered with', async () => {
+    // A send times out and its answer is lost.
+    const a = session.sendChannelText(channel.key, 'a');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await a).timedOut).toBe(true);
+
+    // A's tombstone takes the lookup's NOT_FOUND, so the lookup times out.
+    const b = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(b).resolves.toBeNull();
+
+    // The lookup's answer may have been the one A's tombstone took, so it
+    // leaves no tombstone: C, sent straight away, gets its own answer.
+    const { p: c } = await send('c');
+    deliver(transport, NOT_FOUND);
+    expect((await c).errorCode).toBe(0x02);
+  });
+
+  it("keeps a lookup's tombstone when a matching record may be a contacts-walk row", async () => {
+    deliver(transport, Buffer.from([0x02, ...u32le(2)])); // RESP_CONTACTS_START: a walk is open
+    await timedOutLookup(PK_A);
+
+    deliver(transport, contactFrame(PK_A, 'Alice')); // a walk row, not the lookup's answer
+    const { p: b, state: bState } = await send('b');
+    deliver(transport, NOT_FOUND); // the lookup's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bState.settled).toBe(false);
+
+    deliver(transport, RESP_OK); // B's own answer
+    expect((await b).ok).toBe(true);
+  });
+
   /** How many CMD_GET_CONTACT_BY_KEY frames have been written. */
   const lookupsWritten = () => transport.sent.filter((f) => f[0] === 0x1e).length;
 

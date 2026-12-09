@@ -903,27 +903,28 @@ export class MeshCoreSession {
     const adminSeq = repeaterAdmin.adminSentHeadSeq(this.ctx);
     const dmSeq = directMessages.dmSendHeadSeq(this.ctx);
     // A lookup only takes the error its firmware handler can send.
-    const lookupSeq = contactByKeyTakesErr(errorCode) ? contactByKeyHeadSeq(this.ctx) : undefined;
+    const lookupTakes = contactByKeyTakesErr(errorCode);
+    const lookupSeq = lookupTakes ? contactByKeyHeadSeq(this.ctx) : undefined;
     const oldest = oldestSeq(ackSeq, adminSeq, dmSeq, lookupSeq);
+    // If a tombstone drops the error and its own answer was lost, the error
+    // belonged to the next live waiter in write order, on any queue this
+    // RESP_ERR can answer, so that waiter leaves no tombstone of its own if it
+    // times out.
+    const onDropped = () =>
+      markNextReplyMaybeTaken(
+        this.pendingAcks,
+        this.rt.adminCorr.adminSentQueue,
+        this.rt.dm.dmSendQueue,
+        lookupTakes ? this.rt.contactsIter.pendingContactByKey : [],
+      );
     if (oldest === undefined) {
       this.log.debug(`unclaimed RESP_ERR (${repeaterAdmin.describeErrCode(errorCode)})`);
     } else if (oldest === ackSeq) {
-      this.resolveNextAck(false, errorCode);
+      this.resolveNextAck(false, errorCode, onDropped);
     } else if (oldest === adminSeq) {
-      repeaterAdmin.failOldestAdminSend(this.ctx, errorCode);
+      repeaterAdmin.failOldestAdminSend(this.ctx, errorCode, onDropped);
     } else if (oldest === lookupSeq) {
-      // If a lookup tombstone drops the error and its own answer was lost,
-      // the error belonged to the next live waiter in write order, on any
-      // queue a RESP_ERR can answer, so that waiter leaves no tombstone of
-      // its own if it times out.
-      failPendingContactByKey(this.ctx, () =>
-        markNextReplyMaybeTaken(
-          this.pendingAcks,
-          this.rt.adminCorr.adminSentQueue,
-          this.rt.dm.dmSendQueue,
-          this.rt.contactsIter.pendingContactByKey,
-        ),
-      );
+      failPendingContactByKey(this.ctx, onDropped);
     } else {
       // Carry the error byte so a CLI send can say why: the firmware answers a
       // CLI_DATA send NOT_FOUND when the repeater isn't in its contacts and
@@ -931,6 +932,7 @@ export class MeshCoreSession {
       directMessages.failOldestDmSend(
         this.ctx,
         new ProtocolError(errorCode, `radio rejected send: ${repeaterAdmin.describeErrCode(errorCode)}`),
+        onDropped,
       );
     }
   }
@@ -1095,13 +1097,14 @@ export class MeshCoreSession {
 
   /** Settle the oldest ack waiter that can take this answer: any waiter for a
    *  RESP_ERR (routeErr has already checked it is the oldest command), the
-   *  oldest non-`errOnly` waiter for a RESP_OK. */
-  private resolveNextAck(ok: boolean, errorCode?: number): boolean {
+   *  oldest non-`errOnly` waiter for a RESP_OK. `onDropped` is passed to
+   *  takeAck. */
+  private resolveNextAck(ok: boolean, errorCode?: number, onDropped?: () => void): boolean {
     const canTake = (e: PendingAck) => !ok || !e.errOnly;
     const i = this.pendingAcks.findIndex(canTake);
     if (i === -1) return false;
     const { seq } = this.pendingAcks[i];
-    this.takeAck(i, { ok, errorCode }, canTake);
+    this.takeAck(i, { ok, errorCode }, canTake, onDropped);
     // A RESP_ERR can't say which command it answers, so only a RESP_OK counts.
     if (ok) this.noteLaterAnswer(seq);
     return true;
@@ -1121,12 +1124,18 @@ export class MeshCoreSession {
 
   /** Remove the ack entry at `i` and settle it with `result`. A tombstone
    *  drops the answer instead; the next waiter that `canTake` it would have
-   *  received it otherwise, so that waiter is marked `replyMaybeTaken`. */
-  private takeAck(i: number, result: AckResult, canTake: (e: PendingAck) => boolean): void {
+   *  received it otherwise, so that waiter is marked `replyMaybeTaken`.
+   *  `onDropped` replaces that marking for a RESP_ERR, which can also answer
+   *  an admin send, a DM send or a lookup written after this waiter. */
+  private takeAck(i: number, result: AckResult, canTake: (e: PendingAck) => boolean, onDropped?: () => void): void {
     const [entry] = this.pendingAcks.splice(i, 1);
     clearTimeout(entry.timer);
     if (entry.tombstone) {
       this.log.debug('late RESP_OK/RESP_ERR dropped: its command already timed out');
+      if (onDropped) {
+        onDropped();
+        return;
+      }
       const next = this.pendingAcks.slice(i).find((e) => canTake(e) && !e.replyMaybeTaken);
       if (next && !next.tombstone) next.replyMaybeTaken = true;
       return;
