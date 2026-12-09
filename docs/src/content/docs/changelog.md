@@ -349,9 +349,16 @@ See **For consumers**._
   already connected; some commands used to write regardless. Writes from a
   listener during `stop()` are blocked too.
 - **`getContacts()` resolves when its walk ends, not after a fixed 10 s.**
-  A call made while another walk is running waits for it, and one still
-  queued when the link drops rejects with `connection closed before
-  GET_CONTACTS was sent`.
+  A call made while another walk is running waits for it. If the link drops
+  while it is queued behind that walk, it rejects with `connection closed
+  before GET_CONTACTS was sent`; a call still waiting for the session's sync
+  lock rejects with the transport's own send error instead. A walk already
+  sent when the link drops can resolve with a partial list.
+- **A reply-expecting `repeaterSendCli` rejects at once when the radio
+  refuses the send.** It used to wait out the 30 s reply timeout; it now
+  rejects immediately with a `ProtocolError` carrying the firmware's error
+  code (e.g. `NOT_FOUND`, `TABLE_FULL`). Handle that alongside the timeout.
+  See **Fixed**.
 - **`repeaterLogin` can wait up to 20 s before sending.** It does so only
   while a telemetry subscribe or unsubscribe to the same node has an uncertain
   tag; size login timeouts or spinners with that in mind.
