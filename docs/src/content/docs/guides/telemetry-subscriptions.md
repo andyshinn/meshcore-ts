@@ -150,8 +150,9 @@ one's reply. Requests to different nodes don't wait for each other.
     the delay is just the moment until the radio has answered every send
     still waiting for its `RESP_SENT`. It lasts the full 20 s when any
     `RESP_SENT` went missing or came late meanwhile, or when the radio
-    refused the request (`RESP_ERR`), since that error may be another
-    command's. A disconnect or `stop()` while it waits rejects the login.
+    refused the request (`RESP_ERR`) after another command was already
+    written, since the error may then be that command's. A disconnect or
+    `stop()` while it waits rejects the login.
   - The session can't catch every case. A push or reply that arrives after
     those windows, or after the app restarts, isn't recognised. Neither is a
     reply to a request of uncertain tag that arrives once the login has

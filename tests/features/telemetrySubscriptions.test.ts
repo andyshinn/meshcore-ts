@@ -1244,20 +1244,103 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     await expect(u).resolves.toBeUndefined();
   });
 
-  it("a RESP_ERR does not end the wait: it may be another command's", async () => {
-    vi.useFakeTimers();
+  it("a RESP_ERR surely the request's own (nothing written since) lets the login go at once", async () => {
     const { ctx, writes } = setup();
     const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
     const login = repeaterLogin(ctx, KEY, 'hunter2');
     failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
     expect(await u).toBeInstanceOf(ProtocolError);
-    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
-    expect(loginWrites(writes)).toBe(0);
-    await vi.advanceTimersByTimeAsync(1);
+    await flush();
     expect(loginWrites(writes)).toBe(1);
     sentOnly(ctx);
     repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
     await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
+  it("a RESP_ERR that may be a later command's does not end the wait", async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const d = sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    // If U's RESP_SENT was lost, this error is D's.
+    failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
+    expect(await u).toBeInstanceOf(ProtocolError);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void [d, login];
+  });
+
+  it('a shifted credit stays doubtful when a RESP_ERR empties the queue', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    // A's RESP_SENT is lost: A takes U's, U takes C's. A later command D's
+    // RESP_ERR then goes to C, and D's RESP_SENT to D: the queues empty
+    // without a timeout.
+    const req = () => sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    const a = req();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const c = req();
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    sentOnly(ctx);
+    sentOnly(ctx);
+    const d = req();
+    failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
+    sentOnly(ctx);
+    expect(ctx.rt.adminCorr.adminSentQueue).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void [a, u, c, d, login];
+  });
+
+  it('a shifted credit stays doubtful when a disconnect empties the queue, for a login after reconnect too', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const req = () => sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    const a = req();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const c = req();
+    sentOnly(ctx);
+    sentOnly(ctx);
+    resetAdmin(ctx, 'link lost');
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void [a, u, c, login];
+  });
+
+  it('a clean request is settled when the queues drain, so a later unrelated send does not hold the login', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    sentOnly(ctx);
+    expect(ctx.rt.telemetrySubs.unresolvedReqs.size).toBe(0);
+    expect(ctx.rt.replyOrder.sentQueueListeners.size).toBe(0);
+    // An unrelated send, still waiting for its RESP_SENT.
+    const other = sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    void repeaterLogin(ctx, KEY, 'hunter2').catch(() => {});
+    expect(loginWrites(writes)).toBe(1);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    void [u, other];
+  });
+
+  it('lapsed records are dropped by the next request, not kept forever', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    void unsubscribeTelemetry(ctx, KEY).catch(() => {});
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(ctx.rt.telemetrySubs.unresolvedReqs.get(KEY)?.size).toBe(1);
+    void unsubscribeTelemetry(ctx, KEY).catch(() => {});
+    expect(ctx.rt.telemetrySubs.unresolvedReqs.get(KEY)?.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS * 2);
   });
 
   it('a RESP_SENT lost ahead shifts every credit: a clean-looking one waits until the queues settle', async () => {

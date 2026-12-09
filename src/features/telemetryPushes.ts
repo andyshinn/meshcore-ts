@@ -72,6 +72,9 @@ export interface TelemetrySubsRuntime {
    *  session can't be sure of yet (see {@link markTelemetryReqUnresolved}).
    *  Survives a reset: the node may still answer. */
   unresolvedReqs: Map<string, Set<UnresolvedReq>>;
+  /** Sweeps `unresolvedReqs` after each RESP_SENT / RESP_ERR while any is
+   *  left (a sentQueueListeners entry). */
+  sweep?: () => void;
 }
 
 /** What a guarded tag was used for. */
@@ -205,13 +208,22 @@ interface UnresolvedReq {
   doubtful: boolean;
 }
 
+/** What the request's RESP_SENT slot learned: see markTelemetryReqUnresolved. */
+export interface TelemetryReqOutcome {
+  /** A RESP_SENT was credited to it; `certain` false when it may be another
+   *  send's (`replyMaybeTaken`, or it came after the wait timed out). */
+  credited(certain: boolean): void;
+  /** The radio answered RESP_ERR; `certain` true when the error is surely
+   *  this request's, so it never went on the air. */
+  refused(certain: boolean): void;
+}
+
 /** A SUBSCRIBE / UNSUBSCRIBE to `contactKey` is about to be written. Logins
- *  to the contact wait until its tag is certain or ADMIN_REPLY_TIMEOUT_MS has
- *  passed (see untilTelemetryReqsResolved). Call the returned function when
- *  a RESP_SENT is credited to the request; `certain` false when it may be
- *  another send's (`replyMaybeTaken`, or it came after the wait timed out). */
-export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: string): (certain: boolean) => void {
+ *  to the contact wait until its tag is certain, or the radio surely refused
+ *  it, or ADMIN_REPLY_TIMEOUT_MS has passed (see untilTelemetryReqsResolved). */
+export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: string): TelemetryReqOutcome {
   const rt = ctx.rt.telemetrySubs;
+  sweepUnresolved(ctx);
   const req: UnresolvedReq = {
     until: Date.now() + ADMIN_REPLY_TIMEOUT_MS,
     disturbances: ctx.rt.replyOrder.sentDisturbances,
@@ -224,9 +236,19 @@ export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: stri
     rt.unresolvedReqs.set(contactKey, reqs);
   }
   reqs.add(req);
-  return (certain) => {
-    req.credited = true;
-    if (!certain) req.doubtful = true;
+  // Settle it as soon as the queues drain, not only when a login looks.
+  rt.sweep ??= () => sweepUnresolved(ctx);
+  ctx.rt.replyOrder.sentQueueListeners.add(rt.sweep);
+  return {
+    credited: (certain) => {
+      req.credited = true;
+      if (!certain) req.doubtful = true;
+    },
+    refused: (certain) => {
+      if (!certain) return;
+      rt.unresolvedReqs.get(contactKey)?.delete(req);
+      sweepUnresolved(ctx);
+    },
   };
 }
 
@@ -240,19 +262,23 @@ function isResolved(ctx: FeatureContext, req: UnresolvedReq): boolean {
   );
 }
 
-/** When the last unresolved telemetry request to `contactKey` stops holding
- *  back logins, or 0 when none does. Drops resolved and lapsed ones. */
-function unresolvedUntil(ctx: FeatureContext, contactKey: string): number {
+/** Drop every resolved or lapsed request; stop listening once none is left. */
+function sweepUnresolved(ctx: FeatureContext): void {
   const rt = ctx.rt.telemetrySubs;
-  const reqs = rt.unresolvedReqs.get(contactKey);
-  if (!reqs) return 0;
   const now = Date.now();
-  let until = 0;
-  for (const req of reqs) {
-    if (req.until <= now || isResolved(ctx, req)) reqs.delete(req);
-    else until = Math.max(until, req.until);
+  for (const [contactKey, reqs] of rt.unresolvedReqs) {
+    for (const req of reqs) if (req.until <= now || isResolved(ctx, req)) reqs.delete(req);
+    if (reqs.size === 0) rt.unresolvedReqs.delete(contactKey);
   }
-  if (reqs.size === 0) rt.unresolvedReqs.delete(contactKey);
+  if (rt.unresolvedReqs.size === 0 && rt.sweep) ctx.rt.replyOrder.sentQueueListeners.delete(rt.sweep);
+}
+
+/** When the last unresolved telemetry request to `contactKey` stops holding
+ *  back logins, or 0 when none does. */
+function unresolvedUntil(ctx: FeatureContext, contactKey: string): number {
+  sweepUnresolved(ctx);
+  let until = 0;
+  for (const req of ctx.rt.telemetrySubs.unresolvedReqs.get(contactKey) ?? []) until = Math.max(until, req.until);
   return until;
 }
 

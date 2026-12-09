@@ -10,7 +10,14 @@ import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
-import { markNextReplyMaybeTaken, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
+import {
+  markNextReplyMaybeTaken,
+  nextReplySeq,
+  noteSentDisturbance,
+  notifySentQueues,
+  refusalIsCertain,
+  type SentWaiter,
+} from './replyOrder';
 
 // After RESP_SENT lands we hold the expected_ack hash → message id mapping
 // until a PUSH_SEND_CONFIRMED arrives (or until ACK_RETENTION_MS).
@@ -335,18 +342,22 @@ function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
     return;
   }
   slot.tombstone = true;
-  slot.timer = setTimeout(() => {
-    // Its reply never came: if it was only late, it may yet be credited to
-    // a send behind.
-    noteSentDisturbance(ctx);
-    removeDmSlot(ctx, slot);
-  }, DM_SENT_TOMBSTONE_MS);
+  // Expiring without its reply counts as a disturbance (see removeDmSlot):
+  // if the reply was only late, it may yet be credited to a send behind.
+  slot.timer = setTimeout(() => removeDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
 }
 
+/** Drop a slot (or its tombstone) without a reply: its write failed, its
+ *  tombstone expired, or it timed out marked `replyMaybeTaken`. The queue's
+ *  count no longer matches the replies owed, so it is a disturbance (see
+ *  ReplyOrderRuntime.sentDisturbances). */
 function removeDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
   const queue = ctx.rt.dm.dmSendQueue;
   const i = queue.indexOf(slot);
-  if (i !== -1) queue.splice(i, 1);
+  if (i !== -1) {
+    queue.splice(i, 1);
+    noteSentDisturbance(ctx);
+  }
   clearTimeout(slot.timer);
 }
 
@@ -616,8 +627,10 @@ function reportCliState(
 export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, onDropped?: () => void): void {
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
-  const messageId = takeDmSend(ctx, onDropped)?.id;
+  const slot = takeDmSend(ctx, onDropped);
+  if (slot && !refusalIsCertain(ctx, slot)) noteSentDisturbance(ctx);
   notifySentQueues(ctx);
+  const messageId = slot?.id;
   if (!messageId) return;
   emitSendState(ctx, messageId, 'failed', text, error);
   ctx.log.warn(`send failed id=${messageId}: ${text}`);
@@ -629,6 +642,7 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
   // again from the 'failed' event below, and a send queued then must not be
   // drained (and failed, and resent) by this same loop forever.
   const slots = ctx.rt.dm.dmSendQueue.splice(0);
+  if (slots.length > 0) noteSentDisturbance(ctx);
   for (const slot of slots) {
     clearTimeout(slot.timer);
     if (slot.tombstone) continue;

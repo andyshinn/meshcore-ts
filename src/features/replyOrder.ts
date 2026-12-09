@@ -19,10 +19,13 @@
 export interface ReplyOrderRuntime {
   next: number;
   /** Bumped whenever the RESP_SENT queues (admin sends, DM sends) may have
-   *  credited a RESP_SENT to the wrong waiter: a RESP_SENT wait timed out, a
-   *  tombstone dropped a reply or expired without one, or a RESP_SENT came
-   *  with no waiter at all. While it stays put and both queues have emptied,
-   *  every RESP_SENT went to its own send. */
+   *  credited a RESP_SENT to the wrong waiter, or lost a waiter without
+   *  crediting it: a RESP_SENT wait timed out, a tombstone dropped a reply or
+   *  expired without one, a RESP_SENT came with no waiter at all, a waiter
+   *  was removed without its reply (write failure, teardown), or a RESP_ERR
+   *  went to a waiter that may not own it (see {@link refusalIsCertain}).
+   *  While it stays put and both queues have emptied, every RESP_SENT went
+   *  to its own send. */
   sentDisturbances: number;
   /** Called after each RESP_SENT / RESP_ERR the RESP_SENT queues handle. */
   sentQueueListeners: Set<() => void>;
@@ -36,6 +39,14 @@ export function createReplyOrderRuntime(): ReplyOrderRuntime {
  *  `sentDisturbances`). */
 export function noteSentDisturbance(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
   ctx.rt.replyOrder.sentDisturbances += 1;
+}
+
+/** Whether a RESP_ERR routed to `waiter` is surely its own: it is the newest
+ *  command written, so the error can't be a younger command's, and no reply
+ *  ahead of it may have been its own. (An older command's late error would
+ *  need its waiter gone, which bumps `sentDisturbances`.) */
+export function refusalIsCertain(ctx: { rt: { replyOrder: ReplyOrderRuntime } }, waiter: SentWaiter): boolean {
+  return waiter.seq === ctx.rt.replyOrder.next - 1 && !waiter.replyMaybeTaken;
 }
 
 /** A RESP_SENT queue handled a RESP_SENT or RESP_ERR: wake its listeners. */
