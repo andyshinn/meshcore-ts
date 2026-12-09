@@ -125,7 +125,8 @@ export interface CompanionCliRuntime {
    *  (to the previous session's command) is still on its way. */
   nextTag: number;
   /** Tags (first two bytes, `b0 << 8 | b1`) not to issue: in flight
-   *  (Infinity) or quarantined until a wall-clock time. */
+   *  (Infinity) or quarantined until a `performance.now()` time (monotonic, so a
+   *  wall-clock change can't end the hold-back early). */
   busy: Map<number, number>;
 }
 
@@ -137,7 +138,7 @@ const tagKey = (bytes: Uint8Array): number => (bytes[0] << 8) | bytes[1];
 
 /** Claim the next tag (2 bytes) that is neither in flight nor quarantined. */
 function claimTag(rt: CompanionCliRuntime): Buffer {
-  const now = Date.now();
+  const now = performance.now();
   for (const [key, until] of rt.busy) if (until <= now) rt.busy.delete(key);
   for (let tries = 0; tries < TAG_COUNT; tries++) {
     const n = rt.nextTag;
@@ -158,7 +159,7 @@ function claimTag(rt: CompanionCliRuntime): Buffer {
  *  reply, or RESP_ERR), else quarantined for {@link LOCAL_CLI_TAG_QUARANTINE_MS}. */
 function releaseTag(rt: CompanionCliRuntime, key: number, answered: boolean): void {
   if (answered) rt.busy.delete(key);
-  else rt.busy.set(key, Date.now() + LOCAL_CLI_TAG_QUARANTINE_MS);
+  else rt.busy.set(key, performance.now() + LOCAL_CLI_TAG_QUARANTINE_MS);
 }
 
 /** The command runCli writes and the tag its reply must carry. */

@@ -396,12 +396,25 @@ describe('session.runCli', () => {
       deliver(transport, cliReply('01|> 2.000'));
       await expect(p).resolves.toBe('> 2.000');
 
-      const now = Date.now();
-      vi.spyOn(Date, 'now').mockReturnValue(now + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
+      // Regression: the hold-back ran on Date.now(), so a wall-clock jump
+      // ended it early. A wall-clock change alone must not free the tag.
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
+      cliRt(session).nextTag = 0;
+      const early = session.runCli('board');
+      await flush();
+      expect(cliTexts(transport)[2]).toBe('01|board');
+      deliver(transport, cliReply('00|> 5.5')); // still dropped
+      expect(await settled(early)).toBe(false);
+      deliver(transport, cliReply('01|Heltec V3'));
+      await expect(early).resolves.toBe('Heltec V3');
+
+      // Five minutes of monotonic time frees it.
+      const now = performance.now();
+      vi.spyOn(performance, 'now').mockReturnValue(now + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
       cliRt(session).nextTag = 0;
       const later = session.runCli('ver');
       await flush();
-      expect(cliTexts(transport)[2]).toBe('00|ver');
+      expect(cliTexts(transport)[3]).toBe('00|ver');
       deliver(transport, cliReply('00|v1.19.0'));
       await expect(later).resolves.toBe('v1.19.0');
     });
