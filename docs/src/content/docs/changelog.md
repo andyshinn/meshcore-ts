@@ -201,6 +201,17 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### Fixed
 
+- **A refused telemetry subscribe no longer loses pushes from an earlier
+  lease.** Repeater and sensor firmware store a SUBSCRIBE's push tag before
+  checking the request (`simple_repeater/MyMesh.cpp:465`,
+  `simple_sensor/SensorMesh.cpp:281`), so a refused one moves any lease the
+  node still holds for us (say, from before a reconnect or restart) onto the
+  new tag. The session dropped that tag on a refusal, so those pushes went
+  unrouted and, after a later disconnect, unguarded. It now keeps routing
+  the tag, re-subscribing reuses it, and after a disconnect it stays guarded
+  against login replies for the rest of the old lease when the session knows
+  it. ([#98](https://github.com/andyshinn/meshcore-ts/issues/98))
+
 - **A reply-expecting `repeaterSendCli` rejects at once when the send fails.**
   When the radio answered the command's send with `RESP_ERR`, the command
   waited out the whole 30 s reply timeout and then rejected with

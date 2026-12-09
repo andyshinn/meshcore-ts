@@ -47,6 +47,13 @@ and its 0 → 1 change pushes. `timeoutSecs` must be at least 1: a node handed 0
 replaces its subscription with one that has already expired, then answers as
 if it had refused.
 
+A refused SUBSCRIBE still replaces the node's push tag (the firmware stores
+it before checking the request), so a lease the node held for you, say from
+before a reconnect, keeps pushing under the refused request's tag. The
+session keeps routing that tag, so those pushes still arrive as
+`telemetryPush` events with no tracked subscription, and subscribing again
+reuses it.
+
 ### Readings the node can't watch
 
 As of firmware 1.19, the node's threshold check misreads four LPP types.

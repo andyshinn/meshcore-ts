@@ -60,9 +60,12 @@ export interface TelemetrySubsRuntime {
    *  the air or not yet committed. A node grants at most that, so if the link
    *  drops now it may push for that long from about now. */
   inFlightLeaseMs: Map<string, number>;
-  /** Latest a node may keep pushing under a lease from a SUBSCRIBE or renewal
-   *  that got no reply (timed out or aborted): give-up time + time asked
-   *  for. Kept until a reset, or an acknowledged unsubscribe. */
+  /** Latest a node may keep pushing under the contact's routed tag for a
+   *  lease no entry records: one from a SUBSCRIBE or renewal that got no
+   *  reply (timed out or aborted; give-up time + time asked for), or an
+   *  earlier connection's lease that a SUBSCRIBE under a fresh tag moved
+   *  onto it without a grant (see telemetrySubscriptions subscribeNow). Kept
+   *  until a reset, or an acknowledged unsubscribe. */
   unansweredLeaseEnd: Map<string, number>;
 }
 

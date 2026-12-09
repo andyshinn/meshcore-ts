@@ -2,6 +2,7 @@ import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshco
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
+import { reconnect } from './support/drive';
 import { connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
 
@@ -321,6 +322,31 @@ describe('sensor telemetry subscription (fw-1.19)', () => {
     );
     const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: TEMP_DELTA }));
     expect(sub.scopeName).toBe('#farm');
+  });
+
+  // The firmware stores a SUBSCRIBE's push tag before checking the request
+  // (SensorMesh.cpp:281, simple_repeater MyMesh.cpp:465), so a refused one
+  // moves the lease an earlier connection left onto the new tag (#98).
+  test('a refused subscribe after a restart still routes the lease it moved', async ({ world, radio, transport }) => {
+    const first = await sensorLoggedIn({ world, radio, transport }, 'ro');
+    const old = await untilSettled(first.session.subscribeTelemetry(first.key, { minDeltas: TEMP_DELTA }));
+    const { session, events } = await reconnect(radio, first.session, transport);
+    await untilSettled(session.repeaterLogin(first.key, 'ro'));
+    const gps = [{ channel: 1, type: LPP_TYPE.GPS, delta: 25 }];
+    await expect(untilSettled(session.subscribeTelemetry(first.key, { minDeltas: gps }))).rejects.toBeInstanceOf(
+      Errors.TelemetrySubscribeRefusedError,
+    );
+    const subscribe = radio.frameLog.ofType('SEND_BINARY_REQ', 'in').at(-1);
+    const minted = Buffer.from(subscribe?.frame.data.subarray(1, 5) ?? []).toString('hex');
+    expect(minted).not.toBe(old.pushTagHex);
+
+    // The old lease (temperature, an hour) makes its first push, every value
+    // having moved from the zeroed snapshot, under the minted tag.
+    await settle(65_000);
+    expect(events.of('telemetryPush').map(([p]) => p)).toMatchObject([{ contactKey: first.key, pushTagHex: minted }]);
+    // And a later subscribe keeps that tag.
+    const sub = await untilSettled(session.subscribeTelemetry(first.key, { minDeltas: TEMP_DELTA }));
+    expect(sub.pushTagHex).toBe(minted);
   });
 });
 
