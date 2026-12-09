@@ -904,6 +904,25 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     expect(t.synced).toEqual([]);
   });
 
+  it('a duplicated CONTACT frame cannot stand in for a dropped one', () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    const start = Buffer.alloc(5);
+    start[0] = 0x02;
+    start.writeUInt32LE(2, 1);
+    deliver(transport, start);
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice')); // duplicate; Kept's frame was lost
+    deliver(transport, endOfContacts(7));
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
   it('a fresh START after an orphan END still completes normally', () => {
     const { session, transport } = makeSession();
     const t = track(session);

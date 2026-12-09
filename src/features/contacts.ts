@@ -918,8 +918,11 @@ export const contactsFeature: Feature = {
       // landing mid-walk is indistinguishable from the real one except by this
       // count; it then ends the walk early, unpruned, and the real END (with
       // records streamed since) ends it again — also unpruned.
+      // Count distinct keys, not frames: a duplicated RESP_CONTACT must not
+      // stand in for a dropped one. Every key in `syncSeen` is one the radio
+      // proved it stores, so `declared` distinct keys account for the store.
       const declared = it.iterOpen ? it.iterDeclared : null;
-      const complete = declared !== null && it.iterCount >= declared;
+      const complete = declared !== null && new Set(it.syncSeen).size >= declared;
       it.iterOpen = false;
       it.iterDeclared = null;
       ctx.log.debug(`contacts iterator done: ${it.iterCount}/${it.iterTotal} most_recent_lastmod=${mostRecent}`);
