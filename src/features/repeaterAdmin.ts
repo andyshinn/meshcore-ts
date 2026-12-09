@@ -1007,7 +1007,6 @@ export async function repeaterSendCli(
   // Hoisted out of the executor (which runs synchronously) so the send path
   // below can settle the promise.
   let cleanup = (): void => {};
-  let settled = false;
   let answered = false;
   let failWait = (_err: Error): void => {};
   let onSendState: NonNullable<directMessages.CliSendMeta['onState']> = () => {};
@@ -1032,7 +1031,6 @@ export async function repeaterSendCli(
     // FIFO: a RESP_SENT may still be in flight and must find its entry, or the
     // next real DM's 'sent' event is mis-attributed to this command.
     cleanup = (): void => {
-      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (entry && pendingCli.get(prefix) === entry) pendingCli.delete(prefix);
@@ -1103,7 +1101,6 @@ export async function repeaterSendCli(
   directMessages.enqueueCliSend(ctx, syntheticId, {
     contactKey,
     onState: onSendState,
-    isSettled: () => settled,
     isAnswered: () => answered,
   });
   // Fire the write off and hand `wait` straight back, the same shape
