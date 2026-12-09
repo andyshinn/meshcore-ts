@@ -14,6 +14,23 @@ export function truncateUtf8(s: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
+/** The first character of `s` that a firmware ≥ 1.19 node refuses in DM or
+ *  CLI text, or undefined when there is none. The receiver runs
+ *  `isValidUtf8TextAndPadding` (src/helpers/UTF8Helpers.h) and drops the whole
+ *  message, unacknowledged, when the text holds a C0 control character other
+ *  than tab, LF or CR. A NUL is refused too: firmware reads it as the end of
+ *  the text, so the message is dropped when two or more bytes follow it and
+ *  arrives cut short otherwise. Everything else a JS string can hold encodes to UTF-8 that check
+ *  accepts: DEL and C1 controls are allowed, and Buffer encodes a lone
+ *  surrogate as U+FFFD, which is valid UTF-8 (the recipient sees U+FFFD). */
+export function disallowedTextChar(s: string): { index: number; codePoint: number } | undefined {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) return { index: i, codePoint: c };
+  }
+  return undefined;
+}
+
 /** Cursor-based reader for MeshCore companion frames. Replaces hardcoded
  *  absolute offsets (e.g. `frame.readUInt32LE(132)`) so variable-length frames
  *  decode without off-by-one risk. Ported from meshcore.js's BufferReader. */

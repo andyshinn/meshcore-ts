@@ -124,6 +124,12 @@ describe('contacts encoders', () => {
     expect(out.readUInt32LE(132)).toBe(5);
   });
 
+  it('encodeAddUpdateContact refuses an all-zero public key (an empty slot to firmware 1.19)', () => {
+    expect(() =>
+      encodeAddUpdateContact({ publicKeyHex: '00'.repeat(32), advType: 1, flags: 0, outPathHex: '', name: 'Zero' }),
+    ).toThrow(/all-zero public key/);
+  });
+
   it('encodeAddUpdateContact packs out_path_len from hop count + hashSize (2-byte mode)', () => {
     const out = encodeAddUpdateContact({
       publicKeyHex: pk,

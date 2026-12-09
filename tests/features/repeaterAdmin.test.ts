@@ -755,6 +755,18 @@ describe('repeaterAdmin: repeaterSendCli options — timeout + abort', () => {
     resetDmState(ctx, 'cleanup');
   });
 
+  it('rejects a command with a disallowed control character, writing nothing', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    await expect(repeaterSendCli(ctx, `c:${PK}`, 'set name a\u001bb')).rejects.toThrow(
+      /CLI command contains control character U\+001B at index 10/,
+    );
+    expect(writes).toHaveLength(0);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(false);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
   it('rejects immediately on an already-aborted signal, writing nothing', async () => {
     const { ctx, state, writes } = makeCtx();
     addContact(state);

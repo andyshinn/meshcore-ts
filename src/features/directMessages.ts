@@ -5,6 +5,7 @@ import { firstReceptionMeta, routingFromPathLen } from '../model/messageMeta';
 import { buildPath } from '../model/paths';
 import { ADMIN_SENT_TIMEOUT_MS } from '../model/timeouts';
 import type { CliSendPhase, Contact, Message, MessageMeta, MessagePath, MessageState } from '../model/types';
+import { disallowedTextChar } from '../protocol/buffer';
 import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
@@ -118,6 +119,18 @@ function dmTextTooLong(text: string, attempt?: number): string | undefined {
   const budget = dmTextBudget(attempt);
   const textBytes = Buffer.byteLength(text, 'utf8');
   return textBytes > budget ? `direct message text is ${textBytes} bytes, max ${budget}` : undefined;
+}
+
+/** Error text for DM or CLI text holding a character firmware ≥ 1.19 drops the
+ *  message for (see {@link disallowedTextChar}), or undefined when it is clean.
+ *  The recipient sends no ACK, so without this check the send would just time
+ *  out. Refused whatever the recipient's firmware, since the companion cannot
+ *  tell which version the far end runs. */
+export function textHasDisallowedChar(text: string, what: string): string | undefined {
+  const bad = disallowedTextChar(text);
+  if (!bad) return undefined;
+  const cp = `U+${bad.codePoint.toString(16).toUpperCase().padStart(4, '0')}`;
+  return `${what} contains control character ${cp} at index ${bad.index}; only tab, LF and CR are allowed (firmware 1.19+ drops the message unacknowledged)`;
 }
 
 // CMD_SEND_TXT_MSG payload (firmware: companion_radio/MyMesh.cpp):
@@ -364,7 +377,8 @@ export function dequeueDmSend(ctx: FeatureContext, id: string): void {
  *  message state machine continues asynchronously: RESP_SENT flips 'sending'
  *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
  *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes (2 fewer when `attempt` > 3) is
- *  refused (`ok: false`) before anything is written. */
+ *  refused (`ok: false`) before anything is written, as is text holding a
+ *  control character other than tab / LF / CR (see textHasDisallowedChar). */
 export async function sendDmText(
   ctx: FeatureContext,
   contactKey: string,
@@ -380,8 +394,8 @@ export async function sendDmText(
   // The firmware discards a frame over MAX_FRAME_SIZE without answering, so
   // the send would sit in 'sending' until the ACK wait gave up; a body that
   // fits the frame but not MAX_TEXT_LEN gets RESP_ERR (TABLE_FULL) instead.
-  const tooLong = dmTextTooLong(text, opts.attempt);
-  if (tooLong) return { ok: false, error: tooLong };
+  const invalid = textHasDisallowedChar(text, 'direct message text') ?? dmTextTooLong(text, opts.attempt);
+  if (invalid) return { ok: false, error: invalid };
 
   const frame = encodeSendDmText({
     destPublicKeyHex: contact.publicKeyHex,
@@ -421,12 +435,13 @@ export async function sendDmTextWithRetry(
     return { ok: false, error: `contact ${contactKey} has no full 32B public key` };
   }
   // Checked here too so an oversize text fails once, immediately, instead of
-  // burning every attempt (and a path reset) on a send that can't go out.
+  // burning every attempt (and a path reset) on a send that can't go out;
+  // likewise text a 1.19+ recipient would drop for a control character.
   // A 159–160-byte text still fits attempts 0–3; sendDmText refuses it for
   // attempt 4 (the fifth, made only when the contact had a path), which then
   // ends the retry without writing that attempt.
-  const tooLong = dmTextTooLong(text);
-  if (tooLong) return { ok: false, error: tooLong };
+  const invalid = textHasDisallowedChar(text, 'direct message text') ?? dmTextTooLong(text);
+  if (invalid) return { ok: false, error: invalid };
   const initialPathHex = initial.outPathHex ?? '';
   const initialManual = initial.pathManual === true;
   const hadPath = initialPathHex.length > 0;

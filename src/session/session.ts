@@ -1338,7 +1338,8 @@ export class MeshCoreSession {
    *  message state machine continues asynchronously: RESP_SENT flips 'sending'
    *  → 'sent', PUSH_SEND_CONFIRMED flips 'sent' → 'ack'. Text over
    *  `Features.MAX_DM_TEXT_BYTES` UTF-8 bytes (2 fewer when `opts.attempt` > 3)
-   *  is refused before writing. */
+   *  is refused before writing, as is text holding a control character other
+   *  than tab / LF / CR, which firmware 1.19+ recipients drop unacknowledged. */
   async sendDmText(
     contactKey: string,
     text: string,
@@ -1349,7 +1350,8 @@ export class MeshCoreSession {
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
-   *  behavior. Oversize text is refused up front, as for sendDmText. */
+   *  behavior. Oversize text, or text with a disallowed control character, is
+   *  refused up front, as for sendDmText. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
     return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
   }
@@ -2314,7 +2316,9 @@ export class MeshCoreSession {
    *  (`reboot`, `poweroff`, `clkreboot`, `start ota`) — those resolve `''` as
    *  soon as the radio confirms the send. `timeoutMs` and `signal` bound the
    *  wait; the defaults are `Models.CLI_REPLY_TIMEOUT_MS` and
-   *  `Models.ADMIN_SENT_TIMEOUT_MS`. */
+   *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command holding a control character
+   *  other than tab / LF / CR rejects before anything is written: firmware
+   *  1.19+ drops it without replying. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);
   }

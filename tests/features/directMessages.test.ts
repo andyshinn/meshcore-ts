@@ -209,6 +209,21 @@ describe('directMessages: sendDmText (FIFO enqueue + write)', () => {
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
   });
 
+  it('refuses text with a control character firmware 1.19 drops, without writing or enqueuing', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state);
+    const r = await sendDmText(ctx, `c:${PK}`, 'ring\u0007', 'm1');
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/control character U\+0007 at index 4/);
+    expect(writes).toHaveLength(0);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+
+    // Tab, LF and CR pass the firmware check.
+    expect((await sendDmText(ctx, `c:${PK}`, 'a\tb\r\nc', 'm2')).ok).toBe(true);
+    expect(writes).toHaveLength(1);
+    resetDmState(ctx, 'cleanup');
+  });
+
   it('measures the budget in UTF-8 bytes, not characters', async () => {
     const { ctx, state, writes } = makeCtx();
     addContact(state);
@@ -247,6 +262,15 @@ describe('directMessages: sendDmTextWithRetry oversize text', () => {
     expect(r).toEqual({ ok: false, error: 'direct message text is 161 bytes, max 160' });
     expect(writes).toHaveLength(0);
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('fails immediately on a disallowed control character', async () => {
+    const { ctx, state, writes } = makeCtx();
+    addContact(state, { outPathHex: 'aabb' });
+    const r = await sendDmTextWithRetry(ctx, `c:${PK}`, 'nul\0inside', 'm1');
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/control character U\+0000 at index 3/);
+    expect(writes).toHaveLength(0);
   });
 
   it('skips the fifth attempt (attempt 4) for a 160-byte text rather than writing a frame the radio refuses', async () => {

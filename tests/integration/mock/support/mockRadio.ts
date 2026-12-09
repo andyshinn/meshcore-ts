@@ -12,7 +12,7 @@ export const START_TIME = Date.UTC(2026, 5, 1);
 
 /**
  * The mock's fixture `test` (`world`, `radio`, `transport`) with the suite's
- * defaults: the mock on Vitest fake timers (advancing fake time moves the
+ * defaults: firmware profile fw-1.19, the mock on Vitest fake timers (advancing fake time moves the
  * session and the simulated mesh together), a fixed start time, and a strict
  * world.
  *
@@ -27,6 +27,10 @@ export const START_TIME = Date.UTC(2026, 5, 1);
  * asserts `world.warnings` itself.
  */
 export const test = createMockRadioTest({
+  // Pinned rather than left to the mock's default so a mock-radio bump that
+  // moves its default firmware does not silently move this suite's baseline.
+  // fw-1.18 / fw-1.17 coverage lives in the suites that override it.
+  profile: 'fw-1.19',
   clock: 'vitest',
   fakeTimers: { ...DEFAULT_FAKE_TIMERS, now: START_TIME },
   world: { strict: true },

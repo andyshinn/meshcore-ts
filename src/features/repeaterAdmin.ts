@@ -969,6 +969,10 @@ export async function repeaterSendCli(
   if (signal?.aborted) throw signal.reason;
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
+  // Firmware 1.19+ drops a CLI command with a control character other than
+  // tab / LF / CR without replying, so it would only ever time out.
+  const invalid = directMessages.textHasDisallowedChar(command, 'CLI command');
+  if (invalid) throw new Error(invalid);
 
   const expectReply = opts.expectReply !== false;
   const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);

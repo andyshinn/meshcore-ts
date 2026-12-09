@@ -73,6 +73,12 @@ export function encodeGetContacts(since?: number): Buffer {
 // is all-present or all-absent (issue #427 in zjs81/meshcore-open).
 export function encodeAddUpdateContact(input: UpdateContactInput): Buffer {
   const pubkey = parsePublicKey(input.publicKeyHex, 'update contact');
+  // Firmware 1.19 treats an all-zero key as an empty slot (ContactInfo::
+  // isEmptySlot) and skips it in every lookup, so such a record could be
+  // stored but never messaged, found or removed again.
+  if (pubkey.every((b) => b === 0)) {
+    throw new Error('update contact: an all-zero public key marks an empty contact slot');
+  }
   const path = input.flood ? Buffer.alloc(0) : Buffer.from(input.outPathHex, 'hex');
   if (path.length > 64) {
     throw new Error(`out_path is ${path.length}B, max 64`);
