@@ -313,8 +313,10 @@ async function subscribeNow(
     // The node holds no subscription under a tag minted just now when it
     // refused it, or the radio refused to send (RESP_ERR), so don't keep
     // routing it. (A timeout keeps the route: the node may have accepted
-    // and only the reply was lost.)
-    const definitive = err instanceof TelemetrySubscribeRefusedError || radioRefusedSend(err, opts.signal);
+    // and only the reply was lost. So does an abort, whatever its reason:
+    // the caller's reason may be either of these error types.)
+    const definitive =
+      !opts.signal?.aborted && (err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError);
     if (definitive && existingTag === undefined && rt.generation === generation) {
       dropRouting(ctx, contactKey);
     }

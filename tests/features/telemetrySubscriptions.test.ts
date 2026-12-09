@@ -730,7 +730,10 @@ describe('push tags in other replies', () => {
     );
   });
 
-  it('an abort after the request went out keeps the lease bound, whatever the abort reason', async () => {
+  it.each([
+    ['ProtocolError', () => new ProtocolError(ERR_CODE.BAD_STATE, 'caller gave up')],
+    ['TelemetrySubscribeRefusedError', () => new TelemetrySubscribeRefusedError(KEY)],
+  ])('an abort after the request went out keeps the route and lease bound, even with a %s reason', async (_name, reason) => {
     vi.useFakeTimers();
     const { ctx } = setup();
     const ac = new AbortController();
@@ -738,9 +741,10 @@ describe('push tags in other replies', () => {
       (e: unknown) => e,
     );
     sentOnly(ctx);
-    ac.abort(new ProtocolError(ERR_CODE.BAD_STATE, 'caller gave up'));
-    expect(await p).toBeInstanceOf(ProtocolError);
     const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    ac.abort(reason());
+    expect(await p).toBe(ac.signal.reason);
+    expect(ctx.rt.telemetrySubs.contactByTag.get(tagHex)).toBe(KEY);
     resetTelemetrySubscriptions(ctx, 'link lost');
     expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(Date.now() + 3_600_000);
   });
