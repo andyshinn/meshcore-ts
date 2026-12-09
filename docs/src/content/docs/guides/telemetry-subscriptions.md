@@ -13,6 +13,8 @@ push. The subscription lasts until it expires or you unsubscribe.
 
 You need a login on the node with the read-only role or better (admin,
 read-write, or the 1.19 read-only password). A guest login is not enough.
+The login's role is in `session.admin.getSession(key)?.role`; anything but
+`'guest'` may subscribe.
 
 ```ts
 import { Protocol } from '@andyshinn/meshcore-ts';

@@ -87,8 +87,7 @@ describe.each(REACHES)('fw-1.19 repeater telemetry subscription, %s', (reach) =>
 describe('fw-1.19 repeater telemetry subscription, edge cases', () => {
   test('a read-only login may subscribe', async ({ world, radio, transport }) => {
     const { session, key } = await repeaterSession({ world, radio, transport }, { password: 'look' });
-    // AdminRole has no read-only value; the ACL role byte says PERM_ACL_READ_ONLY.
-    expect(session.admin.getSession(key)).toMatchObject({ aclPermissionsBits: 1 });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'readOnly', aclPermissionsBits: 1 });
     await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).resolves.toMatchObject({
       granted: true,
     });

@@ -11,7 +11,7 @@ import { placeNode, untilSettled } from './support/remoteAdmin';
 // - `ro.password` logs in with PERM_ACL_READ_ONLY (simple_repeater/MyMesh.cpp
 //   handleLoginReq, simple_sensor/SensorMesh.cpp handleLoginReq). The login
 //   reply's is_admin byte is 0 and its ACL byte is 0x01, which the session
-//   reports as `aclRole: 'readOnly'` (the coarse `role` stays `'guest'`).
+//   reports as `role: 'readOnly'`.
 // - Sensors also gain a guest password; guest telemetry is base-only and a
 //   read-only (shared password) login gets no location readings.
 // - CommonCLI: `get/set ro.password`, `get/set advert.loc`, and "must differ"
@@ -45,11 +45,7 @@ const field = (fields: Array<{ name: string; value: number | string }>, name: st
   fields.find((f) => f.name === name)?.value;
 
 describe('fw-1.19 repeater: read-only password', () => {
-  test('ro.password logs in read-only: aclRole readOnly, status works, ACL is refused', async ({
-    world,
-    radio,
-    transport,
-  }) => {
+  test('ro.password logs in read-only: role readOnly, status works, ACL is refused', async ({ world, radio, transport }) => {
     const hill = hilltop(world);
     placeNode(world, radio, hill, 'direct');
     radio.knows(hill);
@@ -61,11 +57,10 @@ describe('fw-1.19 repeater: read-only password', () => {
       isAdmin: false,
       permissions: 0,
       aclPermissions: PERM_ACL.READ_ONLY,
-      aclRole: 'readOnly',
+      role: 'readOnly',
     });
     expect(session.admin.getSession(key)).toMatchObject({
-      role: 'guest',
-      aclRole: 'readOnly',
+      role: 'readOnly',
       aclPermissionsBits: PERM_ACL.READ_ONLY,
     });
     // A shared-password login is never saved to the repeater's ACL file.
@@ -88,14 +83,14 @@ describe('fw-1.19 repeater: read-only password', () => {
     const { session } = await connect({ radio, transport });
     const key = keyOf(hill);
 
-    await expect(untilSettled(session.repeaterLogin(key, ''))).resolves.toMatchObject({ aclRole: 'guest' });
-    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest', aclRole: 'guest' });
+    await expect(untilSettled(session.repeaterLogin(key, ''))).resolves.toMatchObject({ role: 'guest' });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest' });
     await settle(1_000);
     await expect(untilSettled(session.repeaterLogin(key, ADMIN))).resolves.toMatchObject({
       isAdmin: true,
-      aclRole: 'admin',
+      role: 'admin',
     });
-    expect(session.admin.getSession(key)).toMatchObject({ role: 'admin', aclRole: 'admin' });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'admin' });
   });
 
   test('a saved admin entry keeps admin when it logs in with the ro password', async ({ world, radio, transport }) => {
@@ -110,7 +105,7 @@ describe('fw-1.19 repeater: read-only password', () => {
     // fw-1.19: "shared passwords don't change saved entries".
     await expect(untilSettled(session.repeaterLogin(key, VIEWER))).resolves.toMatchObject({
       isAdmin: true,
-      aclRole: 'admin',
+      role: 'admin',
     });
   });
 
@@ -207,9 +202,9 @@ describe('fw-1.18 repeater: no read-only password', () => {
 
     await expect(untilSettled(session.repeaterLogin(key, VIEWER))).rejects.toThrow(/timed out/);
     expect(session.admin.getSession(key)).toBeNull();
-    await expect(untilSettled(session.repeaterLogin(key, ''))).resolves.toMatchObject({ aclRole: 'guest' });
+    await expect(untilSettled(session.repeaterLogin(key, ''))).resolves.toMatchObject({ role: 'guest' });
     await settle(1_000);
-    await expect(untilSettled(session.repeaterLogin(key, ADMIN))).resolves.toMatchObject({ aclRole: 'admin' });
+    await expect(untilSettled(session.repeaterLogin(key, ADMIN))).resolves.toMatchObject({ role: 'admin' });
     await settle(1_000);
 
     const cli = (cmd: string) => untilSettled(session.repeaterSendCli(key, cmd));
@@ -236,21 +231,21 @@ describe('fw-1.19 sensor: shared passwords and role-limited telemetry', () => {
 
   test('admin sees every reading', async ({ world, radio, transport }) => {
     const { login, names } = await telemetryOf({ world, radio, transport }, ADMIN);
-    expect(login).toMatchObject({ isAdmin: true, aclRole: 'admin' });
+    expect(login).toMatchObject({ isAdmin: true, role: 'admin' });
     expect(names).toEqual(['Voltage', 'Temperature', 'GPS']);
   });
 
   test('ro.password logs in read-only and gets no location', async ({ world, radio, transport }) => {
     const { login, session, key, probe, names } = await telemetryOf({ world, radio, transport }, VIEWER);
-    expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.READ_ONLY, aclRole: 'readOnly' });
-    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest', aclRole: 'readOnly' });
+    expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.READ_ONLY, role: 'readOnly' });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'readOnly' });
     expect(probe.clients.map((c) => c.sharedLogin)).toEqual([true]);
     expect(names).toEqual(['Voltage', 'Temperature']);
   });
 
   test('guest.password logs in as guest and gets base telemetry only', async ({ world, radio, transport }) => {
     const { login, names } = await telemetryOf({ world, radio, transport }, 'guest');
-    expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.GUEST, aclRole: 'guest' });
+    expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.GUEST, role: 'guest' });
     expect(names).toEqual(['Voltage']);
   });
 });
@@ -267,6 +262,6 @@ describe('fw-1.18 sensor: admin password only', () => {
 
     await expect(untilSettled(session.repeaterLogin(key, VIEWER))).rejects.toThrow(/timed out/);
     await expect(untilSettled(session.repeaterLogin(key, 'guest'))).rejects.toThrow(/timed out/);
-    await expect(untilSettled(session.repeaterLogin(key, ADMIN))).resolves.toMatchObject({ aclRole: 'admin' });
+    await expect(untilSettled(session.repeaterLogin(key, ADMIN))).resolves.toMatchObject({ role: 'admin' });
   });
 });

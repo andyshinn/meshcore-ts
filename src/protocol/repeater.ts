@@ -18,11 +18,10 @@ export interface LoginSuccess {
   isAdmin: boolean;
   /** The role this login was granted. Decoded from the ACL permissions byte
    *  (`aclPermissions`, low 2 bits) on the 14-byte form, so a firmware ≥ 1.19
-   *  read-only password login (PERM_ACL_READ_ONLY) reads `'readOnly'` rather
-   *  than being lumped in with guests. `'admin'` whenever `isAdmin` is true.
-   *  The legacy 8-byte form only says admin or not, so it reads `'admin'` or
-   *  `'guest'`. */
-  aclRole: AclRole;
+   *  read-only password login (PERM_ACL_READ_ONLY) reads `'readOnly'`.
+   *  `'admin'` whenever `isAdmin` is true. The legacy 8-byte form only says
+   *  admin or not, so it reads `'admin'` or `'guest'`. */
+  role: AclRole;
 }
 
 export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
@@ -43,7 +42,7 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
       aclPermissions: frame[12],
       firmwareVerLevel: frame[13],
       isAdmin,
-      aclRole: isAdmin ? 'admin' : decodeAclRole(frame[12]),
+      role: isAdmin ? 'admin' : decodeAclRole(frame[12]),
     };
   }
   return {
@@ -53,7 +52,7 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
     aclPermissions: null,
     firmwareVerLevel: null,
     isAdmin: permissions !== 0,
-    aclRole: permissions !== 0 ? 'admin' : 'guest',
+    role: permissions !== 0 ? 'admin' : 'guest',
   };
 }
 

@@ -139,7 +139,7 @@ describe('sensor admin, permissions and failure paths', () => {
 
     const login = await untilSettled(session.repeaterLogin(key, ''));
     expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.READ_ONLY });
-    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest', aclRole: 'readOnly' });
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'readOnly' });
     await settle(1_000);
 
     const series = await untilSettled(session.repeaterRequestAvgMinMax(key, { startSecsAgo: 600, endSecsAgo: 0 }));
