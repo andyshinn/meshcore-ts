@@ -290,8 +290,26 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   START was lost, and the END ends it unpruned, as before.
   ([#107](https://github.com/andyshinn/meshcore-ts/issues/107))
 
+- **Commands sent from `stop()`'s teardown listeners are refused.**
+  `session.stop()` emitted its teardown events (`telemetrySubscriptionEnded`,
+  `syncProgress`, ...) while the session still accepted commands, so one sent
+  from a listener, a re-subscribe say, raced the rest of the shutdown onto the
+  wire. The session now counts as stopped before the first of those events,
+  and every command is refused while it is stopped, including those that had
+  no check of their own (`setChannel`, `sendStatusReq`, the feature getters,
+  ...): they reject with `session not started`, or return their usual failure
+  value. A getter queued behind the handshake before a `stop()` no longer runs
+  after a following `start()`. A `start()` from a teardown listener is ignored
+  with a warning, and a nested `stop()` returns at once. A refused
+  `repeaterGetLocalStats` no longer leaves an unhandled rejection behind.
+  ([#99](https://github.com/andyshinn/meshcore-ts/issues/99))
+
 ### For consumers
 
+- **Call `start()` before sending commands.** A session that was never
+  started now refuses every command, even when its transport is already
+  connected; some commands used to go out regardless. Commands sent from a
+  listener during `stop()` are refused too.
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
   means the radio can't drive GPS. Detection happens at boot only, so a module
   attached later reads `false` until the radio reboots.
