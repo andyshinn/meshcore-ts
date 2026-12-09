@@ -1,4 +1,4 @@
-import { OUT_PATH_UNKNOWN, PERM_ACL, toHex } from '@andyshinn/meshcore-mock-radio';
+import { OUT_PATH_UNKNOWN, PERM_ACL, type RepeaterStatsSeed, toHex } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
@@ -229,5 +229,61 @@ describe('fw-1.18 ACK return-path retry', () => {
       ['m1', 'sent'],
       ['m1', 'ack'],
     ]);
+  });
+});
+
+/**
+ * Log in to a repeater whose GET_STATUS counters start from `stats`, request
+ * its status and return a reader for the decoded fields.
+ */
+async function seededStatus(
+  { world, radio, transport }: Pick<MockRadioFixtures, 'world' | 'radio' | 'transport'>,
+  stats: RepeaterStatsSeed,
+) {
+  const hill = world.repeater({ name: 'Hilltop', password: 'hunter2', stats });
+  world.link(radio, hill, { snr: 9.5, rssi: -72 });
+  radio.knows(hill);
+  const { session, events } = await connect({ radio, transport });
+  const key = keyOf(hill);
+  await untilSettled(session.repeaterLogin(key, 'hunter2'));
+  await settle(1_000);
+
+  expect(await session.sendStatusReq(key)).toEqual({ ok: true });
+  await advanceUntil(() => events.of('repeaterStatus').length > 0, { what: 'the status reply' });
+  const [[snap]] = events.of('repeaterStatus');
+  return (name: string) => snap.fields.find((f) => f.name === name)?.value;
+}
+
+// The u32 table dup counts go into the u16 RepeaterStats fields.
+const DUPS = { directDups: 70_000, floodDups: 70_000 };
+/** Bit 8 of err_events (upstream src/Dispatcher.h:113). */
+const ERR_EVENT_DIAG1 = 0x100;
+
+describe('fw-1.19 status counters', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  // simple_repeater/MyMesh.cpp:313-314: the dup counters saturate at 0xFFFF.
+  test('dup counters past 65535 read 65535', async ({ world, radio, transport }) => {
+    const field = await seededStatus({ world, radio, transport }, DUPS);
+    expect(field('Direct dups')).toBe(65535);
+    expect(field('Flood dups')).toBe(65535);
+  });
+
+  // simple_repeater/MyMesh.cpp:837-839: a dropped non-UTF-8 text sets
+  // ERR_EVENT_DIAG1, reported as `Error events` with the other err_events bits.
+  test('ERR_EVENT_DIAG1 comes through as bit 8 of Error events', async ({ world, radio, transport }) => {
+    const field = await seededStatus({ world, radio, transport }, { errFlags: ERR_EVENT_DIAG1 });
+    expect(field('Error events')).toBe(ERR_EVENT_DIAG1);
+  });
+});
+
+describe('fw-1.18 status counters', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
+
+  // fw-1.18 truncated the u32 counts to u16, so they wrap: 70 000 reads 4464.
+  test('dup counters past 65535 wrap', async ({ world, radio, transport }) => {
+    const field = await seededStatus({ world, radio, transport }, DUPS);
+    expect(field('Direct dups')).toBe(70_000 - 65_536);
+    expect(field('Flood dups')).toBe(70_000 - 65_536);
   });
 });

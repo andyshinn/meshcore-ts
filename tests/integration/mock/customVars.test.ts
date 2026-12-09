@@ -107,11 +107,7 @@ describe('a radio with GPS (EnvironmentSensorManager)', () => {
     expect(radio.frames.filter((f) => f.seq > seen)).toEqual([]);
   });
 
-  gpsTest('setGpsConfig toggles GPS and sets a clamped interval, read back after a reconnect', async ({
-    radio,
-    transport,
-    gps,
-  }) => {
+  gpsTest('setGpsConfig toggles GPS and sets a clamped interval; GPS reads back', async ({ radio, transport, gps }) => {
     const { session, events } = await connect({ radio, transport });
     events.clear();
 

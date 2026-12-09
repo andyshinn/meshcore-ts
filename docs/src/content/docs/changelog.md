@@ -91,9 +91,10 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   write a 162-byte reply, but the companion cuts the text of
   `CONTACT_MSG_RECV_V3` to 160 bytes, so the session never sees more.
 - **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
-  `Flood dups` as 65535 once they pass it, instead of wrapping to 0. Bit 8 of
-  `Error events` (`ERR_EVENT_DIAG1`) means it dropped an inbound text that
-  failed its UTF-8 check.
+  `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
+  count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
+  `Error events` (`ERR_EVENT_DIAG1`) means a v1.19 repeater dropped an inbound
+  text that failed its UTF-8 check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
   again if you still want pushes.
