@@ -215,6 +215,40 @@ describe('stop() tears the connection down', () => {
     }
   });
 
+  // #99: the teardown's events used to fire while the session still took
+  // commands, so one sent from a listener raced the rest of the shutdown.
+  it('refuses commands sent from a listener on its teardown events', async () => {
+    const transport = new Transports.Loopback();
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    transport.setState('connected');
+    await Promise.resolve();
+    const sentBefore = transport.sent.length;
+    const fromListener: Promise<boolean>[] = [];
+    session.events.on('syncProgress', () => {
+      fromListener.push(session.setAdvertName('node-1'));
+      // setChannel has no isCommandable() check of its own.
+      fromListener.push(session.setChannel(1, 'ops', '00'.repeat(16)));
+    });
+
+    session.stop();
+
+    expect(fromListener.length).toBeGreaterThan(0);
+    expect(await Promise.all(fromListener)).toEqual(fromListener.map(() => false));
+    expect(transport.sent.length).toBe(sentBefore);
+  });
+
+  it('refuses commands without an isCommandable() check of their own after stop()', async () => {
+    const { session, transport } = startAlreadyConnected();
+    await Promise.resolve();
+    const sentBefore = transport.sent.length;
+    session.stop();
+
+    expect(await session.setChannel(1, 'ops', '00'.repeat(16))).toBe(false);
+    await expect(session.getAllowedRepeatFreq()).rejects.toThrow(/session not started/);
+    expect(transport.sent.length).toBe(sentBefore);
+  });
+
   it('does not tear down a session that was never connected', () => {
     const transport = new Transports.Loopback();
     const session = new MeshCoreSession({ transport });

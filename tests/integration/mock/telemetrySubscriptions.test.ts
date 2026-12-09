@@ -252,6 +252,32 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
     ]);
     expect(session.getTelemetrySubscriptions()).toEqual([]);
   });
+
+  // #99: stop() fired its teardown events while the session still took
+  // commands, so a listener re-subscribing from one raced the rest of the
+  // shutdown onto the wire.
+  test('stop() refuses commands sent from its teardown listeners', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport });
+    await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    const framesBefore = radio.frameLog.ofType('SEND_BINARY_REQ', 'in').length;
+    const fromListener: Promise<unknown>[] = [];
+    session.events.on('telemetrySubscriptionEnded', () => {
+      fromListener.push(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+      // A command with no isCommandable() check of its own.
+      fromListener.push(session.sendStatusReq(key));
+    });
+
+    session.stop();
+
+    expect(fromListener).toHaveLength(2);
+    const [resub, status] = await Promise.allSettled(fromListener);
+    expect(resub).toMatchObject({ status: 'rejected' });
+    expect(status).toMatchObject({ status: 'fulfilled', value: { ok: false } });
+    await settle(1_000);
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(framesBefore);
+    expect(radio).not.toHaveReceivedCommand('SEND_STATUS_REQ');
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
 });
 
 describe('repeater telemetry subscription (fw-1.18)', () => {

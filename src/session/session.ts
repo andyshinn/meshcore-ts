@@ -123,6 +123,10 @@ const LIVENESS_POLL_MS = 60_000;
 // Floor for watchRadioSettings(): shorter requested intervals are raised to it.
 const MIN_SETTINGS_POLL_MS = 10_000;
 
+/** What a command issued on a session that is not started (never started, or
+ *  stopped, including from a listener during stop()'s teardown) rejects with. */
+const SESSION_NOT_STARTED = 'session not started';
+
 // Default wait for a typed RESP_* reply to a feature ctx.request({ expect }).
 const REQUEST_TIMEOUT_MS = 5_000;
 
@@ -418,6 +422,13 @@ export class MeshCoreSession {
   }
 
   stop(): void {
+    // Stopped first, before any teardown below emits an event: a listener
+    // that issues a command from one of those events (re-subscribing from
+    // `telemetrySubscriptionEnded`, say) must be refused, not race the rest
+    // of the shutdown. Every write goes through writeFrame(), which refuses
+    // once `started` is false, so this covers commands that skip
+    // isCommandable() too.
+    this.started = false;
     resetContactsIter(this.ctx);
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
@@ -433,7 +444,6 @@ export class MeshCoreSession {
     this.rt.meshObs.clear();
     this.rt.dmObs.clear();
     this.stopLivenessPoll();
-    this.started = false;
     // Tear the live connection down before forgetting the edge. Clearing
     // `connected` alone would leave the session holding everything the connect
     // branch set up — in-flight acks and typed awaiters, sync progress, the
@@ -486,7 +496,12 @@ export class MeshCoreSession {
     return () => gen === this.connectionGen && this.isCommandable();
   }
 
+  /** The one path every command frame takes to the radio. Refuses while the
+   *  session is not started, so a command issued from an event a stop()
+   *  teardown emits (or any time after stop()) never reaches the transport,
+   *  including from methods that skip isCommandable(). */
   private async writeFrame(frame: Buffer): Promise<void> {
+    if (!this.started) throw new Error(SESSION_NOT_STARTED);
     await this.transport.send(frame);
   }
 
