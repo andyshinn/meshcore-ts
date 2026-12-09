@@ -304,29 +304,65 @@ describe('stop() tears the connection down', () => {
     expect(transport.sent.length).toBe(sentBefore);
   });
 
-  it('refuses a restart from a teardown listener', () => {
+  it('ignores a restart from a teardown listener, and still fails in-flight awaiters', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      transport.setState('connected');
+      const pending = session.setAdvertName('node-1');
+      await vi.advanceTimersByTimeAsync(0);
+      const sentBefore = transport.sent.length;
+      let armed = true;
+      const fromListener: Promise<unknown>[] = [];
+      session.events.on('syncProgress', () => {
+        if (!armed) return;
+        armed = false;
+        // A nested stop() too: it must not end the outer stop()'s teardown
+        // early and let the start() after it through.
+        session.stop();
+        session.start();
+        fromListener.push(session.reboot());
+      });
+
+      expect(() => session.stop()).not.toThrow();
+
+      // The ack never arrives: the teardown failed it.
+      transport.receiveHex(RESP_OK);
+      expect(await pending).toBe(false);
+      expect(await Promise.all(fromListener)).toEqual([{ ok: false, error: 'no radio attached' }]);
+      expect(transport.sent.length).toBe(sentBefore);
+      // The stop completed: a later start() works as usual.
+      session.start();
+      void session.setAdvertName('node-2');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(opcodes(transport)).toContain(CMD_SET_ADVERT_NAME);
+      session.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a locked getter queued across a repeated start()', async () => {
     const transport = new Transports.Loopback();
     const session = new MeshCoreSession({ transport });
-    session.start();
-    transport.setState('connected');
-    let thrown: unknown;
-    let armed = true;
-    session.events.on('syncProgress', () => {
-      if (!armed) return;
-      try {
-        session.start();
-      } catch (e) {
-        thrown = e;
-      }
-    });
+    vi.useFakeTimers();
+    try {
+      session.start();
+      onTestFinished(() => session.stop());
+      const queued = session.getChannel(1).catch((e: unknown) => e);
+      session.start();
 
-    session.stop();
-
-    expect(thrown).toBeInstanceOf(Error);
-    // And the stop completed: a fresh start() afterwards still works.
-    armed = false;
-    expect(() => session.start()).not.toThrow();
-    session.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      // Ran (wrote its GET_CHANNEL) rather than being refused as stale; with
+      // nothing answering it then times out.
+      expect(opcodes(transport)).toContain(0x1f);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(String(await queued)).not.toMatch(/session not started/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not run a locked getter queued before stop() on a later start()', async () => {

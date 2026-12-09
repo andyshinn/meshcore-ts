@@ -358,9 +358,16 @@ export class MeshCoreSession {
     // A listener on one of stop()'s teardown events restarting the session
     // would reopen command admission mid-teardown, the very race stop()
     // closes, and the rest of the teardown would then run on the new start.
-    if (this.stopping) throw new Error('start() called from within stop()');
+    // Ignored rather than thrown: a throw would unwind through the event
+    // emit and abort stop() before it fails the in-flight awaiters.
+    if (this.stopping) {
+      this.log.warn('start() called from within stop() ignored');
+      return;
+    }
+    // Only a stopped -> started transition opens a new generation; a repeated
+    // start() must not strand work queued under the current one.
+    if (!this.started) this.startGen += 1;
     this.started = true;
-    this.startGen += 1;
     this.transport.onData((chunk) => this.ingest(chunk));
     this.transport.onStateChange((s) => this.onTransportState(s));
     // The repeaterAdmin feature owns the admin awaiter queues and registers the
@@ -439,6 +446,10 @@ export class MeshCoreSession {
     // of the shutdown. Every write goes through writeFrame(), which refuses
     // once `started` is false, so this covers commands that skip
     // isCommandable() too.
+    // A stop() from a listener on one of this stop()'s own teardown events:
+    // the outer call is already tearing down, and clearing `stopping` on the
+    // way out here would let a following start() through mid-teardown.
+    if (this.stopping) return;
     this.started = false;
     this.stopping = true;
     try {
