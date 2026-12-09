@@ -1,4 +1,4 @@
-import type { MockRadio } from '@andyshinn/meshcore-mock-radio';
+import { type GpsSensorSettings, gpsSensorSettings, type MockRadio } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
 import { ReconnectableTransport } from './support/reconnectable';
@@ -8,7 +8,17 @@ import { ReconnectableTransport } from './support/reconnectable';
 // never pushes. Off unless subscribed; one shared timer at the shortest
 // subscribed interval (floor 10 s, default 60 s).
 
-const GPS_RADIO = { customVars: { gps: '0', gps_interval: '900' } };
+/** A board with GPS on, fresh for each test (the hook is stateful). */
+const gpsTest = test.extend<{ gps: GpsSensorSettings }>({
+  gps: [
+    async ({ radio }, use) => {
+      const gps = gpsSensorSettings({ active: true, intervalSec: 900 });
+      radio.sensors = gps;
+      await use(gps);
+    },
+    { auto: true },
+  ],
+});
 
 /** Fake-clock times (ms after `since`, exclusive) of the GET_CUSTOM_VARS polls the radio saw. */
 function pollTimes(radio: MockRadio, since: number): number[] {
@@ -19,32 +29,33 @@ function pollTimes(radio: MockRadio, since: number): number[] {
 }
 
 describe('on a radio with GPS settings', () => {
-  test.override({ mockRadioOptions: { radio: GPS_RADIO } });
-
-  test('nothing is polled without a subscriber', async ({ radio, transport }) => {
+  gpsTest('nothing is polled without a subscriber', async ({ radio, transport }) => {
     await connect({ radio, transport });
     await settle(300_000);
     expect(radio).not.toHaveReceivedCommand('GET_CUSTOM_VARS');
   });
 
-  test('polls on the interval and reports a change made on the device', async ({ radio, transport }) => {
+  gpsTest('polls on the interval and reports a change made on the device', async ({ radio, transport, gps }) => {
     const { session, events } = await connect({ radio, transport });
+    // The radio never reports the write-only gps_interval, so the session
+    // keeps the interval it holds.
+    const { intervalSec } = session.state.getGpsConfig();
     events.clear();
     const t0 = Date.now();
     const stop = session.watchRadioSettings({ intervalMs: 15_000 });
 
     await settle(30_000);
     expect(pollTimes(radio, t0)).toEqual([15_000, 30_000]);
-    expect(events.of('customVars')).toEqual([[{ gps: '0', gps_interval: '900' }], [{ gps: '0', gps_interval: '900' }]]);
+    expect(events.of('customVars')).toEqual([[{ gps: '1' }], [{ gps: '1' }]]);
     // gpsConfig fires when the reading differs from what the session holds,
     // and stays quiet while it does not.
-    expect(events.of('gpsConfig')).toEqual([[{ enabled: false, intervalSec: 900 }]]);
+    expect(events.of('gpsConfig')).toEqual([[{ enabled: true, intervalSec }]]);
 
-    // Someone turns GPS on at the radio.
-    radio.state.customVars.set('gps', '1');
+    // Someone turns GPS off at the radio.
+    gps.active = false;
     await settle(15_000);
-    expect(events.of('gpsConfig').at(-1)).toEqual([{ enabled: true, intervalSec: 900 }]);
-    expect(session.state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 900 });
+    expect(events.of('gpsConfig').at(-1)).toEqual([{ enabled: false, intervalSec }]);
+    expect(session.state.getGpsConfig()).toEqual({ enabled: false, intervalSec });
 
     stop();
     stop(); // a second call is a no-op
@@ -53,7 +64,7 @@ describe('on a radio with GPS settings', () => {
     expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(polls);
   });
 
-  test('defaults to 60 s and never polls faster than every 10 s', async ({ radio, transport }) => {
+  gpsTest('defaults to 60 s and never polls faster than every 10 s', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     const t0 = Date.now();
     const stopDefault = session.watchRadioSettings();
@@ -68,7 +79,7 @@ describe('on a radio with GPS settings', () => {
     stopFast();
   });
 
-  test('subscribers share one timer at the shortest interval', async ({ radio, transport }) => {
+  gpsTest('subscribers share one timer at the shortest interval', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     const t0 = Date.now();
     const stopSlow = session.watchRadioSettings({ intervalMs: 40_000 });
@@ -87,7 +98,7 @@ describe('on a radio with GPS settings', () => {
     expect(pollTimes(radio, t2)).toEqual([]);
   });
 
-  test('a poll whose reply is lost is skipped; the next tick polls again', async ({ radio, transport }) => {
+  gpsTest('a poll whose reply is lost is skipped; the next tick polls again', async ({ radio, transport }) => {
     const { session, events, logs } = await connect({ radio, transport });
     events.clear();
     session.watchRadioSettings({ intervalMs: 10_000 });
@@ -101,7 +112,7 @@ describe('on a radio with GPS settings', () => {
     expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
   });
 
-  test('stops while disconnected and resumes after a reconnect', async ({ radio }) => {
+  gpsTest('stops while disconnected and resumes after a reconnect', async ({ radio }) => {
     const transport = new ReconnectableTransport(radio);
     const { session } = await connect({ radio, transport });
     session.watchRadioSettings({ intervalMs: 10_000 });
