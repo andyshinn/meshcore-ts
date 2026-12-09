@@ -20,9 +20,10 @@ export function truncateUtf8(s: string, maxBytes: number): string {
  *  message, unacknowledged, when the text holds a C0 control character other
  *  than tab, LF or CR. A NUL is refused too: firmware reads it as the end of
  *  the text, so the message is dropped when two or more bytes follow it and
- *  arrives cut short otherwise. Everything else a JS string can hold encodes to UTF-8 that check
- *  accepts: DEL and C1 controls are allowed, and Buffer encodes a lone
- *  surrogate as U+FFFD, which is valid UTF-8 (the recipient sees U+FFFD). */
+ *  arrives cut short otherwise. Everything else a JS string can hold encodes
+ *  to UTF-8 that check accepts: DEL and C1 controls are allowed, and Buffer
+ *  encodes a lone surrogate as U+FFFD, which is valid UTF-8 (the recipient
+ *  sees U+FFFD). */
 export function disallowedTextChar(s: string): { index: number; codePoint: number } | undefined {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);

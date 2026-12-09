@@ -993,7 +993,9 @@ export async function subscribeTelemetry(
     // RESP_ERR: the radio refused to send it.
     const mayHaveReachedNode = !preAborted && !(err instanceof ProtocolError);
     telemetrySubscriptions.completeSubscribe(ctx, ticket, { failed: true, mayHaveReachedNode });
-    if (err instanceof Error && /timed out/.test(err.message)) {
+    // Only the node's reply wait (AdminSessionStore.awaitTag); a RESP_SENT
+    // timeout means the radio itself never confirmed the send.
+    if (err instanceof Error && /^admin request .* timed out/.test(err.message)) {
       throw new Error(
         `telemetry subscribe to ${contactKey}: no reply within ${timeoutMs}ms (repeaters before firmware 1.19 ` +
           'ignore SUBSCRIBE, and nodes ignore it without a read-only login or better)',

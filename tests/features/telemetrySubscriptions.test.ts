@@ -13,7 +13,7 @@ import {
   unsubscribeTelemetry,
 } from '../../src/features/repeaterAdmin';
 import { newPushTag, resetTelemetrySubscriptions } from '../../src/features/telemetrySubscriptions';
-import { ADMIN_REPLY_TIMEOUT_MS, TELEMETRY_PUSH_GRACE_MS } from '../../src/model/timeouts';
+import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS, TELEMETRY_PUSH_GRACE_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { PUSH } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
@@ -377,6 +377,16 @@ describe('subscribeTelemetry', () => {
     await assertion;
     expect(ctx.rt.telemSubs.byTag.has(pushTag)).toBe(false);
     expect(ctx.rt.telemSubs.byContact.size).toBe(0);
+  });
+
+  it('does not blame the node when the radio never confirms the send', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }); // no RESP_SENT
+    const assertion = expect(p).rejects.toThrow(/RESP_SENT timed out/);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    await assertion;
+    await expect(p).rejects.not.toThrow(/no reply within/);
   });
 
   it('drops the subscription after expiry plus the grace window', async () => {

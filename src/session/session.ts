@@ -1984,8 +1984,8 @@ export class MeshCoreSession {
    *  radio answers RESP_ERR). Each command goes out behind a fresh `XX|` tag
    *  the firmware reflects (random start per session, never reused while in
    *  flight, held back 5 minutes after a timeout), so only its own reply
-   *  answers it; a caller's own
-   *  prefix is swapped for the tag and restored on the reply.
+   *  answers it; a caller's own prefix is swapped for the tag and restored on
+   *  the reply.
    *  ProtocolTimeoutError when no reply arrives within `timeoutMs` (5 s). The
    *  typed helpers below reject CompanionCliError on an error reply. */
   async runCompanionCli(command: string, opts: { timeoutMs?: number } = {}): Promise<string> {
