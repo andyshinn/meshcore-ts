@@ -11,7 +11,9 @@
 // oldest command still waiting for an answer, so it owns the reply. A waiter
 // that times out stays queued as a tombstone for a while, on every one of
 // these queues, so its late answer is dropped instead of being taken as the
-// answer to the next command.
+// answer to the next command. One exception: the handshake's GET_CUSTOM_VARS
+// probe leaves no tombstone but holds its live slots for its timeout plus the
+// tombstone time instead (see the session's GPS_PROBE_GIVE_UP_MS).
 
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {

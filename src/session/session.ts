@@ -11,6 +11,7 @@ import * as contactInterop from '../features/contactInterop';
 import {
   abandonContactsIter,
   contactByKeyHeadSeq,
+  contactByKeyTakesErr,
   contactRecordFlags,
   contactsFeature,
   emitDiscovered,
@@ -49,7 +50,7 @@ import { encodeSetRadioParams, encodeSetRadioTxPower } from '../features/radioPa
 import * as rawData from '../features/rawData';
 import { FeatureRegistry } from '../features/registry';
 import * as repeaterAdmin from '../features/repeaterAdmin';
-import { nextReplySeq, oldestSeq } from '../features/replyOrder';
+import { markNextReplyMaybeTaken, nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
@@ -900,7 +901,8 @@ export class MeshCoreSession {
     const ackSeq = this.pendingAcks[0]?.seq;
     const adminSeq = repeaterAdmin.adminSentHeadSeq(this.ctx);
     const dmSeq = directMessages.dmSendHeadSeq(this.ctx);
-    const lookupSeq = contactByKeyHeadSeq(this.ctx);
+    // A lookup only takes the error its firmware handler can send.
+    const lookupSeq = contactByKeyTakesErr(errorCode) ? contactByKeyHeadSeq(this.ctx) : undefined;
     const oldest = oldestSeq(ackSeq, adminSeq, dmSeq, lookupSeq);
     if (oldest === undefined) {
       this.log.debug(`unclaimed RESP_ERR (${repeaterAdmin.describeErrCode(errorCode)})`);
@@ -909,7 +911,18 @@ export class MeshCoreSession {
     } else if (oldest === adminSeq) {
       repeaterAdmin.failOldestAdminSend(this.ctx, errorCode);
     } else if (oldest === lookupSeq) {
-      failPendingContactByKey(this.ctx);
+      if (failPendingContactByKey(this.ctx) === 'dropped') {
+        // A lookup tombstone dropped the error. If its own answer was lost,
+        // the error belonged to the next live waiter in write order, on any
+        // queue a RESP_ERR can answer, so that waiter leaves no tombstone of
+        // its own if it times out.
+        markNextReplyMaybeTaken(
+          this.pendingAcks,
+          this.rt.adminCorr.adminSentQueue,
+          this.rt.dm.dmSendQueue,
+          this.rt.contactsIter.pendingContactByKey,
+        );
+      }
     } else {
       // Carry the error byte so a CLI send can say why: the firmware answers a
       // CLI_DATA send NOT_FOUND when the repeater isn't in its contacts and

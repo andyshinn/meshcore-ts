@@ -261,10 +261,8 @@ describe('getContactByKey tombstones', () => {
 
     deliver(transport, contactFrame(PK_A, 'Alice')); // the late found-answer
     const { p: b } = await send('b');
-    deliver(transport, RESP_ERR_ILLEGAL_ARG); // B's own answer, not dropped
-    const rb = await b;
-    expect(rb.ok).toBe(false);
-    expect(rb.errorCode).toBe(0x06);
+    deliver(transport, NOT_FOUND); // B's own answer, not dropped
+    expect((await b).errorCode).toBe(0x02);
   });
 
   it('lets later commands get their own RESP_ERR once the tombstone of a lost reply expires', async () => {
@@ -272,8 +270,8 @@ describe('getContactByKey tombstones', () => {
     await vi.advanceTimersByTimeAsync(5_000); // A's answer never comes
 
     const { p: b } = await send('b');
-    deliver(transport, RESP_ERR_ILLEGAL_ARG);
-    expect((await b).errorCode).toBe(0x06);
+    deliver(transport, NOT_FOUND);
+    expect((await b).errorCode).toBe(0x02);
   });
 
   it('does not chain lookup tombstones when a lost reply makes the next lookup time out', async () => {
@@ -289,8 +287,8 @@ describe('getContactByKey tombstones', () => {
     // B's answer may have been the one A's tombstone took, so B leaves no
     // tombstone: C, sent straight away, gets its own answer.
     const { p: c } = await send('c');
-    deliver(transport, RESP_ERR_ILLEGAL_ARG);
-    expect((await c).errorCode).toBe(0x06);
+    deliver(transport, NOT_FOUND);
+    expect((await c).errorCode).toBe(0x02);
   });
 
   it('removes the tombstone of a lookup whose write fails after its timeout', async () => {
@@ -303,8 +301,8 @@ describe('getContactByKey tombstones', () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     const { p: b } = await send('b');
-    deliver(transport, RESP_ERR_ILLEGAL_ARG); // B's own answer, not dropped
-    expect((await b).errorCode).toBe(0x06);
+    deliver(transport, NOT_FOUND); // B's own answer, not dropped
+    expect((await b).errorCode).toBe(0x02);
   });
 
   it('removes lookup tombstones on disconnect', async () => {
@@ -313,7 +311,64 @@ describe('getContactByKey tombstones', () => {
     transport.setState('idle');
     transport.setState('connected');
     const { p: b } = await send('b');
-    deliver(transport, RESP_ERR_ILLEGAL_ARG);
-    expect((await b).errorCode).toBe(0x06);
+    deliver(transport, NOT_FOUND);
+    expect((await b).errorCode).toBe(0x02);
+  });
+
+  it('does not let a lookup tombstone take an error a lookup is never answered with', async () => {
+    await timedOutLookup(PK_A); // A's answer was lost
+
+    const { p: b } = await send('b');
+    deliver(transport, Buffer.from([0x01, 0x03])); // TABLE_FULL: B's, not A's
+    expect((await b).errorCode).toBe(0x03);
+  });
+
+  it('marks the next waiter in write order, on any queue, when a lookup tombstone drops an error', async () => {
+    await timedOutLookup(PK_A);
+
+    const { p: b } = await send('b');
+    const c = session.getContactByKey(PK_B);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND); // A's late answer
+    deliver(transport, RESP_OK); // B's
+    expect((await b).ok).toBe(true);
+    // C's answer is late: C times out and must leave a tombstone for it.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(c).resolves.toBeNull();
+
+    const { p: d, state: dState } = await send('d');
+    deliver(transport, NOT_FOUND); // C's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dState.settled).toBe(false);
+    deliver(transport, RESP_OK);
+    expect((await d).ok).toBe(true);
+  });
+
+  it("gives a same-key retry the record when the timed-out lookup's answer was lost", async () => {
+    await timedOutLookup(PK_A);
+
+    const retry = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // the retry's answer
+    expect((await retry)?.publicKeyHex).toBe(PK_A);
+
+    // The tombstone is gone too: the next command gets its own NOT_FOUND.
+    const { p: d } = await send('d');
+    deliver(transport, NOT_FOUND);
+    expect((await d).errorCode).toBe(0x02);
+  });
+
+  it("gives a same-key retry the record when the timed-out lookup's answer is late", async () => {
+    await timedOutLookup(PK_A);
+
+    const retry = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // the first lookup's late answer
+    expect((await retry)?.publicKeyHex).toBe(PK_A);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // the retry's own
+
+    const { p: d } = await send('d');
+    deliver(transport, NOT_FOUND);
+    expect((await d).errorCode).toBe(0x02);
   });
 });
