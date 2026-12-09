@@ -2312,7 +2312,9 @@ export class MeshCoreSession {
   /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). A fractional
    *  offset is read back: 1.18 keeps whole hours, so it rejects
    *  `Errors.CompanionCliError` there (the radio then holds the truncated
-   *  value). Fractional offsets need firmware 1.19+. */
+   *  value). Fractional offsets need firmware 1.19+, which stores a float32
+   *  and prints it to one decimal (two for odd quarter hours); the read-back
+   *  must match that print. The session's calls run one at a time. */
   async setCompanionTzOffset(hours: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setTzOffset(this.ctx, hours);

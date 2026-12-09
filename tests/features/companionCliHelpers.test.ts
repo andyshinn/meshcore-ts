@@ -77,6 +77,76 @@ describe('companionCli: tz.offset', () => {
   });
 });
 
+describe('companionCli: tz.offset read-back (float32, printed precision)', () => {
+  /** A 1.19 radio holding tz_offset as float32, answering `set` / `get` like
+   *  MyMesh.cpp:2258-2270, each reply after `delayMs` (so calls can overlap). */
+  function fw119Tz(delayMs = 0) {
+    const h = makeFeatureCtx();
+    h.ctx.rt.link.firmwareVerCode = 14;
+    let tz = 0;
+    const commands: string[] = [];
+    h.ctx.requestOrError = async (frame) => {
+      const sent = frame.subarray(1).toString('utf8');
+      const cmd = sent.slice(3);
+      commands.push(cmd);
+      let reply = 'Unknown command';
+      if (cmd.startsWith('set tz.offset ')) {
+        tz = Math.fround(Number(cmd.slice(14)));
+        reply = 'OK';
+      } else if (cmd === 'get tz.offset') {
+        reply = `> ${cli.formatTzOffset119(tz)}`;
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+      return Buffer.concat([Buffer.from([RESP.CLI_REPLY]), Buffer.from(sent.slice(0, 3) + reply, 'utf8')]);
+    };
+    return { ctx: h.ctx, commands };
+  }
+
+  it('prints like the firmware: %.2f for odd quarter hours, else %.1f, of the float32', () => {
+    expect(cli.formatTzOffset119(5.75)).toBe('5.75');
+    expect(cli.formatTzOffset119(-5.75)).toBe('-5.75');
+    expect(cli.formatTzOffset119(5.5)).toBe('5.5');
+    expect(cli.formatTzOffset119(5.125)).toBe('5.1');
+    expect(cli.formatTzOffset119(5.14999999)).toBe('5.2'); // float32 5.150000095…
+    expect(cli.formatTzOffset119(0.05)).toBe('0.1'); // float32 0.0500000007…
+  });
+
+  // Regression: the read-back was compared with the JS double to ±0.05, so a
+  // value whose float32 prints the other way (5.14999999 → "5.2") rejected
+  // as "keeps whole hours only" although the radio stored it.
+  it('accepts a value whose float32 prints rounded the other way', async () => {
+    const { ctx } = fw119Tz();
+    await expect(cli.setTzOffset(ctx, 5.14999999)).resolves.toBeUndefined();
+  });
+
+  // Regression: two overlapping writes (5.5, 5.75) let the second land before
+  // the first one's read-back, which then reported "whole hours only".
+  it('runs overlapping writes one at a time, each with its own read-back', async () => {
+    const { ctx, commands } = fw119Tz(5);
+    await expect(Promise.all([cli.setTzOffset(ctx, 5.5), cli.setTzOffset(ctx, 5.75)])).resolves.toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(commands).toEqual(['set tz.offset 5.5', 'get tz.offset', 'set tz.offset 5.75', 'get tz.offset']);
+  });
+
+  it('keeps going after a failed write', async () => {
+    const { ctx } = cliCtx({ 'set tz.offset 5.5': 'Error, must be from -12 to +14', 'set tz.offset 1': 'OK' });
+    const first = cli.setTzOffset(ctx, 5.5);
+    const second = cli.setTzOffset(ctx, 1);
+    await expect(first).rejects.toBeInstanceOf(Errors.CompanionCliError);
+    await expect(second).resolves.toBeUndefined();
+  });
+
+  it('reports a read-back changed by another writer, not "whole hours"', async () => {
+    const { ctx } = cliCtx({ 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 3.0' });
+    const err = await cli.setTzOffset(ctx, 5.5).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.CompanionCliError);
+    expect((err as Error).message).toMatch(/reads back 3.0, expected 5.5: another write/);
+    expect((err as Error).message).not.toMatch(/whole hours/);
+  });
+});
+
 describe('companionCli: ble.name', () => {
   it('gets, sets and resets', async () => {
     const { ctx, commands } = cliCtx({

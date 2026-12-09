@@ -316,9 +316,13 @@ means 12 to 13 minutes.
 Firmware 1.18 stores `tz.offset` as whole hours: `set tz.offset 5.5` answers
 `OK` but stores 5. `setCompanionTzOffset` reads a fractional value back and
 rejects `CompanionCliError` when the radio didn't keep it (the radio then
-holds the truncated value). 1.19 stores the exact value but prints it to one
-decimal, two for odd quarter hours like 5.75, so `getCompanionTzOffset()`
-reads 5.125 back as 5.1 and the read-back check compares at that precision.
+holds the truncated value). 1.19 stores the value as a 32-bit float and
+prints it to one decimal, two for odd quarter hours like 5.75, so
+`getCompanionTzOffset()` reads 5.125 back as 5.1, and 5.14999999 (5.15 as a
+float) as 5.2. The read-back must match the radio's print of the value you
+set; if it shows something else, another writer changed the offset in
+between, and the error says so. The session runs its own
+`setCompanionTzOffset` calls one at a time, each with its read-back.
 
 ## Repeater and sensor login roles
 
