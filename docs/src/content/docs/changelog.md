@@ -7,11 +7,14 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
-## Unreleased
+## 0.12.0
 
-_Companion and repeater firmware v1.19.0 support. 1.19 changes no companion
-frame layout; the session now handles the behaviour it changed, and is tested
-against v1.19.0 and v1.18.0. See **For consumers**._
+_Companion and repeater firmware v1.19.0 support, including telemetry
+subscriptions and the radio's own CLI. 1.19 changes no companion frame layout;
+the session now handles the behaviour it changed, and is tested against
+v1.19.0 and v1.18.0. This release also fixes late and stray replies landing on
+the wrong command, contact walks overlapping, and commands racing `stop()`.
+See **For consumers**._
 
 ### Added
 
@@ -345,6 +348,21 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   started now blocks every write to the radio, even when its transport is
   already connected; some commands used to write regardless. Writes from a
   listener during `stop()` are blocked too.
+- **`getContacts()` resolves when its walk ends, not after a fixed 10 s.**
+  A call made while another walk is running waits for it. If the link drops
+  while it is queued behind that walk, it rejects with `connection closed
+  before GET_CONTACTS was sent`. A call still waiting for the session's sync
+  lock is not covered by that: it can fail with a transport-specific error
+  when it later attempts the write. A walk already
+  sent when the link drops can resolve with a partial list.
+- **A reply-expecting `repeaterSendCli` rejects at once when the radio
+  refuses the send.** It used to wait out the 30 s reply timeout; it now
+  rejects immediately with a `ProtocolError` carrying the firmware's error
+  code (e.g. `NOT_FOUND`, `TABLE_FULL`). Handle that alongside the timeout.
+  See **Fixed**.
+- **`repeaterLogin` can wait up to 20 s before sending.** It does so only
+  while a telemetry subscribe or unsubscribe to the same node has an uncertain
+  tag; size login timeouts or spinners with that in mind.
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
   means the radio can't drive GPS. Detection happens at boot only, so a module
   attached later reads `false` until the radio reboots.
