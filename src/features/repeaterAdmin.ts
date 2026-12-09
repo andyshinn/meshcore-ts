@@ -1226,12 +1226,27 @@ export async function repeaterGetLocalStats(ctx: FeatureContext, subtype: keyof 
   const mine = corr.pendingLocalStats as AdminCorrRuntime['pendingLocalStats'];
   // Firmware without CMD_GET_STATS answers RESP_ERR UNSUPPORTED_CMD; the
   // reply slot takes it so it fails this call, not another command.
-  await ctx.writeExpectingReply(buildGetStats(STATS_TYPE[subtype]), RESP.STATS, (ack) => {
-    if (!mine || corr.pendingLocalStats !== mine) return;
-    clearTimeout(mine.timer);
-    corr.pendingLocalStats = null;
-    mine.reject(new ProtocolError(ack.errorCode, `GET_STATS rejected by radio: ${describeErrCode(ack.errorCode)}`));
-  });
+  // Nobody awaits `wait` until the write below succeeds, so a rejection that
+  // lands before then (a teardown failing this call, a newer GET_STATS
+  // superseding it) must not surface as unhandled. The caller still sees it.
+  wait.catch(() => {});
+  try {
+    await ctx.writeExpectingReply(buildGetStats(STATS_TYPE[subtype]), RESP.STATS, (ack) => {
+      if (!mine || corr.pendingLocalStats !== mine) return;
+      clearTimeout(mine.timer);
+      corr.pendingLocalStats = null;
+      mine.reject(new ProtocolError(ack.errorCode, `GET_STATS rejected by radio: ${describeErrCode(ack.errorCode)}`));
+    });
+  } catch (err) {
+    // Never sent: free this call's slot (not a newer one's) and its timer.
+    // TS narrows the slot to null from the supersede block above.
+    const current = corr.pendingLocalStats as AdminCorrRuntime['pendingLocalStats'];
+    if (mine && current === mine) {
+      clearTimeout(mine.timer);
+      corr.pendingLocalStats = null;
+    }
+    throw err;
+  }
   return wait;
 }
 

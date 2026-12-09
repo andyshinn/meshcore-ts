@@ -243,6 +243,12 @@ export class MeshCoreSession {
   private connectDeferred = false;
   /** True between start() and stop(). */
   private started = false;
+  /** True while stop() runs its teardown, whose events reach listeners
+   *  synchronously; start() is refused meanwhile (see stop()). */
+  private stopping = false;
+  /** Bumped by every start(), so work queued under one start() can tell it
+   *  has been overtaken by a stop() and a later start(). */
+  private startGen = 0;
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
    *  pending awaiter. A waiter that times out stays queued for a while as a
@@ -349,7 +355,12 @@ export class MeshCoreSession {
   }
 
   start(): void {
+    // A listener on one of stop()'s teardown events restarting the session
+    // would reopen command admission mid-teardown, the very race stop()
+    // closes, and the rest of the teardown would then run on the new start.
+    if (this.stopping) throw new Error('start() called from within stop()');
     this.started = true;
+    this.startGen += 1;
     this.transport.onData((chunk) => this.ingest(chunk));
     this.transport.onStateChange((s) => this.onTransportState(s));
     // The repeaterAdmin feature owns the admin awaiter queues and registers the
@@ -429,6 +440,15 @@ export class MeshCoreSession {
     // once `started` is false, so this covers commands that skip
     // isCommandable() too.
     this.started = false;
+    this.stopping = true;
+    try {
+      this.teardownForStop();
+    } finally {
+      this.stopping = false;
+    }
+  }
+
+  private teardownForStop(): void {
     resetContactsIter(this.ctx);
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
@@ -1287,8 +1307,17 @@ export class MeshCoreSession {
    *  handshake/getContacts/getChannels/getSelfInfo calls don't interleave. Errors propagate to the caller but never poison the
    *  lock for the next operation. */
   private withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+    // Refused up front on a stopped session (including from a listener on
+    // stop()'s teardown events): queued behind the lock, it could otherwise
+    // reach writeFrame() only after a later start() and write on that session.
+    if (!this.started) return Promise.reject(new Error(SESSION_NOT_STARTED));
+    // Likewise an operation queued before a stop() that is followed by a
+    // start() before the lock frees: it belongs to the stopped session.
+    const startGen = this.startGen;
+    const guarded = (): Promise<T> =>
+      this.started && startGen === this.startGen ? fn() : Promise.reject(new Error(SESSION_NOT_STARTED));
     this.syncOps++;
-    const run = this.syncLock.then(fn, fn);
+    const run = this.syncLock.then(guarded, guarded);
     this.syncLock = run.then(
       () => undefined,
       () => undefined,
