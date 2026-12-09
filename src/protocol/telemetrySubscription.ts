@@ -168,6 +168,14 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
   return out;
 }
 
+/** `floor(x)`, except that an `x` within a few ulps of a whole number (double
+ *  error from scaling a decimal that is an exact multiple of the step) is
+ *  that whole number. */
+function truncateScaled(x: number): number {
+  const n = Math.round(x);
+  return Math.abs(x - n) <= 8 * Number.EPSILON * Math.max(1, Math.abs(x)) ? n : Math.floor(x);
+}
+
 function writeScaled(
   buf: Buffer,
   at: number,
@@ -182,9 +190,11 @@ function writeScaled(
   // pushes on a strictly greater change (telemHasChanged, simple_repeater/
   // MyMesh.cpp:264), so truncation pushes exactly when a reading moves by
   // more than `value`; rounding up would swallow a one-step change (a SWITCH
-  // delta of 0.6 → 1, so 0 → 1 never pushes). The epsilon only absorbs
-  // double error (0.29 × 100 = 28.999999999999996).
-  const scaled = Math.floor(value * multiplier + 1e-6);
+  // delta of 0.6 → 1, so 0 → 1 never pushes). A product within a few ulps of
+  // a whole number is that number, which only absorbs double error on exact
+  // multiples (0.29 × 100 = 28.999999999999996 → 29); anything further below
+  // it is a real sub-step threshold and truncates (0.9999995 → 0).
+  const scaled = truncateScaled(value * multiplier);
   if (scaled >= 2 ** (size * 8 - (signed ? 1 : 0))) {
     throw new RangeError(`min delta ${value} for channel ${d.channel} type ${d.type} does not fit in ${size} bytes`);
   }
