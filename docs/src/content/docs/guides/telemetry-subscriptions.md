@@ -174,7 +174,9 @@ While a subscribe or renewal to the node is waiting for its reply, the
 session holds back `'expired'`. The node may have applied a renewal just
 before the old grant ran out, with its reply arriving just after. If the
 reply extends the subscription, nothing ends. If the request fails, the
-subscription ends then. The reply wait is bounded by `replyTimeoutMs`. An
+subscription ends then. The reply wait is bounded by `replyTimeoutMs` (a number of ms from 0 to
+2147483647; anything else, such as `NaN`, rejects with `RangeError` before
+the request is queued). An
 unsubscribe in flight, or a subscribe still queued behind one, doesn't hold
 back `'expired'`.
 
