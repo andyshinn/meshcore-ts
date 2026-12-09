@@ -35,9 +35,15 @@ rejects before writing anything when:
 No reply within `timeoutMs` (default 5 s) rejects `ProtocolTimeoutError`.
 
 The reply carries no request id, so the session sends every command behind a
-two-character tag (`00|get radio`), which the firmware copies onto its reply.
+two-character tag (`k7|get radio`), which the firmware copies onto its reply.
 Only the reply with the right tag answers a call, so a reply that turns up
-after its command timed out can't answer the next one. If you pass your own
+after its command timed out can't answer the next one. A tag is never reused
+while its command is waiting. After a timeout the tag is held back for five
+minutes, in case the reply still arrives. Each session starts at a random
+point among the 8649 tags, so a fresh session on the same link is unlikely
+to pick up a reply meant for the old one. Unlikely, not impossible: the
+firmware echoes only the tag, so the library can't tell a stale reply that
+happens to carry a matching tag from the real one. If you pass your own
 `XX|` prefix, the session swaps it for its tag and puts yours back on the
 reply, so `runCompanionCli('AB|get name')` still resolves `'AB|> Base'`.
 

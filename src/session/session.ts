@@ -1982,7 +1982,9 @@ export class MeshCoreSession {
    *  (with or without an `XX|` prefix; they never answer: use reboot()), or
    *  firmware older than 1.18 (ProtocolError UNSUPPORTED_CMD, also when the
    *  radio answers RESP_ERR). Each command goes out behind a fresh `XX|` tag
-   *  the firmware reflects, so only its own reply answers it; a caller's own
+   *  the firmware reflects (random start per session, never reused while in
+   *  flight, held back 5 minutes after a timeout), so only its own reply
+   *  answers it; a caller's own
    *  prefix is swapped for the tag and restored on the reply.
    *  ProtocolTimeoutError when no reply arrives within `timeoutMs` (5 s). The
    *  typed helpers below reject CompanionCliError on an error reply. */

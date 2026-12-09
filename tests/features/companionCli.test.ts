@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as cli from '../../src/features/companionCli';
 import { CompanionCliError, ProtocolError } from '../../src/model/errors';
 import { DEFAULT_DEVICE_INFO } from '../../src/model/types';
@@ -17,7 +17,7 @@ function cliCtx(replies: Record<string, string> | ((cmd: string) => string | Err
     if (frame[0] !== CMD.RUN_CLI_COMMAND || expect !== RESP.CLI_REPLY) throw new Error('unexpected request');
     const sent = frame.subarray(1).toString('utf8');
     const { prefix: tag, body: cmd } = cli.splitCliPrefix(sent);
-    if (!/^[0-9a-z]{2}\|$/.test(tag)) throw new Error(`untagged CLI command ${JSON.stringify(sent)}`);
+    if (!/^[!-{}~]{2}\|$/.test(tag)) throw new Error(`untagged CLI command ${JSON.stringify(sent)}`);
     commands.push(cmd);
     const r = typeof replies === 'function' ? replies(cmd) : (replies[cmd] ?? 'Unknown command');
     if (r instanceof Error) throw r;
@@ -65,9 +65,9 @@ describe('companionCli: runCompanionCli', () => {
     expect(commands).toEqual([]);
   });
 
-  it('tags each command and accepts only the reply with its own tag', async () => {
-    // A radio that holds replies until the test releases them, routing each to
-    // the oldest waiter whose match accepts it, as the session does.
+  /** A ctx whose radio holds replies until the test releases them, routing
+   *  each to the oldest waiter whose match accepts it, as the session does. */
+  function heldCtx() {
     const h = makeFeatureCtx();
     h.state.setDeviceInfo({ ...DEFAULT_DEVICE_INFO, firmwareVerCode: 14 });
     const sent: string[] = [];
@@ -85,19 +85,83 @@ describe('companionCli: runCompanionCli', () => {
       waiters.splice(i, 1)[0].resolve(f);
       return true;
     };
+    /** The oldest waiter times out. */
+    const timeOut = () => waiters.splice(0, 1)[0].reject(new Error('timeout'));
+    const tagOf = (i: number) => sent[i].slice(0, 3);
+    return { ...h, sent, deliver, timeOut, tagOf };
+  }
 
-    const first = cli.runCompanionCli(h.ctx, 'get tz.offset');
-    expect(sent).toEqual(['00|get tz.offset']);
-    // The first command times out: its waiter goes away.
-    waiters.splice(0, 1)[0].reject(new Error('timeout'));
+  it('tags each command and accepts only the reply with its own tag', async () => {
+    const { ctx, sent, deliver, timeOut, tagOf } = heldCtx();
+    const first = cli.runCompanionCli(ctx, 'get tz.offset');
+    expect(sent[0]).toMatch(/^[!-{}~]{2}\|get tz\.offset$/);
+    timeOut();
     await expect(first).rejects.toThrow('timeout');
 
-    const second = cli.runCompanionCli(h.ctx, 'get adc.multiplier');
-    expect(sent[1]).toBe('01|get adc.multiplier');
+    const second = cli.runCompanionCli(ctx, 'get adc.multiplier');
+    expect(tagOf(1)).not.toBe(tagOf(0));
     // The late reply to the first command must not answer the second.
-    expect(deliver('00|> 5.5')).toBe(false);
-    expect(deliver('01|Error: unsupported')).toBe(true);
+    expect(deliver(`${tagOf(0)}> 5.5`)).toBe(false);
+    expect(deliver(`${tagOf(1)}Error: unsupported`)).toBe(true);
     await expect(second).resolves.toBe('Error: unsupported');
+  });
+
+  it('starts each session at a random tag', () => {
+    const starts = new Set(Array.from({ length: 20 }, () => cli.createCompanionCliRuntime().nextTag));
+    expect(starts.size).toBeGreaterThan(1);
+  });
+
+  it('never reissues a tag still in flight, even after the counter wraps', async () => {
+    const { ctx, sent, deliver, tagOf } = heldCtx();
+    const start = ctx.rt.companionCli.nextTag;
+    const first = cli.runCompanionCli(ctx, 'get tz.offset');
+    // Wind the counter back as a full wrap would.
+    ctx.rt.companionCli.nextTag = start;
+    const second = cli.runCompanionCli(ctx, 'get name');
+    expect(sent).toHaveLength(2);
+    expect(tagOf(1)).not.toBe(tagOf(0));
+    expect(deliver(`${tagOf(1)}> Base`)).toBe(true);
+    expect(deliver(`${tagOf(0)}> 0.0`)).toBe(true);
+    await expect(first).resolves.toBe('> 0.0');
+    await expect(second).resolves.toBe('> Base');
+    // Both answered: both tags are free again at once.
+    expect(ctx.rt.companionCli.busy.size).toBe(0);
+  });
+
+  it('quarantines a timed-out tag until its late reply can no longer arrive', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, sent, deliver, timeOut, tagOf } = heldCtx();
+      const start = ctx.rt.companionCli.nextTag;
+      const first = cli.runCompanionCli(ctx, 'get tz.offset');
+      timeOut();
+      await expect(first).rejects.toThrow('timeout');
+
+      ctx.rt.companionCli.nextTag = start;
+      const second = cli.runCompanionCli(ctx, 'get name');
+      expect(tagOf(1)).not.toBe(tagOf(0));
+      expect(deliver(`${tagOf(0)}> 5.5`)).toBe(false);
+      deliver(`${tagOf(1)}> Base`);
+      await second;
+
+      vi.advanceTimersByTime(cli.COMPANION_CLI_TAG_QUARANTINE_MS);
+      ctx.rt.companionCli.nextTag = start;
+      const third = cli.runCompanionCli(ctx, 'get name');
+      expect(sent[2].slice(0, 3)).toBe(tagOf(0));
+      deliver(`${tagOf(0)}> Base`);
+      await expect(third).resolves.toBe('> Base');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses to send when every tag is busy', async () => {
+    const { ctx, sent } = heldCtx();
+    const busy = ctx.rt.companionCli.busy;
+    const chars = Array.from({ length: 0x7e - 0x21 + 1 }, (_, i) => String.fromCharCode(0x21 + i)).filter((c) => c !== '|');
+    for (const a of chars) for (const b of chars) busy.set(a + b, Number.POSITIVE_INFINITY);
+    await expect(cli.runCompanionCli(ctx, 'get name')).rejects.toThrow(/every companion CLI tag/);
+    expect(sent).toEqual([]);
   });
 
   it("replaces a caller's XX| prefix with its tag and puts it back on the reply", async () => {

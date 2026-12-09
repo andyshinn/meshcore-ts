@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { randomInt } from 'node:crypto';
 import { CompanionCliError, ProtocolError } from '../model/errors';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
 import { textHasDisallowedChar } from './directMessages';
@@ -29,24 +30,57 @@ export const MAX_COMPANION_BLE_NAME_BYTES = 31;
 /** Commands that reboot or power off the radio before it can answer. */
 const NO_REPLY_COMMANDS = new Set(['reboot', 'poweroff', 'shutdown']);
 
-/** Per-session companion CLI state: the next correlation tag. */
+/** How long a tag whose reply never came stays out of use: a late reply
+ *  still in flight must not find a new command under the same tag. */
+export const COMPANION_CLI_TAG_QUARANTINE_MS = 5 * 60_000;
+
+/** Per-session companion CLI state: the correlation tags. */
 export interface CompanionCliRuntime {
+  /** Index of the next tag to try. Starts at a random index, so a new session
+   *  on the same link is unlikely to reuse a tag a late reply still carries. */
   nextTag: number;
+  /** Tags not to issue: in flight (Infinity) or quarantined until a time. */
+  busy: Map<string, number>;
 }
 
-export function createCompanionCliRuntime(): CompanionCliRuntime {
-  return { nextTag: 0 };
-}
-
-const TAG_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
+/** Tag characters: printable ASCII except `|` (the separator) and space
+ *  (the firmware skips leading spaces before it looks for a prefix). */
+const TAG_CHARS = Array.from({ length: 0x7e - 0x21 + 1 }, (_, i) => String.fromCharCode(0x21 + i))
+  .filter((c) => c !== '|')
+  .join('');
+/** 93 × 93 = 8649 tags. */
 const TAG_COUNT = TAG_CHARS.length * TAG_CHARS.length;
 
-/** The next two-character correlation tag ("00", "01", … "zz", then round). */
-function nextTag(ctx: FeatureContext): string {
-  const rt = ctx.rt.companionCli;
-  const n = rt.nextTag;
-  rt.nextTag = (n + 1) % TAG_COUNT;
+export function createCompanionCliRuntime(): CompanionCliRuntime {
+  return { nextTag: randomInt(TAG_COUNT), busy: new Map() };
+}
+
+function tagAt(n: number): string {
   return TAG_CHARS[Math.floor(n / TAG_CHARS.length)] + TAG_CHARS[n % TAG_CHARS.length];
+}
+
+/** Claim the next tag that is neither in flight nor quarantined. */
+function claimTag(ctx: FeatureContext): string {
+  const rt = ctx.rt.companionCli;
+  const now = Date.now();
+  for (const [tag, until] of rt.busy) if (until <= now) rt.busy.delete(tag);
+  for (let i = 0; i < TAG_COUNT; i++) {
+    const n = (rt.nextTag + i) % TAG_COUNT;
+    const tag = tagAt(n);
+    if (rt.busy.has(tag)) continue;
+    rt.busy.set(tag, Number.POSITIVE_INFINITY);
+    rt.nextTag = (n + 1) % TAG_COUNT;
+    return tag;
+  }
+  throw new Error('every companion CLI tag is in flight or waiting out a late reply; try again later');
+}
+
+/** Release a tag: free at once when its reply came (or the radio answered
+ *  RESP_ERR), else quarantined, since its reply may still turn up. */
+function releaseTag(ctx: FeatureContext, tag: string, answered: boolean): void {
+  const busy = ctx.rt.companionCli.busy;
+  if (answered) busy.delete(tag);
+  else busy.set(tag, Date.now() + COMPANION_CLI_TAG_QUARANTINE_MS);
 }
 
 /** Split a command the way MyMesh::handleCommand reads it: leading spaces
@@ -89,7 +123,11 @@ export async function runCompanionCli(
   // The reply carries no request id, so each command goes out behind a fresh
   // `XX|` tag that the firmware reflects onto its reply (MyMesh::
   // handleCommand, 1.18 and 1.19 alike); only the reply with our tag answers
-  // this call, so a late reply to a command that timed out cannot. A
+  // this call, so a late reply to a command that timed out cannot. Tags are
+  // never reissued while in flight and are quarantined after a timeout
+  // (claimTag / releaseTag). A new session on the same link starts at a
+  // random tag; the firmware echoes nothing else, so a stale reply from an
+  // earlier session can still match by chance (about 1 in 8649). A
   // caller's own prefix is replaced by ours and put back on the reply.
   const { prefix, body } = splitCliPrefix(command);
   const bytes = Buffer.byteLength(body, 'utf8');
@@ -108,18 +146,27 @@ export async function runCompanionCli(
   if (verCode > 0 && verCode < 14) {
     throw new ProtocolError(ERR_CODE.UNSUPPORTED_CMD, unsupportedMessage(verCode));
   }
-  const tag = Buffer.from(`${nextTag(ctx)}|`, 'ascii');
+  const tagText = claimTag(ctx);
+  const tag = Buffer.from(`${tagText}|`, 'ascii');
+  let answered = false;
   try {
     const frame = await ctx.requestOrError(encodeRunCliCommand(`${tag.toString('ascii')}${body}`), RESP.CLI_REPLY, {
       timeoutMs: opts.timeoutMs,
       match: (f) => f.length >= 4 && f.subarray(1, 4).equals(tag),
     });
+    answered = true;
     return prefix + frame.subarray(4).toString('utf8');
   } catch (err) {
-    if (err instanceof ProtocolError && err.errorCode === ERR_CODE.UNSUPPORTED_CMD) {
-      throw new ProtocolError(ERR_CODE.UNSUPPORTED_CMD, unsupportedMessage(verCode));
+    if (err instanceof ProtocolError) {
+      // RESP_ERR was this command's answer: no CLI reply will follow.
+      answered = true;
+      if (err.errorCode === ERR_CODE.UNSUPPORTED_CMD) {
+        throw new ProtocolError(ERR_CODE.UNSUPPORTED_CMD, unsupportedMessage(verCode));
+      }
     }
     throw err;
+  } finally {
+    releaseTag(ctx, tagText, answered);
   }
 }
 
