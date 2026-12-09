@@ -31,7 +31,8 @@ describe('on a radio with GPS settings', () => {
   gpsTest('nothing is polled without a subscriber', async ({ radio, transport }) => {
     await connect({ radio, transport });
     await settle(300_000);
-    expect(radio).not.toHaveReceivedCommand('GET_CUSTOM_VARS');
+    // Only the handshake's one read.
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
   });
 
   gpsTest('polls on the interval and reports a change made on the device', async ({ radio, transport, gps }) => {
@@ -47,8 +48,8 @@ describe('on a radio with GPS settings', () => {
     expect(pollTimes(radio, t0)).toEqual([15_000, 30_000]);
     expect(events.of('customVars')).toEqual([[{ gps: '1' }], [{ gps: '1' }]]);
     // gpsConfig fires when the reading differs from what the session holds,
-    // and stays quiet while it does not.
-    expect(events.of('gpsConfig')).toEqual([[{ enabled: true, intervalSec }]]);
+    // and stays quiet while it does not. The handshake already read gps:1.
+    expect(events.of('gpsConfig')).toEqual([]);
 
     // Someone turns GPS off at the radio.
     gps.active = false;
@@ -102,10 +103,11 @@ describe('on a radio with GPS settings', () => {
     events.clear();
     session.watchRadioSettings({ intervalMs: 10_000 });
 
+    const before = radio.frameLog.ofType('GET_CUSTOM_VARS', 'in').length;
     await settle(9_000);
     transport.faults.dropNext = 1; // the CUSTOM_VARS reply to the first poll
     await settle(11_000);
-    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(2);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(before + 2);
     expect(events.of('customVars')).toHaveLength(1);
     expect(logs).toContainEqual({ level: 'debug', message: 'settings poll failed: timeout waiting for frame 0x15' });
     expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
@@ -115,16 +117,19 @@ describe('on a radio with GPS settings', () => {
     const { session } = await connect({ radio, transport });
     session.watchRadioSettings({ intervalMs: 10_000 });
     await settle(10_000);
-    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
+    // The handshake's read, then one poll.
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(2);
 
     transport.faults.disconnect();
     await settle(60_000);
-    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(2);
 
     transport.reconnect();
     const t0 = Date.now();
-    await advanceUntil(() => pollTimes(radio, t0).length >= 2, { what: 'two polls after the reconnect' });
-    expect(pollTimes(radio, t0)).toEqual([10_000, 20_000]);
+    await advanceUntil(() => pollTimes(radio, t0).length >= 3, { what: 'two polls after the reconnect' });
+    const [handshakeRead, ...polls] = pollTimes(radio, t0);
+    expect(handshakeRead).toBeLessThan(10_000);
+    expect(polls).toEqual([10_000, 20_000]);
   });
 });
 

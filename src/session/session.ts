@@ -32,9 +32,11 @@ import { contactsFullFeature } from '../features/contactsFull';
 import {
   applyCustomVars,
   customVarsFeature,
+  decodeCustomVars,
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
+  setGpsCapability,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
 import { deviceInfoFeature, encodeDeviceQuery } from '../features/deviceInfo';
@@ -884,6 +886,7 @@ export class MeshCoreSession {
     this.connectionGen += 1;
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
+    setGpsCapability(this.ctx, undefined);
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -1100,8 +1103,12 @@ export class MeshCoreSession {
   private async pollRadioSettings(): Promise<void> {
     // Stay out of the way of the handshake and other device-sync operations.
     if (!this.isCommandable() || this.syncOps > 0) return;
+    const gen = this.connectionGen;
     try {
       const frame = await this.requestOrError(encodeGetCustomVar(), RESP.CUSTOM_VARS);
+      // A reply from a link torn down while this awaited must not restore
+      // state the teardown cleared (DeviceCapabilities.gps).
+      if (gen !== this.connectionGen) return;
       applyCustomVars(this.ctx, frame, { gpsOnlyOnChange: true });
     } catch (err) {
       this.log.debug(`settings poll failed: ${(err as Error).message}`);
@@ -1224,6 +1231,19 @@ export class MeshCoreSession {
       // Firmware before v1.12.0 has no such command and answers RESP_ERR,
       // which requestAutoAddConfig logs and the handshake goes on.
       await requestAutoAddConfig(this.ctx);
+      await sleep(WRITE_GAP_MS);
+      live();
+      // Read the sensor settings once per connect: whether `gps` is listed
+      // sets DeviceCapabilities.gps, and its value syncs GpsConfig.enabled.
+      // Not awaited: customVarsFeature applies the reply the moment it lands
+      // (so a reply can't be applied after this link is torn down), and the
+      // radio answers in order, so it lands before the RESP_CONTACTS_START
+      // awaited below and so before phase 'done'. Firmware without the
+      // command answers RESP_ERR, which leaves `gps` undefined; the
+      // handshake goes on either way.
+      await this.ctx.writeExpectingReply(encodeGetCustomVar(), RESP.CUSTOM_VARS, (ack) => {
+        this.log.debug(`handshake GET_CUSTOM_VARS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
+      });
       await sleep(WRITE_GAP_MS);
       live();
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
@@ -2037,13 +2057,18 @@ export class MeshCoreSession {
    *  appears. Also emits `customVars` with the same map (and `gpsConfig` when
    *  `gps` is present). Rejects with ProtocolError on RESP_ERR (firmware
    *  without the command), ProtocolTimeoutError when the radio doesn't answer,
-   *  or an Error when no radio is attached.
+   *  or an Error when no radio is attached. Each reply also sets
+   *  DeviceCapabilities.gps, unless the link dropped before it was applied.
    *
    *  @param key Ignored by the firmware, which always returns every setting.
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
+    const gen = this.connectionGen;
     const frame = await this.requestOrError(encodeGetCustomVar(key), RESP.CUSTOM_VARS);
+    // The link dropped between the reply and here: answer the caller, but
+    // leave session state (and its events) to the next connection.
+    if (gen !== this.connectionGen) return decodeCustomVars(frame);
     return applyCustomVars(this.ctx, frame);
   }
 

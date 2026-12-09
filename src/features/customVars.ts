@@ -46,7 +46,8 @@ export function decodeCustomVars(frame: Buffer): Record<string, string> {
 }
 
 /** Decode RESP_CUSTOM_VARS, emit `customVars` (always — `{}` is the answer
- *  from a radio with no settings, distinct from no answer at all), then fold
+ *  from a radio with no settings, distinct from no answer at all), set the
+ *  `gps` capability (emitting `deviceCapabilities` when it changes), then fold
  *  any gps / gps_interval value into GpsConfig and emit `gpsConfig`. Shared by
  *  the feature handler and requestCustomVars(), which consumes the frame via
  *  the typed-reply path and so must invoke this itself. */
@@ -57,8 +58,24 @@ export function applyCustomVars(
 ): Record<string, string> {
   const kv = decodeCustomVars(frame);
   ctx.events.emit('customVars', { ...kv });
+  setGpsCapability(ctx, 'gps' in kv);
   foldGpsVars(ctx, kv, opts.gpsOnlyOnChange);
   return kv;
+}
+
+/** Set (or, with `undefined`, clear) the three-state `gps` capability and emit
+ *  `deviceCapabilities` when it changed. The firmware lists `gps` in
+ *  RESP_CUSTOM_VARS only when built with GPS support and a module was detected
+ *  at boot (EnvironmentSensorManager::getNumSettings); otherwise it also
+ *  refuses CMD_SET_CUSTOM_VAR `gps:…`. */
+export function setGpsCapability(ctx: FeatureContext, gps: boolean | undefined): void {
+  const current = ctx.state.getDeviceCapabilities();
+  if (current.gps === gps) return;
+  const next = { ...current };
+  if (gps === undefined) delete next.gps;
+  else next.gps = gps;
+  ctx.state.setDeviceCapabilities(next);
+  ctx.events.emit('deviceCapabilities', next);
 }
 
 /** Fold gps / gps_interval values (as reported, or as just written) into

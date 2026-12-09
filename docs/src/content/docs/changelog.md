@@ -65,6 +65,19 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   the LPP types the firmware can't watch (humidity, polyline, accelerometer,
   gyrometer). `Features.SubscribeTelemetryOptions` and
   `Features.UnsubscribeTelemetryOptions` type the options.
+- **`DeviceCapabilities.gps` says whether the radio can drive a GPS module.**
+  The handshake now sends `CMD_GET_CUSTOM_VARS` once, after the auto-add
+  read and before the contact walk, so a radio that answers has set it before
+  `syncProgress` reaches `done`. Every `RESP_CUSTOM_VARS` (handshake, `requestCustomVars()`,
+  `watchRadioSettings` polls) sets `gps: true` when the reply lists `gps`
+  and `gps: false` when it doesn't. Firmware lists it only when the board is
+  built with GPS support and a module was detected at boot; without it, the
+  radio also refuses `setGpsConfig` / `setCustomVar('gps', …)`. It stays
+  `undefined` until a reply arrives, on firmware that answers the command with
+  `RESP_ERR` or loses the reply (the connect still completes), and after a
+  disconnect. A reply that lands as the link drops is not applied.
+  `deviceCapabilities` is emitted when it changes. See
+  [GPS availability](../guides/events-and-state/#gps-availability).
 - **Deleting a message from the session store now sticks.**
   `session.state.removeMessage(id, { suppress? })` drops a message and, by
   default, suppresses its id so a later delivery of the same message (channel
@@ -194,6 +207,14 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### For consumers
 
+- **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
+  means the radio can't drive GPS. Detection happens at boot only, so a module
+  attached later reads `false` until the radio reboots.
+- **`GpsConfig.enabled` is now read from the radio on every connect** (when it
+  has GPS), so expect a `gpsConfig` event during the handshake.
+- **The handshake sends one more command** (`CMD_GET_CUSTOM_VARS`), and a
+  later `RESP_DEVICE_INFO` merges its flags into the existing capabilities
+  instead of replacing them.
 - **Migrate stored channel-message ids.** This applies only to ids this
   library generated for inbound channel messages, which start with `chmsg-`.
   Leave ids your app made for its own outgoing messages alone.

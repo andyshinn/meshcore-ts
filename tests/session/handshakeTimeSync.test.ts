@@ -6,6 +6,8 @@ const CMD_GET_DEVICE_TIME = 0x05;
 const CMD_SET_DEVICE_TIME = 0x06;
 const CMD_GET_NEXT_MSG = 0x0a; // the handshake's last step, the inbox drain
 const CMD_GET_CHANNEL = 0x1f;
+const CMD_GET_CUSTOM_VARS = 0x28;
+const RESP_CUSTOM_VARS = 0x15;
 const RESP_CONTACTS_START = 0x02;
 const RESP_AUTOADD_CONFIG = 0x19;
 const RESP_END_OF_CONTACTS = 0x04;
@@ -24,6 +26,9 @@ async function connectThroughContacts(opts?: { syncTimeOnConnect?: boolean }) {
   transport.setState('connected');
   await vi.advanceTimersByTimeAsync(200);
   deliver(transport, Buffer.from([RESP_AUTOADD_CONFIG, 0x00, 0x00]));
+  // The sensor-settings read follows the auto-add read.
+  expect(opcodes(transport.sent)).toContain(CMD_GET_CUSTOM_VARS);
+  deliver(transport, Buffer.from([RESP_CUSTOM_VARS])); // no settings
   await vi.advanceTimersByTimeAsync(100);
   deliver(transport, Buffer.from([RESP_CONTACTS_START, ...u32le(0)]));
   deliver(transport, Buffer.from([RESP_END_OF_CONTACTS, ...u32le(0)]));
