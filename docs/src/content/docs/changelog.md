@@ -186,12 +186,13 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   could still end before the command reached the radio. `SerialTransport`
   now passes a callback to `port.write()` and exposes it as the new optional
   `Transport.whenWritten()`, which runCli's hold-back waits on. No command's
-  timing changes: `send()` still resolves on queueing. A port whose `write`
-  declares the callback parameter (node-serialport's does) is trusted to call
-  it; one that doesn't is waited on for at most 10 seconds until it first
-  calls one, so a port ignoring the callback can't hold tags forever. The new
-  `SerialTransportOptions.writeCallback` overrides that guess. A command that
-  was answered frees its tag at once, whether or not its write has reported.
+  timing changes: `send()` still resolves on queueing. A port that is a
+  Node.js Writable stream (node-serialport's `SerialPort` is) is trusted to
+  call the callback; any other port is waited on for at most 10 seconds until
+  it first calls one, so a port ignoring the callback can't hold tags forever.
+  The new `SerialTransportOptions.writeCallback` overrides that guess. A
+  command answered by its own tagged reply frees its tag at once, whether or
+  not its write has reported.
   The callback means the OS has the bytes, not the radio. ([#100](https://github.com/andyshinn/meshcore-ts/issues/100))
 - **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
   and `encodeTelemetryMinDeltas` rounded each `delta` to the type's

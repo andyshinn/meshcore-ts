@@ -9,6 +9,9 @@ import { SERIAL_WRITE_CALLBACK_GRACE_MS, SerialTransport } from '../../../src/tr
 // in write order, so a stalled write holds back every callback behind it.
 class StallablePort extends EventEmitter {
   isOpen = true;
+  // A Writable stream's state fields: SerialTransport trusts its callbacks.
+  writableLength = 0;
+  writableHighWaterMark = 16384;
   writes: Uint8Array[] = [];
   /** Stall the next write this accepts. */
   stallNext: ((bytes: Uint8Array) => boolean) | null = null;
@@ -188,5 +191,65 @@ describe('runCli tag hold-back over serial', () => {
     port.unstall();
     port.reply('00|Heltec V3');
     await expect(q).resolves.toBe('Heltec V3');
+  });
+
+  // Regression (cross-review): an untagged RESP_ERR (possibly a late answer to
+  // an earlier command) freed the tag before the CLI write had reported, so a
+  // queued command's reply could answer the tag's next user.
+  it('keeps a RESP_ERR-answered tag until its write reports', async () => {
+    const port = new StallablePort();
+    const session = startSession(port);
+    await flush();
+
+    port.stallNext = isCli;
+    cliRt(session).nextTag = 0;
+    const p = session.runCli('ver');
+    await flush();
+    port.emit('data', Uint8Array.from([0x3e, 2, 0, Protocol.RESP.ERR, 1]));
+    await expect(p).rejects.toBeInstanceOf(Errors.ProtocolError);
+
+    cliRt(session).nextTag = 0;
+    const q = session.runCli('board');
+    await flush();
+    expect(port.cliTexts()[1]).toBe('01|board');
+    port.reply('00|v1.19.0'); // the queued `ver` reaches the radio and answers
+    port.reply('01|Heltec V3');
+    await expect(q).resolves.toBe('Heltec V3');
+  });
+
+  // Regression (cross-review): the handshake's GPS probe shares the write hook,
+  // and waited on whenWritten too, so a port that never reported writes
+  // stalled the handshake before GET_CONTACTS.
+  it('does not hold the handshake on a write callback', async () => {
+    const port = new StallablePort();
+    port.stallNext = () => true; // nothing ever reports
+    const session = new MeshCoreSession({ transport: new SerialTransport(port, { writeCallback: true }) });
+    session.start();
+    onTestFinished(() => session.stop());
+    await vi.waitFor(() => expect(port.writes.some((w) => w[3] === Protocol.CMD.GET_CONTACTS)).toBe(true));
+  });
+
+  it('runs runCli as usual when the transport hook throws', async () => {
+    const port = new StallablePort();
+    const transport = new SerialTransport(port);
+    transport.whenWritten = () => {
+      throw new Error('hook broke');
+    };
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    onTestFinished(() => session.stop());
+    await flush();
+
+    cliRt(session).nextTag = 0;
+    const p = session.runCli('ver');
+    await flush();
+    port.reply('00|v1.19.0');
+    await expect(p).resolves.toBe('v1.19.0');
+    cliRt(session).nextTag = 0;
+    const q = session.runCli('board');
+    await flush();
+    expect(port.cliTexts()[1]).toBe('00|board');
+    port.reply('00|Heltec V3');
+    await q;
   });
 });

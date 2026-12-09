@@ -255,14 +255,16 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   // a write still pending may reach the radio long after, so the hold-back
   // must run from then. On serial that is when the port hands the bytes to the
   // OS (Transport.whenWritten), not when send() queues them.
-  // An answered command's bytes reached the radio, so its tag is freed
-  // without waiting for the write to report.
+  // Its own tagged reply proves the command reached the radio, so that frees
+  // the tag without waiting for the write to report. A RESP_ERR carries no
+  // tag (it may be a late answer to an earlier command), so it waits for it.
   let answered = false;
+  let replied = false;
   let done = false;
   let written = false;
   let released = false;
   const release = () => {
-    if (released || !done || !(written || answered)) return;
+    if (released || !done || !(written || replied)) return;
     released = true;
     releaseTag(rt, key, answered);
   };
@@ -285,6 +287,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
       .then(
         (f) => {
           answered = true;
+          replied = true;
           return decodeCliReply(Buffer.concat([f.subarray(0, 1), prefix ?? EMPTY, f.subarray(1 + LOCAL_CLI_TAG_BYTES)]));
         },
         (err: unknown) => {

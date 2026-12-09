@@ -9,10 +9,7 @@ import { encodeSerialFrame, SerialDeframer } from './serialFraming';
 export interface SerialPortLike {
   /** node-serialport returns a boolean, ignored. `cb` runs once the bytes are
    *  handed to the OS, or the write fails (node-serialport's write callback).
-   *  A port that declares the parameter (`write.length >= 2`, as
-   *  node-serialport's does) must call it: until it does, runCli holds the
-   *  frame's reply tag. A port that omits it may still call it; see
-   *  SerialTransportOptions.writeCallback. */
+   *  A port may ignore it; see SerialTransportOptions.writeCallback. */
   write(bytes: Uint8Array, cb?: (err?: Error | null) => void): unknown;
   readonly isOpen?: boolean;
   on(event: 'data', cb: (chunk: Uint8Array) => void): unknown;
@@ -30,11 +27,20 @@ export interface SerialTransportOptions {
   maxFrameBytes?: number;
   /** Whether the port calls `write`'s callback for every write. When true,
    *  whenWritten waits for the callbacks however long they take (a write
-   *  queued on a stalled or closed port keeps runCli's tag held). When false,
-   *  it waits at most {@link SERIAL_WRITE_CALLBACK_GRACE_MS} until the port
-   *  first calls one. Default: whether `port.write` declares the callback
-   *  parameter (`write.length >= 2`), true for node-serialport. */
+   *  queued on a stalled or closed port keeps runCli's tag held; a port that
+   *  never calls back holds it forever). When false, it waits at most
+   *  {@link SERIAL_WRITE_CALLBACK_GRACE_MS} until the port first calls one.
+   *  Default: whether the port is a Node.js Writable stream (it has numeric
+   *  `writableLength` and `writableHighWaterMark`), as node-serialport's
+   *  SerialPort is. */
   writeCallback?: boolean;
+}
+
+/** True for a Node.js Writable stream (node-serialport's SerialPort is a
+ *  Duplex), whose `write` always calls its callback, in write order. */
+function isNodeWritable(port: SerialPortLike): boolean {
+  const p = port as { writableLength?: unknown; writableHighWaterMark?: unknown };
+  return typeof p.writableLength === 'number' && typeof p.writableHighWaterMark === 'number';
 }
 
 /**
@@ -58,7 +64,7 @@ export class SerialTransport implements Transport {
 
   constructor(port: SerialPortLike, opts?: SerialTransportOptions) {
     this.port = port;
-    this.reportsWrites = opts?.writeCallback ?? port.write.length >= 2;
+    this.reportsWrites = opts?.writeCallback ?? isNodeWritable(port);
     this.deframer = new SerialDeframer({ maxFrameBytes: opts?.maxFrameBytes });
     // No open-assumption: serialport opens asynchronously after construction.
     this.state = port.isOpen ? 'connected' : 'connecting';
