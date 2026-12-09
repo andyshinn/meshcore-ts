@@ -36,8 +36,13 @@ see **For consumers**._
 - **Companion CLI.** `session.runCompanionCli(command)` runs a line of the
   connected radio's own CLI (`CMD_RUN_CLI_COMMAND`, firmware 1.18+) and
   returns the reply text. Each command carries a two-character `XX|` tag
-  that the firmware echoes, so a late reply can't answer a later command; a
-  prefix you pass yourself comes back on the reply. Commands are limited to
+  that the firmware echoes, so a late reply can't answer a later command.
+  Tags start at a random point per session, are never reused while a
+  command is waiting, and are held back for 5 minutes after a timeout
+  (`COMPANION_CLI_TAG_QUARANTINE_MS`). Because the firmware echoes only the
+  tag, a reply left over from an earlier session on the same link can still
+  match by chance (about 1 in 8649). A prefix you pass yourself comes back on
+  the reply. Commands are limited to
   `MAX_COMPANION_CLI_COMMAND_BYTES` (172) bytes, and `reboot` / `poweroff` /
   `shutdown` are refused with or without a prefix (use `session.reboot()`).
   Typed helpers cover the 1.19 settings:
