@@ -387,6 +387,10 @@ export const REQ_TYPE = {
   GET_ACCESS_LIST: 0x05,
   GET_NEIGHBOURS: 0x06,
   GET_OWNER_INFO: 0x07,
+  // Firmware 1.19 repeaters (sensors since 1.18): telemetry subscriptions. See
+  // protocol/telemetrySubscription.ts for the payload and reply layouts.
+  SUBSCRIBE: 0x08,
+  UNSUBSCRIBE: 0x09,
 } as const;
 
 // Sub-type byte for CMD_SEND_ANON_REQ data. A leading 0 or ASCII byte (>= 0x20)

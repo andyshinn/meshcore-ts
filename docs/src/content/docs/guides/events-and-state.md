@@ -36,7 +36,8 @@ transport.setState('connected');
 `contactEvicted`, `contactDiscovered`, `contactsFull`,
 `contactObserved`, `messages`, `messageUpserted`, `messageState`,
 `messagePathHeard`, `cliSendState`, `cliUnmatched`, `owner`, `radioSettings`,
-`repeaterStatus`, `repeaterTelemetry`, `pathLearned`, `deviceIdentity`,
+`repeaterStatus`, `repeaterTelemetry`, `telemetryPush`,
+`telemetrySubscriptionEnded`, `pathLearned`, `deviceIdentity`,
 `autoAddConfig`, `telemetryPolicy`, `gpsConfig`, `customVars`, `deviceInfo`,
 `deviceCapabilities`.
 
@@ -214,8 +215,10 @@ Beyond messaging, the session covers contacts & paths (`getContactByKey`,
 (`exportPrivateKey`, `setDevicePin`, `factoryReset`, `signData`), path
 diagnostics & raw frames (`sendPathDiscoveryReq`, `sendRawData`, …), and
 repeater administration (`repeaterLogin`, `repeaterSendCli`, `repeaterTracePath`,
-`sendStatusReq`, `sendTelemetryReq`, `sendBinaryRequest`, …), and the radio's
-own telemetry (`requestSelfTelemetry`).
+`sendStatusReq`, `sendTelemetryReq`, `sendBinaryRequest`, …), telemetry
+subscriptions (`subscribeTelemetry`, `unsubscribeTelemetry`; see
+[Telemetry subscriptions](../telemetry-subscriptions/)), and the radio's own
+telemetry (`requestSelfTelemetry`).
 
 See the [API reference](../../api/readme/) for the complete, typed surface.
 

@@ -17,6 +17,9 @@ export type {
   RepeaterCliOptions,
   RepeaterReachMode,
   RequestSentInfo,
+  SubscribeTelemetryOptions,
+  SubscribeTelemetryResult,
+  UnsubscribeTelemetryOptions,
 } from './features/repeaterAdmin';
 export type { SelfInfo } from './features/selfInfo';
 export type { TuningParams } from './features/tuning';

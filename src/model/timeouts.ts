@@ -41,3 +41,9 @@ export const CLI_STALE_REPLY_GUARD_MS: Readonly<Record<ContactKind, number>> = {
   sensor: 900,
   chat: 200,
 };
+
+/** How long after a telemetry subscription's expiry the library keeps routing
+ *  pushes carrying its tag, so one sent just before expiry and still crossing
+ *  the mesh is delivered. The subscription is dropped (and
+ *  `telemetrySubscriptionEnded` fires with `'expired'`) once this has passed. */
+export const TELEMETRY_PUSH_GRACE_MS = 60_000;

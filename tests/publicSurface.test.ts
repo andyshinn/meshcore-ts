@@ -44,6 +44,29 @@ describe('public surface — top-level', () => {
     expect(pkg.Models.ADMIN_REPLY_TIMEOUT_MS).toBe(20_000);
   });
 
+  it('exposes the telemetry subscription surface', () => {
+    expect(pkg.Protocol.REQ_TYPE.SUBSCRIBE).toBe(0x08);
+    expect(pkg.Protocol.REQ_TYPE.UNSUBSCRIBE).toBe(0x09);
+    expect(pkg.Protocol.LPP_TYPE.GPS).toBe(136);
+    expect(pkg.Protocol.TELEM_SUBSCRIBE_MAX_SECS).toBe(3600);
+    expect(pkg.Protocol.TELEM_MIN_DELTAS_MAX_BYTES).toBe(14);
+    expect(pkg.Protocol.encodeTelemetryMinDeltas).toBeTypeOf('function');
+    expect(pkg.Protocol.buildSubscribeReqData).toBeTypeOf('function');
+    expect(pkg.Protocol.buildUnsubscribeReqData).toBeTypeOf('function');
+    expect(pkg.Protocol.parseSubscribeReply).toBeTypeOf('function');
+    expect(pkg.Protocol.parseTelemetryPush).toBeTypeOf('function');
+    expect(pkg.Models.TELEMETRY_PUSH_GRACE_MS).toBe(60_000);
+    expect(pkg.Ports.EventName.TELEMETRY_PUSH).toBe('telemetryPush');
+    expect(pkg.Ports.EventName.TELEMETRY_SUBSCRIPTION_ENDED).toBe('telemetrySubscriptionEnded');
+    expect(pkg.MeshCoreSession.prototype.subscribeTelemetry).toBeTypeOf('function');
+    expect(pkg.MeshCoreSession.prototype.unsubscribeTelemetry).toBeTypeOf('function');
+    const opts: import('../src/index').Features.SubscribeTelemetryOptions = {
+      minDeltas: [{ channel: 1, type: pkg.Protocol.LPP_TYPE.VOLTAGE, minDelta: 0.05 }],
+    };
+    const sub: import('../src/index').Models.TelemetrySubscription | null = null;
+    expect([opts, sub]).toBeDefined();
+  });
+
   it('registers the CLI event names', () => {
     expect(pkg.Ports.EventName.CLI_SEND_STATE).toBe('cliSendState');
     expect(pkg.Ports.EventName.CLI_UNMATCHED).toBe('cliUnmatched');
