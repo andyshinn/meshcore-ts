@@ -65,6 +65,8 @@ const gpsOff = (): Buffer => Buffer.concat([Buffer.from([RESP_CUSTOM_VARS]), Buf
 
 const CMD_GET_AUTO_ADD_CONFIG = 0x3b;
 const CMD_SET_CUSTOM_VAR = 0x29;
+const CMD_GET_BATT_AND_STORAGE = 0x14;
+const RESP_BATT_AND_STORAGE = 0x0c;
 const RESP_CONTACTS_START = 0x02;
 /** RESP_CONTACTS_START announcing an empty contact table. */
 const contactsStart = (): Buffer => Buffer.from([RESP_CONTACTS_START, 0, 0, 0, 0]);
@@ -212,6 +214,33 @@ describe('the handshake GPS probe', () => {
     expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
     deliver(transport, gpsOn());
     await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it('after the probe is given up on, the settings poll ends the hold without taking the late reply', async () => {
+    const { session, transport } = await untilProbeSent();
+    await vi.advanceTimersByTimeAsync(30_000); // the handshake gives up on its unanswered steps
+    expect(session.getSyncProgress().phase).toBe('done');
+    await expect(session.requestCustomVars()).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+
+    session.watchRadioSettings({ intervalMs: 10_000 });
+    const before = transport.sent.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    // Not a custom-vars read, which could take the probe's late reply.
+    const polled = transport.sent.slice(before).map((f) => f[0]);
+    expect(polled).toContain(CMD_GET_BATT_AND_STORAGE);
+    expect(polled).not.toContain(CMD_GET_CUSTOM_VARS);
+
+    deliver(transport, Buffer.from([RESP_BATT_AND_STORAGE, 0x10, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0]));
+    await vi.advanceTimersByTimeAsync(0);
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, gpsOn());
+    await expect(vars).resolves.toEqual({ gps: '1' });
+
+    // With the hold gone, the poll reads the settings again.
+    const next = transport.sent.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(transport.sent.slice(next).map((f) => f[0])).toContain(CMD_GET_CUSTOM_VARS);
   });
 
   it('a RESP_CONTACTS_START not answering a GET_CONTACTS written after the probe keeps the probe waiting', async () => {

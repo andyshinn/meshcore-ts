@@ -1193,11 +1193,21 @@ export class MeshCoreSession {
 
   private async pollRadioSettings(): Promise<void> {
     // Stay out of the way of the handshake and other device-sync operations.
-    // Unlike requestCustomVars(), the poll doesn't wait out the GPS probe's
-    // hold: it only applies what the radio reported, and a reply that was
-    // another read's still says that.
     if (!this.isCommandable() || this.syncOps > 0) return;
     const gen = this.connectionGen;
+    if (this.gpsProbe?.gaveUp) {
+      // The handshake's GPS probe was given up on and its reply may still
+      // come. A custom-vars read now could take that reply, leaving the hold
+      // on requestCustomVars() in place. Ask for something with its own reply
+      // code instead: its answer shows the probe's reply isn't coming
+      // (noteLaterAnswer), and the next tick reads the settings.
+      try {
+        await this.writeExpectingReply(encodeGetBattAndStorage(), RESP.BATT_AND_STORAGE);
+      } catch (err) {
+        this.log.debug(`settings poll failed: ${(err as Error).message}`);
+      }
+      return;
+    }
     try {
       const frame = await this.requestOrError(encodeGetCustomVar(), RESP.CUSTOM_VARS);
       // A reply from a link torn down while this awaited (or by a listener
