@@ -23,13 +23,14 @@ export const LOCAL_CLI_MIN_COMMAND_BYTES = 2;
  *  (fw: helpers/BaseSerialInterface.h:5) less the code byte. */
 export const LOCAL_CLI_MAX_FRAME_COMMAND_BYTES = 175;
 
-/** Bytes of the `XX|` reply tag {@link runCli} puts in front of a command
- *  that has no prefix of its own (see {@link runCli}). */
+/** Bytes of the `XX|` reply tag {@link runCli} puts on every command: in
+ *  front of a command with no prefix of its own, in place of a caller's. */
 export const LOCAL_CLI_TAG_BYTES = 3;
 
 /** Longest command {@link runCli} takes, not counting leading spaces: the
  *  frame's 175 bytes less the 3-byte reply tag the session adds. A command
- *  carrying its own `XX|` prefix gets no tag, so it may use all 175. */
+ *  carrying its own `XX|` prefix has the tag written over that prefix, so it
+ *  may use all 175. */
 export const LOCAL_CLI_MAX_COMMAND_BYTES = LOCAL_CLI_MAX_FRAME_COMMAND_BYTES - LOCAL_CLI_TAG_BYTES;
 
 /** Longest reply: `strlen(reply_buf)` of `char reply_buf[166]` (fw:
@@ -92,7 +93,10 @@ export function decodeCliReply(frame: Buffer): string {
 // 3 bytes copied to the front of the reply (fw: companion_radio/
 // MyMesh.cpp:2071-2078, the same in companion-v1.18.0). runCli gives every
 // command such a tag and takes only the reply carrying it, so a stale reply
-// matches no waiter and is dropped.
+// matches no waiter and is dropped. Every tag on the wire is one the session
+// generated: a caller's own `XX|` prefix is replaced by a generated tag and
+// put back in front of the reply, so it can never collide with a generated
+// tag whose command timed out and whose reply is still on its way.
 
 /** Tag characters. A tag must not start with a space (the firmware skips
  *  leading spaces before looking for the prefix). */
@@ -100,6 +104,7 @@ const TAG_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 const TAG_COUNT = TAG_ALPHABET.length * TAG_ALPHABET.length;
 const PIPE = 0x7c;
 const SPACE = 0x20;
+const EMPTY = Buffer.alloc(0);
 
 /** Per-session reply-tag state. */
 export interface CompanionCliRuntime {
@@ -133,18 +138,21 @@ function nextTag(rt: CompanionCliRuntime): Buffer {
 
 /** The command runCli writes and the tag its reply must carry. */
 interface TaggedCommand {
-  /** Command text as written: leading spaces dropped, tag in front if added. */
+  /** Command text as written: leading spaces dropped, the generated tag in
+   *  front or in place of the caller's prefix. */
   text: Buffer;
-  /** The reply's first two bytes (the reply's third is `|`). */
+  /** The generated tag: the reply's first two bytes (its third is `|`). */
   tag: Buffer;
-  /** True when the session added the tag, so it is stripped from the reply. */
-  added: boolean;
+  /** The caller's own `XX|` prefix, put back in front of the reply text, or
+   *  null when the command had none. */
+  prefix: Buffer | null;
 }
 
 /** Tag `command` for runCli (see "Reply tagging" above). Leading spaces are
  *  dropped, as the firmware would before reading the prefix. A command that
- *  already carries an `XX|` prefix by the firmware's rule keeps it, and its
- *  reply is matched on that prefix and returned with it. Throws RangeError for
+ *  already carries an `XX|` prefix by the firmware's rule has a generated tag
+ *  written over it; the reply is matched on that tag and returned with the
+ *  caller's prefix in its place. Throws RangeError for
  *  a command with NUL, under 2 bytes once leading spaces are dropped (too
  *  short to tag: `XX|` plus one byte is not a prefix to the firmware), or over
  *  {@link LOCAL_CLI_MAX_COMMAND_BYTES} (175 when it has its own prefix). */
@@ -166,7 +174,8 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
         `CLI command must be at most ${LOCAL_CLI_MAX_FRAME_COMMAND_BYTES} UTF-8 bytes, got ${body.length}`,
       );
     }
-    return { text: body, tag: body.subarray(0, 2), added: false };
+    const tag = nextTag(rt);
+    return { text: Buffer.concat([tag, body.subarray(2)]), tag, prefix: Buffer.from(body.subarray(0, 3)) };
   }
   if (body.length > LOCAL_CLI_MAX_COMMAND_BYTES) {
     throw new RangeError(
@@ -175,7 +184,7 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
     );
   }
   const tag = nextTag(rt);
-  return { text: Buffer.concat([tag, Buffer.from([PIPE]), body]), tag, added: true };
+  return { text: Buffer.concat([tag, Buffer.from([PIPE]), body]), tag, prefix: null };
 }
 
 /** Run one line on the connected radio's own CLI and resolve its reply text,
@@ -183,8 +192,9 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
  *  CLI did not handle it. The session tags the command with a 2-character
  *  `XX|` prefix the firmware reflects, matches the reply on it and strips it,
  *  so a late reply to an earlier command is never taken for this one's. A
- *  command with its own `XX|` prefix is sent as is, matched on that prefix and
- *  resolved with it (e.g. `'ab|Unknown command'`). */
+ *  command with its own `XX|` prefix is sent with the session's tag in place
+ *  of that prefix and resolved with the caller's prefix restored (e.g.
+ *  `'ab|Unknown command'`); the radio never sees the caller's prefix. */
 export async function runCli(ctx: FeatureContext, command: string, opts: LocalCliOptions = {}): Promise<string> {
   // Gate on DEVICE_INFO from this connection only: the session model keeps the
   // previous connection's version, and the radio may have been upgraded since.
@@ -199,7 +209,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   const { signal } = opts;
   if (signal?.aborted) throw signal.reason;
   const rt = ctx.rt.companionCli;
-  const { text, tag, added } = tagCommand(rt, command);
+  const { text, tag, prefix } = tagCommand(rt, command);
   // `text` is `command`'s UTF-8 from a character boundary, with an ASCII tag.
   const frame = encodeRunCliCommand(text.toString('utf8'));
   const key = tagKey(tag);
@@ -217,7 +227,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
         match: matchesTag,
       })
       .then(
-        (f) => decodeCliReply(added ? Buffer.concat([f.subarray(0, 1), f.subarray(1 + LOCAL_CLI_TAG_BYTES)]) : f),
+        (f) => decodeCliReply(Buffer.concat([f.subarray(0, 1), prefix ?? EMPTY, f.subarray(1 + LOCAL_CLI_TAG_BYTES)])),
         (err: unknown) => {
           if (!(err instanceof ProtocolError)) throw err;
           throw new ProtocolError(

@@ -21,6 +21,8 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `runCli('get tz.offset')` → `'> 0.0'`. Nothing goes on the air. The session
   tags each command with an `XX|` prefix the firmware reflects, so a late
   reply to a timed-out command is dropped rather than answering the next one.
+  A caller's own `XX|` prefix is replaced on the wire by a session tag and
+  restored on the reply, so it can't collide with one.
   New `Protocol.CMD.RUN_CLI_COMMAND` (66) and `Protocol.RESP.CLI_REPLY` (29),
   `Models.LOCAL_CLI_TIMEOUT_MS` (5 s), the `Features.LocalCliOptions` type, and
   `Features.LOCAL_CLI_MAX_COMMAND_BYTES` (172) and
@@ -71,6 +73,15 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **`encodeAddUpdateContact` throws on an all-zero public key.** That is the
   key of an empty firmware slot. v1.19 skips such slots in every lookup, so
   each write would add a contact that can never be found or removed.
+- **A disconnect right after `start()` tears the connection down.** On a
+  transport already connected at `start()`, the session accepted commands at
+  once but recorded the connection a microtask later, so a link drop in
+  between ended nothing: a telemetry grant from the dead link still
+  installed a subscription, and the firmware ver code read on it gated
+  `runCli` on the next connection. The session now owns the connection
+  before `start()` returns. The `'connected'` broadcast and handshake are
+  still deferred a microtask; a `stop()` in the same tick as `start()` now
+  fails in-flight requests as it does for any connection.
 
 ### For consumers
 

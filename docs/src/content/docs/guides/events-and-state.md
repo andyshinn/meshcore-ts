@@ -235,16 +235,16 @@ skips leading spaces before it looks for a prefix, so the session drops them
 too.
 
 If a command already starts with its own prefix by the firmware's rule (more
-than 4 bytes, `|` as the third byte, e.g. `ab|get name`), the session sends it
-as is and matches the reply on that prefix. The prefix stays on the reply
-(`'ab|> MyNode'`, `'ab|Unknown command'`). Keep such prefixes unique among
-your commands: a late reply to an earlier command with the same prefix would
-answer a later one.
+than 4 bytes, `|` as the third byte, e.g. `ab|get name`), the session writes
+its own tag over that prefix, matches the reply on the tag, and puts your
+prefix back on the reply (`'ab|> MyNode'`, `'ab|Unknown command'`). Your
+prefix never reaches the radio, so it can't collide with a session tag or
+with another command's prefix, and a late reply can't answer it.
 
 `command` must not contain NUL. Once leading spaces are dropped it must be 2
 to 172 UTF-8 bytes (`Features.LOCAL_CLI_MAX_COMMAND_BYTES`): one frame holds
-175, and the tag takes 3. A command with its own prefix takes no tag and may
-be 175 bytes. Anything else throws a `RangeError` before sending.
+175, and the tag takes 3. A command with its own prefix has the tag written
+over it, so it may be 175 bytes. Anything else throws a `RangeError` before sending.
 
 Against a radio that reported an older firmware ver code on the current
 connection, `runCli` throws before sending. Until `DEVICE_INFO` arrives on the
