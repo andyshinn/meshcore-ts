@@ -16,13 +16,13 @@ import {
   emitDiscovered,
   encodeAddUpdateContact,
   encodeContactRecordRewrite,
-  encodeGetContacts,
   encodeRemoveContact,
   encodeResetPath,
   failPendingContactByKey,
   getContactByKey,
   packOutPathLen,
   removeContact,
+  requestContacts,
   resetContactsIter,
   scheduleContactsResync,
   upsertContact,
@@ -1410,7 +1410,7 @@ export class MeshCoreSession {
       // very fast END_OF_CONTACTS can't race past us.
       const contactsStart = this.armWaiter('contactsStartWaiter', CONTACTS_START_WAIT_MS);
       const contactsDone = this.armWaiter('contactsDoneWaiter', CONTACTS_DONE_WAIT_MS);
-      await this.ctx.writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
+      await requestContacts(this.ctx, (ack) => {
         this.log.warn(`handshake GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
       // A probe still waiting when GET_CONTACTS is answered lost its reply;
@@ -1872,7 +1872,7 @@ export class MeshCoreSession {
     return this.withSyncLock(async () => {
       const start = this.armWaiter('contactsStartWaiter', CONTACTS_START_WAIT_MS);
       const done = this.armWaiter('contactsDoneWaiter', CONTACTS_DONE_WAIT_MS);
-      await this.ctx.writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
+      await requestContacts(this.ctx, (ack) => {
         this.log.warn(`GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
       await start;
