@@ -24,4 +24,5 @@ export type {
   UnsubscribeTelemetryOptions,
 } from './features/repeaterAdmin';
 export type { SelfInfo } from './features/selfInfo';
+export { PUSH_TAG_MIN_CLOCK_DISTANCE } from './features/telemetrySubscriptions';
 export type { TuningParams } from './features/tuning';

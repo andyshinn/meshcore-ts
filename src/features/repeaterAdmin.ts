@@ -440,6 +440,7 @@ function sendTaggedReq(
     const entry = parkAdminSent(ctx, label, {
       onSent: (sent) => {
         const tag = sent.expectedAckHex;
+        telemetrySubscriptions.noteRequestTag(ctx, tag);
         // The radio now tracks this request, aborted or not, so it supersedes
         // the previous holder either way. This request's own reply stays
         // matchable by tag when a newer request replaces it (the radio pushes
@@ -630,6 +631,7 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     // request still takes the radio's one mesh-request slot.
     onSent: (sent) => {
       claimMeshRequestSlot(ctx, () => {});
+      telemetrySubscriptions.noteRequestTag(ctx, sent.expectedAckHex);
       awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
     },
     fail: (err) => {
@@ -921,9 +923,11 @@ export interface SubscribeTelemetryOptions {
   /** Requested length, seconds (1..65535). Default 3600
    *  (`Protocol.TELEM_SUBSCRIBE_MAX_SECS`, the most a 1.19 repeater grants). */
   timeoutSecs?: number;
-  /** u32 to tag pushes with, 0x80000000..0xFFFFFFFF (lower values could equal
-   *  a request tag the radio takes from its clock). Default: a random one. Must
-   *  not belong to another contact's subscription. */
+  /** u32 to tag pushes with. Default: a random tag on the far side of the u32
+   *  space from the radio's clock. A custom tag must be at least 2^29
+   *  (`Features.PUSH_TAG_MIN_CLOCK_DISTANCE`, ~17 years of seconds) away from
+   *  the radio's clock, because the radio tags its own requests with its clock
+   *  time, and must not belong to another contact's subscription. */
   pushTag?: number;
   /** How long to wait for the node's reply. Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
   replyTimeoutMs?: number;
@@ -957,9 +961,10 @@ export async function subscribeTelemetry(
   opts: SubscribeTelemetryOptions,
 ): Promise<SubscribeTelemetryResult> {
   const pushTag = opts.pushTag ?? telemetrySubscriptions.newPushTag(ctx);
-  if (pushTag < telemetrySubscriptions.PUSH_TAG_MIN) {
+  if (!telemetrySubscriptions.pushTagClearOfClock(ctx, pushTag)) {
     throw new RangeError(
-      `push tag ${pushTag} is below 0x80000000: it could equal a request tag the radio takes from its clock`,
+      `push tag ${pushTag} is within 2^29 of the radio's clock (${telemetrySubscriptions.radioClockEstimate(ctx)}): ` +
+        'it could equal a request tag the radio takes from its clock',
     );
   }
   const reqData = buildSubscribeReqData({
@@ -974,18 +979,16 @@ export async function subscribeTelemetry(
   if (!contact.ok) throw new Error(contact.error);
   const timeoutMs = opts.replyTimeoutMs ?? ADMIN_REPLY_TIMEOUT_MS;
   const ticket = telemetrySubscriptions.beginSubscribe(ctx, contactKey, pushTag);
+  // Aborted before the write: the request never leaves. Aborted any later, it
+  // may already be queued on the radio (RESP_SENT can still be on its way).
+  const preAborted = opts.signal?.aborted === true;
   let body: Buffer;
-  let onAir = false;
   try {
-    body = await sendBinaryReq(ctx, contactKey, reqData, {
-      timeoutMs,
-      signal: opts.signal,
-      onSent: () => {
-        onAir = true;
-      },
-    });
+    body = await sendBinaryReq(ctx, contactKey, reqData, { timeoutMs, signal: opts.signal });
   } catch (err) {
-    telemetrySubscriptions.completeSubscribe(ctx, ticket, { failed: true, onAir });
+    // RESP_ERR: the radio refused to send it.
+    const mayHaveReachedNode = !preAborted && !(err instanceof ProtocolError);
+    telemetrySubscriptions.completeSubscribe(ctx, ticket, { failed: true, mayHaveReachedNode });
     if (err instanceof Error && /timed out/.test(err.message)) {
       throw new Error(
         `telemetry subscribe to ${contactKey}: no reply within ${timeoutMs}ms (repeaters before firmware 1.19 ` +
@@ -996,7 +999,11 @@ export async function subscribeTelemetry(
     throw err;
   }
   const reply = parseSubscribeReply(body);
-  const tracked = telemetrySubscriptions.completeSubscribe(ctx, ticket, reply ? { reply } : { failed: true, onAir: true });
+  const tracked = telemetrySubscriptions.completeSubscribe(
+    ctx,
+    ticket,
+    reply ? { reply } : { failed: true, mayHaveReachedNode: true },
+  );
   if (!reply) throw new Error(`telemetry subscribe to ${contactKey}: reply too short (${body.length}B)`);
   if (!reply.granted) return { ...reply, pushTag, expiresAt: null };
   const expiresAt = tracked?.pushTag === pushTag ? tracked.expiresAt : Date.now() + reply.expirySecs * 1000;
@@ -1238,7 +1245,7 @@ export async function repeaterTracePath(
   const tagHex = Buffer.alloc(4);
   tagHex.writeUInt32LE(opts.tag >>> 0, 0);
   const tag = tagHex.toString('hex');
-  const wait = ctx.admin.awaitTag<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
+  const wait = ctx.admin.awaitTag<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS, 'trace');
   // As in repeaterLogin: a RESP_ERR may reject `wait` mid-write.
   wait.catch(() => {});
   // CMD_SEND_TRACE_PATH answers with RESP_SENT (or RESP_ERR ILLEGAL_ARG /
@@ -1246,14 +1253,14 @@ export async function repeaterTracePath(
   const slot = parkAdminSent(ctx, 'trace', {
     onSent: () => {},
     fail: (err) => {
-      if (err instanceof ProtocolError) ctx.admin.rejectTag(tag, err);
+      if (err instanceof ProtocolError) ctx.admin.rejectTag(tag, err, 'trace');
     },
   });
   try {
     await ctx.writeFrame(buildSendTracePath({ tag: opts.tag, authCode: opts.authCode, flags: opts.flags, path }));
   } catch (err) {
     unparkAdminSent(ctx, slot);
-    ctx.admin.rejectTag(tag, err as Error);
+    ctx.admin.rejectTag(tag, err as Error, 'trace');
   }
   return wait;
 }
@@ -1389,7 +1396,7 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.TRACE_DATA) {
       const parsed = parseTraceData(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed);
+      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed, 'trace');
       return;
     }
     if (code === PUSH.RAW_DATA) {

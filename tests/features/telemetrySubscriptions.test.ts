@@ -7,6 +7,7 @@ import {
   getTelemetrySubscriptions,
   registerAdminHooks,
   repeaterAdminFeature,
+  repeaterTracePath,
   sendBinaryReq,
   subscribeTelemetry,
   unsubscribeTelemetry,
@@ -99,8 +100,9 @@ describe('subscribeTelemetry', () => {
     expect(reqData.readUInt16LE(5)).toBe(900);
     expect(reqData[8]).toBe(4);
     expect(reqData.subarray(9).toString('hex')).toBe('01740005');
-    // Default push tags sit above any RTC-time request tag.
-    expect(pushTag).toBeGreaterThanOrEqual(0x80000000);
+    // Default push tags sit far from the radio clock (no request tag seen yet: host clock).
+    const d = Math.abs(pushTag - Math.floor(Date.now() / 1000));
+    expect(Math.min(d, 2 ** 32 - d)).toBeGreaterThanOrEqual(2 ** 30);
 
     binaryResp(ctx, '01000000', grant(900, '#west'));
     const res = await p;
@@ -192,6 +194,24 @@ describe('subscribeTelemetry', () => {
     expect(pushes).toEqual([]);
   });
 
+  it('a push with a trace tag does not resolve the trace', async () => {
+    const { ctx, writes, pushes } = setup();
+    const sub = startSubscribe(ctx, writes, KEY, '01000000');
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await sub.p;
+    const trace = repeaterTracePath(ctx, { tag: sub.pushTag, authCode: 7, pathHex: 'aa' });
+    sent(ctx, '02000000');
+    binaryResp(ctx, u32Hex(sub.pushTag), pushBody(1));
+    expect(pushes).toHaveLength(1);
+    const traceFrame = Buffer.alloc(13);
+    traceFrame[0] = PUSH.TRACE_DATA;
+    traceFrame.writeUInt32LE(sub.pushTag, 4);
+    traceFrame.writeUInt32LE(7, 8);
+    traceFrame.writeInt8(20, 12);
+    repeaterAdminFeature.handle(PUSH.TRACE_DATA, traceFrame, ctx);
+    await expect(trace).resolves.toMatchObject({ tagHex: u32Hex(sub.pushTag), finalSnrDb: 5 });
+  });
+
   it('ignores binary responses whose tag is no subscription', async () => {
     const { ctx, pushes } = setup();
     binaryResp(ctx, 'deadbeef', pushBody(1));
@@ -211,7 +231,7 @@ describe('subscribeTelemetry', () => {
   it('rejects a push tag in the range of the radio clock-based request tags', async () => {
     const { ctx, writes } = setup();
     await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, pushTag: 0x6a000000 })).rejects.toThrow(
-      /below 0x80000000/,
+      /within 2\^29 of the radio's clock/,
     );
     expect(writes).toEqual([]);
     expect(ctx.rt.telemSubs.byContact.size).toBe(0);
@@ -257,6 +277,66 @@ describe('subscribeTelemetry', () => {
     binaryResp(ctx, u32Hex(second.pushTag), pushBody(2));
     binaryResp(ctx, u32Hex(first.pushTag), pushBody(1));
     expect(pushes.map((p) => p.timestamp)).toEqual([2, 1]);
+  });
+
+  it('a newer refusal arriving first only re-tags the older grant', async () => {
+    const { ctx, writes, pushes } = setup();
+    const grantReq = startSubscribe(ctx, writes, KEY, '01000000');
+    const refusedReq = startSubscribe(ctx, writes, KEY, '02000000');
+    binaryResp(ctx, '02000000', REFUSAL);
+    await expect(refusedReq.p).resolves.toMatchObject({ granted: false });
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await expect(grantReq.p).resolves.toMatchObject({ granted: true });
+    // The node keeps the grant's expiry but pushes under the refused request's tag.
+    expect(getTelemetrySubscription(ctx, KEY)).toMatchObject({ expirySecs: 600, pushTag: refusedReq.pushTag });
+    binaryResp(ctx, u32Hex(refusedReq.pushTag), pushBody(1));
+    expect(pushes).toHaveLength(1);
+  });
+
+  it('an older grant does not discard a newer unanswered request tag', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes, pushes } = setup();
+    const older = startSubscribe(ctx, writes, KEY, '01000000');
+    await vi.advanceTimersByTimeAsync(1_000);
+    const newer = startSubscribe(ctx, writes, KEY, '02000000', { replyTimeoutMs: 2_000 });
+    const failed = expect(newer.p).rejects.toThrow(/no reply/);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await failed;
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await older.p;
+    binaryResp(ctx, u32Hex(newer.pushTag), pushBody(2));
+    expect(pushes.map((p) => p.timestamp)).toEqual([2]);
+  });
+
+  it('a renewal aborted after its write keeps its tag routed', async () => {
+    const { ctx, writes, pushes } = setup();
+    const first = startSubscribe(ctx, writes, KEY, '01000000');
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await first.p;
+    const ac = new AbortController();
+    const renewal = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: ac.signal });
+    const tag = writes[writes.length - 1].subarray(33).readUInt32LE(1);
+    ac.abort();
+    await expect(renewal).rejects.toBeDefined();
+    sent(ctx, '02000000'); // the radio had queued it after all
+    binaryResp(ctx, u32Hex(tag), pushBody(3));
+    expect(pushes.map((p) => p.timestamp)).toEqual([3]);
+  });
+
+  it('picks push tags far from the radio clock, as seen in its request tags', async () => {
+    const { ctx, writes } = setup();
+    // A radio clock set forward past 2038.
+    const clock = 0xc0000000;
+    const req = sendBinaryReq(ctx, KEY2, Buffer.from([0x05, 0, 0]));
+    sent(ctx, u32Hex(clock));
+    binaryResp(ctx, u32Hex(clock), Buffer.alloc(0));
+    await req;
+    await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, pushTag: clock + 1000 })).rejects.toThrow(RangeError);
+    const sub = startSubscribe(ctx, writes, KEY, u32Hex(clock + 1));
+    const d = Math.abs(sub.pushTag - clock);
+    expect(Math.min(d, 2 ** 32 - d)).toBeGreaterThanOrEqual(2 ** 30);
+    binaryResp(ctx, u32Hex(clock + 1), grant(60, 'x'));
+    await sub.p;
   });
 
   it('the expiry timer does not keep the process alive', async () => {
