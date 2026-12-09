@@ -173,6 +173,51 @@ describe('removed messages stay removed when re-delivered', () => {
     expect(upserted).toHaveLength(1);
     expect(session.state.getMessage(id)).toBeUndefined();
   });
+  it('a late RX-log copy of a suppressed delivery is absorbed, not left buffered', () => {
+    const channel = {
+      key: 'ch:Diamond',
+      name: 'Diamond',
+      kind: 'public' as const,
+      idx: 2,
+      secretHex: '00112233445566778899aabbccddeeff',
+    };
+    const ts = 1_768_616_500;
+    const body = 'Alice: hello diamond';
+    const cipher = encryptGrpTxt(channel.secretHex, { timestampUnix: ts, body });
+    const logRx = (path: number[]): Buffer => {
+      const header = (0x05 << 2) | 0x01; // GRP_TXT, FLOOD
+      const mesh = Buffer.concat([
+        Buffer.from([header, path.length & 0x3f, ...path, channelHashFor(channel.secretHex)]),
+        Buffer.from(cipher, 'hex'),
+      ]);
+      return Buffer.concat([Buffer.from([0x88, 20, -60 & 0xff]), mesh]);
+    };
+    const frame = channelMsgV3(channel.idx, ts, body);
+    frame[5] = 1; // flood, 1 hop
+    const open = () => {
+      const { session, transport } = makeSession();
+      transport.setState('connected');
+      session.state.setChannels([channel]);
+      session.rt.channels.channelByIdx.set(channel.idx, channel);
+      const upserted: Message[] = [];
+      session.events.on('messageUpserted', (m: Message) => upserted.push(m));
+      return { session, transport, upserted };
+    };
+
+    // Learn the id in an earlier session, as the consumer's database would.
+    const earlier = open();
+    deliver(earlier.transport, frame);
+    const id = earlier.upserted[0].id;
+
+    const { session, transport, upserted } = open();
+    session.state.suppressMessageIds([id]);
+    deliver(transport, logRx([0xc1]));
+    deliver(transport, frame); // suppressed delivery consumes its 1-hop copy
+    deliver(transport, logRx([0xd1, 0xd2, 0xd3])); // later copy, longer route
+    expect(upserted).toEqual([]);
+    expect(session.state.getMessage(id)).toBeUndefined();
+    expect(session.rt.meshObs.size()).toBe(0);
+  });
 });
 
 describe('placeholder reconciliation respects removals made by listeners', () => {

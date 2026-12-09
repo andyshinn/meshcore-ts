@@ -330,15 +330,11 @@ export const channelMessagesFeature: Feature = {
     // A re-delivery of a stored message keeps its first reception's hops /
     // direct; its paths are unioned in by upsertMessage.
     const stored = ctx.state.upsertMessage(message);
-    if (!stored) {
-      // The consumer removed this id (SessionState.removeMessage): don't store
-      // or announce it, and don't track it for late path copies.
-      ctx.log.debug(`channel msg ${id} suppressed`);
-      if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
-      return;
-    }
     // Remember the delivery so a copy that arrives later over a longer route
-    // (its 0x88 frame lands after this handler ran) is still merged in.
+    // (its 0x88 frame lands after this handler ran) is still merged in. Done
+    // for a suppressed delivery too: its late copies are then absorbed
+    // (attributeObservation finds no row and drops them) instead of sitting
+    // in meshObs.
     if (channelHashByte != null) {
       ctx.rt.recentInboundChannelMsgs.register({
         messageId: id,
@@ -350,6 +346,13 @@ export const channelMessagesFeature: Feature = {
         deliveredAt: Date.now(),
         fingerprint,
       });
+    }
+    if (!stored) {
+      // The consumer removed this id (SessionState.removeMessage): don't store
+      // or announce it.
+      ctx.log.debug(`channel msg ${id} suppressed`);
+      if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
+      return;
     }
     // Emit the stored row, as a DM does: it carries timesHeard and merged paths.
     ctx.events.emit('messageUpserted', ctx.state.getMessage(id) ?? message);
