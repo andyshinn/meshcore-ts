@@ -62,9 +62,6 @@ export interface DmSendSlot extends SentWaiter {
   id: string;
   /** RESP_SENT wait, then (once a tombstone) the tombstone's expiry. */
   timer: ReturnType<typeof setTimeout>;
-  /** A CLI send's metadata, kept on its tombstone: the late RESP_ERR the
-   *  tombstone drops is that send's own rejection, so it still fails it. */
-  lateCli?: CliSendMeta;
 }
 
 /** A CLI send's identity on the DM send FIFO. */
@@ -83,10 +80,6 @@ export interface CliSendMeta {
    *  `error` is the failure itself when one exists — a {@link ProtocolError}
    *  carrying the firmware's error byte when the radio answered RESP_ERR. */
   onState?: (state: CliSendPhase, reason?: string, error?: Error) => void;
-  /** True once the command has settled (its reply arrived, or it timed out or
-   *  was aborted). A disconnect then reports nothing for its tombstone: the
-   *  send's fate is no longer news to the caller. */
-  isSettled?: () => boolean;
   /** True once the repeater's reply arrived. The reply proves the send went
    *  out, so a later 'failed' (a RESP_ERR or a disconnect reaching its FIFO
    *  slot after a lost RESP_SENT) is not this send's and is not reported. */
@@ -328,18 +321,18 @@ export function enqueueDmSend(ctx: FeatureContext, id: string): void {
  *  decides what happens to it. */
 function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
-  // A CLI send's id is unique to this slot, and no reply will reach it through
-  // the map now (a tombstone drops it), so free its tag here or it is never
-  // freed. The tombstone keeps the metadata: a late RESP_ERR it drops is the
-  // send's own rejection, and a reply-expecting command is still waiting.
-  const cli = ctx.rt.dm.cliSends.get(slot.id);
+  // A CLI send's id is unique to this slot, and no reply will reach it now
+  // (a tombstone drops it), so free its tag here or it is never freed. A
+  // reply-expecting command keeps waiting for the repeater's answer: a late
+  // RESP_ERR the tombstone drops can't be told apart from the late answer of
+  // another command (one that timed out and left no waiter), so it doesn't
+  // reject the command.
   ctx.rt.dm.cliSends.delete(slot.id);
   if (slot.replyMaybeTaken) {
     removeDmSlot(ctx, slot);
     return;
   }
   slot.tombstone = true;
-  slot.lateCli = cli;
   slot.timer = setTimeout(() => removeDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
 }
 
@@ -613,37 +606,12 @@ function reportCliState(
 /** Fail the oldest in-flight send (a RESP_ERR the DM queue owns). Pass the
  *  failure as an Error (the session passes a ProtocolError carrying the
  *  firmware's error byte) so a CLI send can reject with it; a DM only records
- *  the 'failed' state either way.
- *
- *  `othersWaiting`: another command, on any queue, also waits for a
- *  RESP_SENT / RESP_OK / RESP_ERR. A tombstone then can't tell whether the
- *  RESP_ERR it drops is its own send's (late) or the other command's (its own
- *  answer lost), so it doesn't reject its CLI send on it. */
-export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, othersWaiting = false): void {
+ *  the 'failed' state either way. */
+export function failOldestDmSend(ctx: FeatureContext, reason: string | Error): void {
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
-  const head = ctx.rt.dm.dmSendQueue[0];
-  const lateCli = head?.tombstone ? head.lateCli : undefined;
-  // Any command written after the tombstone could own this RESP_ERR — even one
-  // no longer waiting (a getContactByKey that timed out leaves no waiter but
-  // can still be answered late) — so only a tombstone that is the newest
-  // stamped write takes it.
-  const newerWrites = head !== undefined && ctx.rt.replyOrder.next - 1 > head.seq;
-  const ambiguous = othersWaiting || newerWrites || ctx.rt.dm.dmSendQueue.length > 1;
   const messageId = takeDmSend(ctx)?.id;
-  if (!messageId) {
-    // A CLI send whose RESP_SENT wait timed out: this late RESP_ERR, which its
-    // tombstone just dropped, is still its rejection. A fire-and-forget send
-    // already rejected on that timeout; a reply-expecting one would otherwise
-    // wait out its whole reply timeout. When another command could own the
-    // RESP_ERR, leave the send waiting for its reply instead.
-    if (head && lateCli && !ambiguous) {
-      head.lateCli = undefined;
-      reportCliState(ctx, head.id, lateCli, 'failed', text, error);
-      ctx.log.warn(`late send failure id=${head.id}: ${text}`);
-    }
-    return;
-  }
+  if (!messageId) return;
   emitSendState(ctx, messageId, 'failed', text, error);
   ctx.log.warn(`send failed id=${messageId}: ${text}`);
 }
@@ -654,13 +622,7 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
   while (queue.length > 0) {
     const slot = queue.shift() as DmSendSlot;
     clearTimeout(slot.timer);
-    if (slot.tombstone) {
-      // A CLI send still in its tombstone window was never confirmed sent;
-      // fail it with the disconnect reason, as before its RESP_SENT wait
-      // expired. (A fire-and-forget one already rejected; its hook is a no-op.)
-      if (slot.lateCli && !slot.lateCli.isSettled?.()) reportCliState(ctx, slot.id, slot.lateCli, 'failed', reason);
-      continue;
-    }
+    if (slot.tombstone) continue;
     emitSendState(ctx, slot.id, 'failed', reason);
     ctx.log.warn(`send failed id=${slot.id}: ${reason}`);
   }

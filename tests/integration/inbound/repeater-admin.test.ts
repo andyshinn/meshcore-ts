@@ -288,6 +288,40 @@ describe('repeater administration', () => {
     await expect(cli).resolves.toBe('v1.2.3');
   });
 
+  it("an earlier timed-out getContactByKey's late RESP_ERR does not fail a tombstoned CLI send (#4)", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+
+    const lookup = session.getContactByKey('bb'.repeat(32));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const cli = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    // Neither answer arrives in time: the lookup gives up at 5 s, the CLI
+    // send's slot turns tombstone at 6 s.
+    await vi.advanceTimersByTimeAsync(5_100);
+    await expect(lookup).resolves.toBeNull();
+
+    deliver(transport, Buffer.from([0x01, 0x02])); // the lookup's late NOT_FOUND
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, cliReply(PREFIX, 'v1.2.3'));
+    await expect(cli).resolves.toBe('v1.2.3');
+  });
+
+  it('a later command whose write failed does not keep a radio rejection from the CLI send (#4)', async () => {
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+
+    const cli = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    const send = transport.send.bind(transport);
+    transport.send = () => Promise.reject(new Error('link busy'));
+    await expect(session.getContactByKey('bb'.repeat(32))).rejects.toThrow();
+    transport.send = send;
+
+    deliver(transport, Buffer.from([0x01, 0x02])); // the CLI send's own NOT_FOUND
+    await expect(cli).rejects.toThrow(/NOT_FOUND/);
+  });
+
   it("an answered CLI command is not reported 'failed' when its RESP_SENT was lost (#4)", async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();
