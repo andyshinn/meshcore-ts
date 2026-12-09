@@ -255,11 +255,16 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   // a write still pending may reach the radio long after, so the hold-back
   // must run from then. On serial that is when the port hands the bytes to the
   // OS (Transport.whenWritten), not when send() queues them.
+  // An answered command's bytes reached the radio, so its tag is freed
+  // without waiting for the write to report.
   let answered = false;
   let done = false;
   let written = false;
+  let released = false;
   const release = () => {
-    if (done && written) releaseTag(rt, key, answered);
+    if (released || !done || !(written || answered)) return;
+    released = true;
+    releaseTag(rt, key, answered);
   };
   const matchesTag = (f: Buffer) => f.length >= 4 && f[1] === tag[0] && f[2] === tag[1] && f[3] === PIPE;
 

@@ -7,10 +7,11 @@ export interface Transport {
    *  frame is queued, before its bytes leave the host (see whenWritten). */
   send(bytes: Uint8Array): Promise<void>;
   /** Optional. For a transport whose send() resolves once the frame is
-   *  queued: resolves when every frame whose send() has resolved by the call
-   *  has left the host's queue (handed to the OS, or failed). The session
-   *  waits on it only to time runCli's tag hold-back, never to time a
-   *  command. Without it, a frame counts as written when send() resolves. */
+   *  queued: resolves when every frame passed to send() so far has left the
+   *  host's queue (handed to the OS, or failed). The session calls it in the
+   *  same tick as send(), so later frames are not waited on, and only to time
+   *  runCli's tag hold-back, never a command. Without it, a frame counts as
+   *  written when send() resolves. */
   whenWritten?(): Promise<void>;
   /** Each chunk is ONE complete companion frame (a BLE notification payload). */
   onData(cb: (chunk: Uint8Array) => void): void;

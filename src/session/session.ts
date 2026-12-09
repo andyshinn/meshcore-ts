@@ -695,6 +695,9 @@ export class MeshCoreSession {
         { once: true },
       );
       const write = this.writeFrame(frame);
+      // writeFrame hands the frame to transport.send() synchronously, so this
+      // covers it and the frames before it, not any written after.
+      const written = onWriteSettled ? this.transport.whenWritten?.() : undefined;
       write.catch((err) => {
         // A write that fails after the timeout never reached the radio, so no
         // answer is coming for its tombstone.
@@ -717,7 +720,7 @@ export class MeshCoreSession {
         // the bytes left the host; only this callback waits for it.
         write
           .then(
-            () => this.transport.whenWritten?.(),
+            () => written,
             () => undefined,
           )
           .then(writeSettled, writeSettled);

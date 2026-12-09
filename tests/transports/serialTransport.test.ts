@@ -206,10 +206,10 @@ describe('SerialTransport', () => {
       expect(await isSettled(written)).toBe(true);
     });
 
-    it('keeps waiting when the first callback comes within the grace', async () => {
+    it('keeps waiting once a port not known to call back has called back', async () => {
       vi.useFakeTimers();
       const port = new CallbackPort();
-      const t = new SerialTransport(port);
+      const t = new SerialTransport(port, { writeCallback: false });
       await t.send(Uint8Array.from([1]));
       await t.send(Uint8Array.from([2]));
       const written = t.whenWritten();
@@ -218,6 +218,44 @@ describe('SerialTransport', () => {
       expect(await isSettled(written)).toBe(false);
       port.finish();
       expect(await isSettled(written)).toBe(true);
+    });
+
+    // Regression (cross-review): node-serialport's first write stalled before
+    // any callback ran, so the port was not yet known to call back, and the
+    // grace ended the wait with the write still queued.
+    it('waits past the grace for a stalled first write on a port that declares the callback', async () => {
+      vi.useFakeTimers();
+      const port = new CallbackPort(); // write(bytes, cb): declares it
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      const written = t.whenWritten();
+      vi.advanceTimersByTime(10 * SERIAL_WRITE_CALLBACK_GRACE_MS);
+      expect(await isSettled(written)).toBe(false);
+      port.finish();
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('writeCallback overrides what port.write declares', async () => {
+      vi.useFakeTimers();
+      const declared = new CallbackPort();
+      const told = new SerialTransport(declared, { writeCallback: false });
+      await told.send(Uint8Array.from([1]));
+      const gaveUp = told.whenWritten();
+      vi.advanceTimersByTime(SERIAL_WRITE_CALLBACK_GRACE_MS);
+      expect(await isSettled(gaveUp)).toBe(true);
+
+      // A port whose write takes rest parameters declares none.
+      const undeclared = new CallbackPort();
+      const inner = undeclared.write.bind(undeclared);
+      undeclared.write = (...args: [Uint8Array, ((err?: Error | null) => void)?]) => inner(...args);
+      expect(undeclared.write.length).toBe(0);
+      const trusted = new SerialTransport(undeclared, { writeCallback: true });
+      await trusted.send(Uint8Array.from([1]));
+      const waits = trusted.whenWritten();
+      vi.advanceTimersByTime(10 * SERIAL_WRITE_CALLBACK_GRACE_MS);
+      expect(await isSettled(waits)).toBe(false);
+      undeclared.finish();
+      expect(await isSettled(waits)).toBe(true);
     });
 
     it('does not keep writes forever on a port that never calls back', async () => {

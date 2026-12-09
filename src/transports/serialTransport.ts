@@ -8,9 +8,11 @@ import { encodeSerialFrame, SerialDeframer } from './serialFraming';
  */
 export interface SerialPortLike {
   /** node-serialport returns a boolean, ignored. `cb` runs once the bytes are
-   *  handed to the OS, or the write fails (node-serialport's write callback);
-   *  a port may ignore it (whenWritten then waits at most
-   *  SERIAL_WRITE_CALLBACK_GRACE_MS, 10 s). */
+   *  handed to the OS, or the write fails (node-serialport's write callback).
+   *  A port that declares the parameter (`write.length >= 2`, as
+   *  node-serialport's does) must call it: until it does, runCli holds the
+   *  frame's reply tag. A port that omits it may still call it; see
+   *  SerialTransportOptions.writeCallback. */
   write(bytes: Uint8Array, cb?: (err?: Error | null) => void): unknown;
   readonly isOpen?: boolean;
   on(event: 'data', cb: (chunk: Uint8Array) => void): unknown;
@@ -19,10 +21,21 @@ export interface SerialPortLike {
 }
 
 /** How long {@link SerialTransport.whenWritten} waits for a write callback from
- *  a port that has not yet called one. A port may ignore `write`'s callback,
- *  and waiting for it would hold runCli's reply tags forever; once a port has
- *  called one, whenWritten waits for its callbacks however long they take. */
+ *  a port not known to call one (see SerialTransportOptions.writeCallback):
+ *  such a port may ignore it, and waiting would hold runCli's reply tags
+ *  forever. Once such a port calls one, it is known to. */
 export const SERIAL_WRITE_CALLBACK_GRACE_MS = 10_000;
+
+export interface SerialTransportOptions {
+  maxFrameBytes?: number;
+  /** Whether the port calls `write`'s callback for every write. When true,
+   *  whenWritten waits for the callbacks however long they take (a write
+   *  queued on a stalled or closed port keeps runCli's tag held). When false,
+   *  it waits at most {@link SERIAL_WRITE_CALLBACK_GRACE_MS} until the port
+   *  first calls one. Default: whether `port.write` declares the callback
+   *  parameter (`write.length >= 2`), true for node-serialport. */
+  writeCallback?: boolean;
+}
 
 /**
  * Transport that frames the MeshCore serial protocol over a duck-typed port.
@@ -39,12 +52,13 @@ export class SerialTransport implements Transport {
   /** Writes whose callback has not run, by number (ascending) to the
    *  `performance.now()` time each was issued. */
   private readonly unwritten = new Map<number, number>();
-  /** True once the port has called a write callback. */
-  private reportsWrites = false;
+  /** True when the port is known to call write callbacks: declared, or seen. */
+  private reportsWrites: boolean;
   private writtenWaiters: { upTo: number; resolve: () => void }[] = [];
 
-  constructor(port: SerialPortLike, opts?: { maxFrameBytes?: number }) {
+  constructor(port: SerialPortLike, opts?: SerialTransportOptions) {
     this.port = port;
+    this.reportsWrites = opts?.writeCallback ?? port.write.length >= 2;
     this.deframer = new SerialDeframer({ maxFrameBytes: opts?.maxFrameBytes });
     // No open-assumption: serialport opens asynchronously after construction.
     this.state = port.isOpen ? 'connected' : 'connecting';
@@ -99,10 +113,10 @@ export class SerialTransport implements Transport {
     }
   }
 
-  /** Resolves when every frame sent so far has been handed to the OS (or its
-   *  write failed), by the port's write callbacks. Not the radio receiving
-   *  it: the OS may still buffer the bytes. A port that has never called a
-   *  write callback is waited on for at most
+  /** Resolves when every frame passed to send() so far has been handed to the
+   *  OS (or its write failed), by the port's write callbacks. Not the radio
+   *  receiving it: the OS may still buffer the bytes. A port not known to
+   *  call write callbacks is waited on for at most
    *  {@link SERIAL_WRITE_CALLBACK_GRACE_MS}. */
   whenWritten(): Promise<void> {
     const upTo = this.writesIssued - 1;
@@ -127,7 +141,7 @@ export class SerialTransport implements Transport {
     return false;
   }
 
-  /** On a port that has never called a write callback, stop tracking writes
+  /** On a port not known to call write callbacks, stop tracking writes
    *  issued over {@link SERIAL_WRITE_CALLBACK_GRACE_MS} ago: the port may
    *  ignore the callback, and they would otherwise be kept forever. */
   private forgetUnreported(now: number): void {
