@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { ProtocolError } from '../model/errors';
+import { CompanionCliError, ProtocolError } from '../model/errors';
 import { LOCAL_CLI_TIMEOUT_MS } from '../model/timeouts';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
 import type { FeatureContext } from './feature';
@@ -281,4 +281,351 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
         signal?.removeEventListener('abort', onAbort);
       });
   });
+}
+
+// ---- Typed helpers -------------------------------------------------------
+//
+// Typed wrappers over runCli for the companion CLI keys firmware 1.19 added or
+// changed (upstream companion-v1.19.0 examples/companion_radio/MyMesh.cpp
+// handleCommand, :2070-2270, and src/helpers/CommonGpsPrefs.cpp): tz.offset
+// (float since 1.19, int8 in 1.18), ble.name, adc.multiplier, buzzer
+// (PIN_BUZZER boards only) and the `gps …` family. An error reply ("Error, …",
+// "Error: …", "Unknown command") or one a helper can't parse rejects
+// CompanionCliError; on 1.18 the 1.19-only keys answer "Unknown command"
+// (`unknownCommand: true`).
+
+/** Longest ble.name the firmware keeps (`char ble_name[32]`, NUL included;
+ *  src/helpers/CompanionNodePrefs.h:34). */
+export const MAX_COMPANION_BLE_NAME_BYTES = 31;
+
+/** True when a CLI reply reports a failure: "Unknown command" or one of the
+ *  firmware's "Error, …" / "Error: …" replies. */
+function isCliErrorReply(reply: string): boolean {
+  return reply === LOCAL_CLI_UNKNOWN_COMMAND || reply.startsWith('Error');
+}
+
+/** runCli, rejecting CompanionCliError on an error reply. */
+async function runChecked(ctx: FeatureContext, command: string): Promise<string> {
+  const reply = await runCli(ctx, command);
+  if (isCliErrorReply(reply)) throw new CompanionCliError(command, reply);
+  return reply;
+}
+
+/** The value of a `> value` reply. */
+function replyValue(command: string, reply: string): string {
+  if (!reply.startsWith('> ')) throw new CompanionCliError(command, reply, 'unexpected reply');
+  return reply.slice(2);
+}
+
+function numberOf(command: string, reply: string, text: string): number {
+  const n = Number(text);
+  if (text.trim() === '' || !Number.isFinite(n)) throw new CompanionCliError(command, reply, 'unexpected reply');
+  return n;
+}
+
+async function getNumber(ctx: FeatureContext, command: string): Promise<number> {
+  const reply = await runChecked(ctx, command);
+  return numberOf(command, reply, replyValue(command, reply));
+}
+
+/** Seconds in a firmware duration as CommonGpsPrefs formatDuration prints it:
+ *  "45s", "12m", "3h" (one unit, rounded down). Undefined for anything else. */
+export function parseCliDuration(text: string): number | undefined {
+  const m = /^(\d+)([smh])$/.exec(text);
+  if (!m) return undefined;
+  return Number(m[1]) * (m[2] === 'h' ? 3600 : m[2] === 'm' ? 60 : 1);
+}
+
+// ---- tz.offset ----
+
+/** `get tz.offset`: hours east of UTC at the precision the radio prints.
+ *  1.19 keeps a float and prints odd quarter hours with two decimals, any
+ *  other value with one (5.125 reads back as 5.1); 1.18 keeps whole hours. */
+export async function getTzOffset(ctx: FeatureContext): Promise<number> {
+  return getNumber(ctx, 'get tz.offset');
+}
+
+/** `set tz.offset <hours>`, -12..14. 1.18 stores an int8: it truncates a
+ *  fraction yet answers OK. So after a fractional write the offset is read
+ *  back, and a reply printed without a decimal point (1.18's `%d`) rejects
+ *  CompanionCliError (the radio then holds the truncated whole hours). 1.19
+ *  prints the stored float to one decimal (two for odd quarter hours), so the
+ *  read-back is compared only to that precision. */
+export async function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
+  if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
+    throw new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`);
+  }
+  const setCommand = `set tz.offset ${hours}`;
+  await runChecked(ctx, setCommand);
+  if (Number.isInteger(hours)) return;
+  const command = 'get tz.offset';
+  const reply = await runChecked(ctx, command);
+  const printed = replyValue(command, reply);
+  const stored = numberOf(command, reply, printed);
+  if (!printed.includes('.') || Math.abs(stored - hours) > 0.05 + 1e-9) {
+    throw new CompanionCliError(
+      setCommand,
+      reply,
+      `radio stored ${stored}: this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)`,
+    );
+  }
+}
+
+// ---- ble.name ----
+
+/** `get ble.name`: the configured BLE name, or `MeshCore-<node name>` when
+ *  none is set. */
+export async function getBleName(ctx: FeatureContext): Promise<string> {
+  const command = 'get ble.name';
+  return replyValue(command, await runChecked(ctx, command));
+}
+
+/** Result of {@link setBleName}. */
+export interface SetBleNameResult {
+  /** The BLE name the radio advertises after its next reboot. */
+  name: string;
+  /** Always true: the firmware applies a new BLE name only on reboot. */
+  rebootRequired: true;
+}
+
+/** `set ble.name <name>`, or bare `set ble.name` (`name` null or '') to go
+ *  back to `MeshCore-<node name>`. Throws RangeError before sending for a
+ *  name the firmware refuses (`[ ] \ : , ? *`, "Error, bad chars"), one over
+ *  {@link MAX_COMPANION_BLE_NAME_BYTES} (the firmware would cut it), or one
+ *  with a control character (the firmware would store it, but it has no place
+ *  in a BLE name and a newline would split the reply). */
+export async function setBleName(ctx: FeatureContext, name: string | null): Promise<SetBleNameResult> {
+  const reset = name === null || name === '';
+  if (!reset) {
+    if (/[[\]\\:,?*]/.test(name)) {
+      throw new RangeError(`BLE name ${JSON.stringify(name)} has a character from [ ] \\ : , ? *`);
+    }
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+    if (/[\u0000-\u001f\u007f]/.test(name)) {
+      throw new RangeError(`BLE name ${JSON.stringify(name)} has a control character`);
+    }
+    const bytes = Buffer.byteLength(name, 'utf8');
+    if (bytes > MAX_COMPANION_BLE_NAME_BYTES) {
+      throw new RangeError(`BLE name is ${bytes} UTF-8 bytes, max ${MAX_COMPANION_BLE_NAME_BYTES}`);
+    }
+  }
+  const command = reset ? 'set ble.name' : `set ble.name ${name}`;
+  const reply = await runChecked(ctx, command);
+  // "> BLE name is now <name> (reboot to apply)" or "> BLE name reset to
+  // MeshCore-<node name> (reboot to apply)". `s`: the node name in a reset
+  // reply is whatever the radio holds, newlines included.
+  const m = /^> BLE name (?:is now|reset to) (.*) \(reboot to apply\)$/s.exec(reply);
+  if (!m) throw new CompanionCliError(command, reply, 'unexpected reply');
+  return { name: m[1], rebootRequired: true };
+}
+
+// ---- adc.multiplier ----
+
+/** `get adc.multiplier`: the battery ADC multiplier in use. A board without
+ *  an adjustable ADC answers "Error: unsupported" (CompanionCliError). */
+export async function getAdcMultiplier(ctx: FeatureContext): Promise<number> {
+  return getNumber(ctx, 'get adc.multiplier');
+}
+
+/** `set adc.multiplier <value>`, 0..10; 0 returns to the board default. */
+export async function setAdcMultiplier(ctx: FeatureContext, value: number): Promise<void> {
+  if (!Number.isFinite(value) || value < 0 || value > 10) {
+    throw new RangeError(`ADC multiplier ${value} is out of range, must be from 0 to 10`);
+  }
+  // "OK - using default board multiplier" / "OK - multiplier set to %.3f"
+  await runChecked(ctx, `set adc.multiplier ${value}`);
+}
+
+// ---- buzzer ----
+
+/** `get buzzer`: true when the buzzer is on. Only boards built with
+ *  PIN_BUZZER know the key; others answer "Unknown command". */
+export async function getBuzzer(ctx: FeatureContext): Promise<boolean> {
+  const command = 'get buzzer';
+  const reply = await runChecked(ctx, command);
+  const v = replyValue(command, reply);
+  if (v !== 'on' && v !== 'off') throw new CompanionCliError(command, reply, 'unexpected reply');
+  return v === 'on';
+}
+
+/** `set buzzer on|off`. */
+export async function setBuzzer(ctx: FeatureContext, on: boolean): Promise<void> {
+  await runChecked(ctx, `set buzzer ${on ? 'on' : 'off'}`);
+}
+
+// ---- gps ----
+
+/** The radio's GPS state, from `gps`. */
+export interface CompanionGpsStatus {
+  /** The requested state (`gps on` / `gps off`). */
+  enabled: boolean;
+  /** Receiver activity while enabled: "active", "inactive", "waiting"
+   *  (periodic mode, between acquisitions) or "off(hw)" (hardware switch off). */
+  activity?: string;
+  /** Satellites of the last valid fix, while enabled and one exists. */
+  satellites?: number;
+  /** Age of the last valid fix in seconds, rounded down to the unit the
+   *  firmware printed (s, m or h). */
+  lastFixAgeSec?: number;
+  /** Acquisition period in seconds; 0 = continuous. */
+  periodSec: number;
+}
+
+/** Parse a `gps` reply: `> on, <activity>, <n> sats <age> ago | no fix,
+ *  <mode>` or `> off, <mode>`, mode `continuous` or `periodic (<n>s)`.
+ *  Undefined when it doesn't match. */
+export function parseGpsStatus(reply: string): CompanionGpsStatus | undefined {
+  const mode = /(?:^|, )(continuous|periodic \((\d+)s\))$/.exec(reply);
+  if (!mode) return undefined;
+  const periodSec = mode[2] ? Number(mode[2]) : 0;
+  const head = reply.slice(0, mode.index);
+  if (head === '> off') return { enabled: false, periodSec };
+  const on = /^> on, ([^,]+), (?:no fix|(\d+) sats (\d+[smh]) ago)$/.exec(head);
+  if (!on) return undefined;
+  const status: CompanionGpsStatus = { enabled: true, activity: on[1], periodSec };
+  if (on[2] !== undefined) {
+    status.satellites = Number(on[2]);
+    status.lastFixAgeSec = parseCliDuration(on[3]);
+  }
+  return status;
+}
+
+/** `gps`: requested state, activity, last fix and mode. A build without a
+ *  location provider answers "Error, gps provider not found". */
+export async function getGpsStatus(ctx: FeatureContext): Promise<CompanionGpsStatus> {
+  const reply = await runChecked(ctx, 'gps');
+  const status = parseGpsStatus(reply);
+  if (!status) throw new CompanionCliError('gps', reply, 'unexpected reply');
+  return status;
+}
+
+/** `gps on` / `gps off`. */
+export async function setGpsEnabled(ctx: FeatureContext, on: boolean): Promise<void> {
+  await runChecked(ctx, on ? 'gps on' : 'gps off');
+}
+
+/** `gps period`: acquisition period in seconds; 0 = continuous. */
+export async function getGpsPeriod(ctx: FeatureContext): Promise<number> {
+  const command = 'gps period';
+  const reply = await runChecked(ctx, command);
+  if (reply === '> 0 (continuous)') return 0;
+  return numberOf(command, reply, replyValue(command, reply));
+}
+
+function checkSeconds(what: string, seconds: number, max: number): void {
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > max) {
+    throw new RangeError(`${what} ${seconds} must be a whole number of seconds from 0 to ${max}`);
+  }
+}
+
+/** `gps period <seconds>`; 0 = continuous. The firmware also turns GPS on. */
+export async function setGpsPeriod(ctx: FeatureContext, seconds: number): Promise<void> {
+  checkSeconds('GPS period', seconds, 0xffffffff);
+  await runChecked(ctx, `gps period ${seconds}`);
+}
+
+/** `gps firstfix`: how long a start waits for its first fix, in seconds;
+ *  0 = no limit. */
+export async function getGpsFirstFixTimeout(ctx: FeatureContext): Promise<number> {
+  const command = 'gps firstfix';
+  const reply = await runChecked(ctx, command);
+  if (reply === '> 0 (no limit)') return 0;
+  return numberOf(command, reply, replyValue(command, reply));
+}
+
+/** `gps firstfix <seconds>`, at most a day; 0 = no limit. */
+export async function setGpsFirstFixTimeout(ctx: FeatureContext, seconds: number): Promise<void> {
+  checkSeconds('GPS first-fix timeout', seconds, 86_400);
+  await runChecked(ctx, `gps firstfix ${seconds}`);
+}
+
+/** The radio's current or last GPS fix, from `gps fix`. */
+export interface CompanionGpsFix {
+  /** True while the receiver has a current fix; false for the last fix
+   *  (`ageSec` set) or when there has been none. */
+  current: boolean;
+  /** Position of the current or last fix; absent with no fix yet. */
+  latitude?: number;
+  longitude?: number;
+  satellites?: number;
+  /** Age of the last fix in seconds (rounded down to the printed unit). */
+  ageSec?: number;
+  /** How long the running receiver has been acquiring, in seconds. */
+  acquiringSec?: number;
+}
+
+/** Parse a `gps fix` reply: `> Fix (<n> sat): <lat>, <lon>`, `> Fix <age> ago
+ *  (<n> sat)[, acq <t>]: <lat>, <lon>` or `> No fix[, acq <t>]`. Undefined
+ *  when it doesn't match. */
+export function parseGpsFix(reply: string): CompanionGpsFix | undefined {
+  const none = /^> No fix(?:, acq (\d+[smh]))?$/.exec(reply);
+  if (none) return { current: false, ...(none[1] ? { acquiringSec: parseCliDuration(none[1]) } : {}) };
+  const fix = /^> Fix (?:(\d+[smh]) ago )?\((\d+) sat\)(?:, acq (\d+[smh]))?: (-?[\d.]+), (-?[\d.]+)$/.exec(reply);
+  if (!fix) return undefined;
+  const out: CompanionGpsFix = {
+    current: fix[1] === undefined,
+    latitude: Number(fix[4]),
+    longitude: Number(fix[5]),
+    satellites: Number(fix[2]),
+  };
+  if (fix[1] !== undefined) out.ageSec = parseCliDuration(fix[1]);
+  if (fix[3] !== undefined) out.acquiringSec = parseCliDuration(fix[3]);
+  return out;
+}
+
+/** `gps fix`: the current or last GPS fix. */
+export async function getGpsFix(ctx: FeatureContext): Promise<CompanionGpsFix> {
+  const reply = await runChecked(ctx, 'gps fix');
+  const fix = parseGpsFix(reply);
+  if (!fix) throw new CompanionCliError('gps fix', reply, 'unexpected reply');
+  return fix;
+}
+
+/** `gps once [-s]`: start an acquisition now (with `syncClock`, also set the
+ *  clock from it). Resolves the firmware's state text: "turning on and
+ *  acquiring", "waking gps" or "gps already on". */
+export async function gpsOnce(ctx: FeatureContext, opts: { syncClock?: boolean } = {}): Promise<string> {
+  const reply = await runChecked(ctx, opts.syncClock ? 'gps once -s' : 'gps once');
+  return reply.replace(/^OK - /, '');
+}
+
+/** `gps sync`: set the radio's clock from GPS time. */
+export async function gpsSync(ctx: FeatureContext): Promise<void> {
+  await runChecked(ctx, 'gps sync');
+}
+
+/** Time-to-first-fix statistics, from `gps fix_stats`. */
+export interface CompanionGpsFixStats {
+  /** Last and longest time to first fix, in seconds (rounded to the printed
+   *  unit); absent until a start got a fix. */
+  lastTtffSec?: number;
+  maxTtffSec?: number;
+  /** Consecutive starts that got a fix / that did not. */
+  consecutiveFixes: number;
+  consecutiveMisses: number;
+}
+
+/** Parse `> ttf:<last>/<max> ok:<n> miss:<n>` (durations or `-`). Undefined
+ *  when it doesn't match. */
+export function parseGpsFixStats(reply: string): CompanionGpsFixStats | undefined {
+  const m = /^> ttf:(-|\d+[smh])\/(-|\d+[smh]) ok:(\d+) miss:(\d+)$/.exec(reply);
+  if (!m) return undefined;
+  const out: CompanionGpsFixStats = { consecutiveFixes: Number(m[3]), consecutiveMisses: Number(m[4]) };
+  if (m[1] !== '-') out.lastTtffSec = parseCliDuration(m[1]);
+  if (m[2] !== '-') out.maxTtffSec = parseCliDuration(m[2]);
+  return out;
+}
+
+/** `gps fix_stats`: time-to-first-fix statistics. */
+export async function getGpsFixStats(ctx: FeatureContext): Promise<CompanionGpsFixStats> {
+  const reply = await runChecked(ctx, 'gps fix_stats');
+  const stats = parseGpsFixStats(reply);
+  if (!stats) throw new CompanionCliError('gps fix_stats', reply, 'unexpected reply');
+  return stats;
+}
+
+/** `gps diag`: the receiver's diagnostics line, unparsed (driver-specific). */
+export async function getGpsDiag(ctx: FeatureContext): Promise<string> {
+  const command = 'gps diag';
+  return replyValue(command, await runChecked(ctx, command));
 }

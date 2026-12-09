@@ -2298,6 +2298,137 @@ export class MeshCoreSession {
     return companionCli.runCli(this.ctx, command, opts);
   }
 
+  /** `get tz.offset` on the radio's own CLI: hours east of UTC, at the
+   *  precision the radio prints (1.19 keeps fractions: 5.125 reads back as
+   *  5.1; 1.18 keeps whole hours). The typed companion CLI helpers run over
+   *  `runCli` and reject `Errors.CompanionCliError` on an error reply
+   *  (`unknownCommand` when the firmware or board lacks the key) or one they
+   *  can't parse. */
+  async getCompanionTzOffset(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getTzOffset(this.ctx);
+  }
+
+  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). A fractional
+   *  offset is read back: 1.18 keeps whole hours, so it rejects
+   *  `Errors.CompanionCliError` there (the radio then holds the truncated
+   *  value). Fractional offsets need firmware 1.19+. */
+  async setCompanionTzOffset(hours: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setTzOffset(this.ctx, hours);
+  }
+
+  /** `get ble.name` (1.19+): the BLE name, or `MeshCore-<node name>` when none
+   *  is set. */
+  async getCompanionBleName(): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getBleName(this.ctx);
+  }
+
+  /** `set ble.name <name>` (1.19+); `null` or `''` resets to
+   *  `MeshCore-<node name>`. Applies after a reboot. Throws RangeError before
+   *  sending for `[ ] \\ : , ? *`, a control character, or more than
+   *  `Features.MAX_COMPANION_BLE_NAME_BYTES` (31) UTF-8 bytes. */
+  async setCompanionBleName(name: string | null): Promise<companionCli.SetBleNameResult> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setBleName(this.ctx, name);
+  }
+
+  /** `get adc.multiplier` (1.19+): the battery ADC multiplier. Rejects
+   *  `Errors.CompanionCliError` ("Error: unsupported") on a board without one. */
+  async getCompanionAdcMultiplier(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getAdcMultiplier(this.ctx);
+  }
+
+  /** `set adc.multiplier <value>` (1.19+), 0..10; 0 returns to the board
+   *  default. */
+  async setCompanionAdcMultiplier(value: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setAdcMultiplier(this.ctx, value);
+  }
+
+  /** `get buzzer` (1.19+, boards with a buzzer): true when on. */
+  async getCompanionBuzzer(): Promise<boolean> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getBuzzer(this.ctx);
+  }
+
+  /** `set buzzer on|off` (1.19+, boards with a buzzer). */
+  async setCompanionBuzzer(on: boolean): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setBuzzer(this.ctx, on);
+  }
+
+  /** `gps`: requested state, receiver activity, last fix and mode. Rejects
+   *  `Errors.CompanionCliError` ("Error, gps provider not found") on a build
+   *  without GPS. */
+  async getCompanionGpsStatus(): Promise<companionCli.CompanionGpsStatus> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsStatus(this.ctx);
+  }
+
+  /** `gps on` / `gps off`. */
+  async setCompanionGpsEnabled(on: boolean): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsEnabled(this.ctx, on);
+  }
+
+  /** `gps period`: acquisition period in seconds; 0 = continuous. */
+  async getCompanionGpsPeriod(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsPeriod(this.ctx);
+  }
+
+  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on. */
+  async setCompanionGpsPeriod(seconds: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsPeriod(this.ctx, seconds);
+  }
+
+  /** `gps firstfix`: first-fix timeout in seconds; 0 = no limit. */
+  async getCompanionGpsFirstFixTimeout(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFirstFixTimeout(this.ctx);
+  }
+
+  /** `gps firstfix <seconds>`, 0..86400; 0 = no limit. */
+  async setCompanionGpsFirstFixTimeout(seconds: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsFirstFixTimeout(this.ctx, seconds);
+  }
+
+  /** `gps fix`: the current or last fix. */
+  async getCompanionGpsFix(): Promise<companionCli.CompanionGpsFix> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFix(this.ctx);
+  }
+
+  /** `gps once [-s]`: start an acquisition now (and with `syncClock` set the
+   *  clock from it). Resolves the firmware's state text, e.g. "waking gps". */
+  async companionGpsOnce(opts: { syncClock?: boolean } = {}): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.gpsOnce(this.ctx, opts);
+  }
+
+  /** `gps sync`: set the radio's clock from GPS time. */
+  async companionGpsSync(): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.gpsSync(this.ctx);
+  }
+
+  /** `gps fix_stats`: time-to-first-fix statistics. */
+  async getCompanionGpsFixStats(): Promise<companionCli.CompanionGpsFixStats> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFixStats(this.ctx);
+  }
+
+  /** `gps diag`: the receiver's diagnostics line, unparsed. */
+  async getCompanionGpsDiag(): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsDiag(this.ctx);
+  }
+
   /** Login to a repeater via CMD_SEND_LOGIN — the radio routes it (direct when
    *  the contact's out_path is known, flood otherwise). An empty `password` is a
    *  guest login. Returns the effective mode so the UI can label the toast
