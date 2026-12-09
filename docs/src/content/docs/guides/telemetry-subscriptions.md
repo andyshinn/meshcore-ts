@@ -78,7 +78,10 @@ values on channel 1 (`TELEM_CHANNEL_SELF`) come first and are not affected.
 Check the order with `sendTelemetryReq` before you rely on a threshold.
 
 The first push usually comes within a minute: the node compares against a
-zeroed snapshot at first. A push carries the whole telemetry reading, not
+zeroed snapshot at first. That first check is the same strict comparison as
+later ones, so a subscription whose watched values all stay within their
+thresholds of 0 (a switch that stays off) gets no push at all, and a renewal
+keeps the node's last snapshot rather than starting over. A push carries the whole telemetry reading, not
 just the watched values. Like `repeaterTelemetry`, `fields` is decoded
 CayenneLPP. On a 1.19 sensor, `LPP_TYPE.GPS` with a `delta` in metres asks
 for a push when the node moves further than that. Repeaters, and older
