@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeCliReply, encodeRunCliCommand } from '../../src/features/companionCli';
 import { Errors, Features, Models, Protocol } from '../../src/index.js';
 import { deliver, flush, makeSession } from '../support/harness';
@@ -104,6 +104,15 @@ describe('decodeCliReply', () => {
 });
 
 describe('session.runCli', () => {
+  // A session starts at a random tag; pin it to the first ("00") so the
+  // tests can name the tags.
+  beforeEach(() => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('tags the command, matches the reply on the tag and strips it', async () => {
     const { session, transport } = connected();
     const p = session.runCli('get tz.offset');
@@ -346,5 +355,85 @@ describe('session.runCli', () => {
 
   it('exports the default timeout', () => {
     expect(Models.LOCAL_CLI_TIMEOUT_MS).toBe(5_000);
+  });
+
+  // Regression: every session started at tag `00` and a tag was free again
+  // once its command timed out, so a late reply could answer a newer command
+  // that reused the tag (a new session on the same radio, or after the
+  // counter wrapped).
+  describe('reply tag reuse', () => {
+    const cliRt = (session: unknown) =>
+      (session as { ctx: { rt: { companionCli: { nextTag: number } } } }).ctx.rt.companionCli;
+
+    it("starts each session at a random tag, so a late reply to the previous session's command is dropped", async () => {
+      const first = connected();
+      const old = first.session.runCli('get tz.offset', { timeoutMs: 10 });
+      await expect(old).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+      expect(cliTexts(first.transport)).toEqual(['00|get tz.offset']);
+
+      // A new session on the same radio, with another random start.
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+      const { session, transport } = connected();
+      const p = session.runCli('get adc.multiplier');
+      await flush();
+      const [sent] = cliTexts(transport);
+      expect(sent).toBe('V0|get adc.multiplier'); // index floor(0.5 * 3844) = 1922
+      deliver(transport, cliReply('00|> 5.5')); // the old session's late reply
+      expect(await settled(p)).toBe(false);
+      deliver(transport, cliReply('V0|> 2.000'));
+      await expect(p).resolves.toBe('> 2.000');
+    });
+
+    it('holds back a timed-out tag for 5 minutes, even when the counter comes round to it', async () => {
+      const { session, transport } = connected();
+      await expect(session.runCli('get tz.offset', { timeoutMs: 10 })).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+      cliRt(session).nextTag = 0; // as if the counter had wrapped
+      const p = session.runCli('get adc.multiplier');
+      await flush();
+      expect(cliTexts(transport)[1]).toBe('01|get adc.multiplier');
+      deliver(transport, cliReply('00|> 5.5')); // late reply to the timed-out command
+      expect(await settled(p)).toBe(false);
+      deliver(transport, cliReply('01|> 2.000'));
+      await expect(p).resolves.toBe('> 2.000');
+
+      const now = Date.now();
+      vi.spyOn(Date, 'now').mockReturnValue(now + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
+      cliRt(session).nextTag = 0;
+      const later = session.runCli('ver');
+      await flush();
+      expect(cliTexts(transport)[2]).toBe('00|ver');
+      deliver(transport, cliReply('00|v1.19.0'));
+      await expect(later).resolves.toBe('v1.19.0');
+    });
+
+    it('holds back the tag of a command aborted after the write until its reply comes', async () => {
+      const { session, transport } = connected();
+      const ac = new AbortController();
+      const aborted = session.runCli('ver', { signal: ac.signal, timeoutMs: 10 });
+      await flush();
+      ac.abort(new Error('cancelled'));
+      await expect(aborted).rejects.toThrow('cancelled');
+      await new Promise((r) => setTimeout(r, 20)); // its wait times out
+      cliRt(session).nextTag = 0;
+      const p = session.runCli('board');
+      await flush();
+      expect(cliTexts(transport)[1]).toBe('01|board');
+      deliver(transport, cliReply('01|Heltec V3'));
+      await p;
+    });
+
+    it('frees an answered tag at once', async () => {
+      const { session, transport } = connected();
+      const p = session.runCli('ver');
+      await flush();
+      deliver(transport, cliReply('00|v1.19.0'));
+      await p;
+      cliRt(session).nextTag = 0;
+      const q = session.runCli('board');
+      await flush();
+      expect(cliTexts(transport)[1]).toBe('00|board');
+      deliver(transport, cliReply('00|Heltec V3'));
+      await expect(q).resolves.toBe('Heltec V3');
+    });
   });
 });

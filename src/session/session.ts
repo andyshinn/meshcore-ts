@@ -2278,9 +2278,12 @@ export class MeshCoreSession {
    *
    *  The session tags the command with a rotating `XX|` prefix the firmware
    *  reflects, takes only the reply carrying it and strips it, so a late reply
-   *  to an earlier command is dropped. A command with its own `XX|` prefix is
-   *  sent as is and resolves with that prefix on the reply. Leading spaces are
-   *  dropped, as the firmware would.
+   *  to an earlier command is dropped. Tags start at a random point per
+   *  session, are never reused while a command awaits its reply, and are held
+   *  back for `Features.LOCAL_CLI_TAG_QUARANTINE_MS` after one got none. A
+   *  command with its own `XX|` prefix is sent with the session's tag in place
+   *  of it and resolves with the caller's prefix restored on the reply.
+   *  Leading spaces are dropped, as the firmware would.
    *
    *  Throws an Error before sending when the radio reported a firmware ver
    *  code below 14 on the current connection, and a RangeError when `command`

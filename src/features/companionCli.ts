@@ -97,6 +97,13 @@ export function decodeCliReply(frame: Buffer): string {
 // generated: a caller's own `XX|` prefix is replaced by a generated tag and
 // put back in front of the reply, so it can never collide with a generated
 // tag whose command timed out and whose reply is still on its way.
+//
+// A tag is never issued while its command awaits a reply, and is held back for
+// LOCAL_CLI_TAG_QUARANTINE_MS after a command that got none (timeout, abort
+// after the write, lost link). Each session starts at a random tag, so a new
+// session on the same radio is unlikely to reuse the tag of a late reply to
+// the previous session's command; the reply carries nothing else, so such a
+// reply can still match by chance (1 in 3844).
 
 /** Tag characters. A tag must not start with a space (the firmware skips
  *  leading spaces before looking for the prefix). */
@@ -106,24 +113,32 @@ const PIPE = 0x7c;
 const SPACE = 0x20;
 const EMPTY = Buffer.alloc(0);
 
+/** How long a tag whose command got no reply (timed out, aborted after the
+ *  write, or lost with the link) stays out of use: its reply may still be on
+ *  its way, and must not find a new command under the same tag. */
+export const LOCAL_CLI_TAG_QUARANTINE_MS = 5 * 60_000;
+
 /** Per-session reply-tag state. */
 export interface CompanionCliRuntime {
-  /** Index of the next generated tag. Tags rotate through all 3844, so a late
-   *  reply would need to trail 3843 later commands to match a reused tag. */
+  /** Index of the next tag to try. Starts at a random index, so a new
+   *  session on the same radio is unlikely to start on a tag whose late reply
+   *  (to the previous session's command) is still on its way. */
   nextTag: number;
-  /** Tags (first two bytes, `b0 << 8 | b1`) of commands awaiting a reply,
-   *  with a count, so a generated tag never duplicates one in flight. */
-  inFlight: Map<number, number>;
+  /** Tags (first two bytes, `b0 << 8 | b1`) not to issue: in flight
+   *  (Infinity) or quarantined until a wall-clock time. */
+  busy: Map<number, number>;
 }
 
 export function createCompanionCliRuntime(): CompanionCliRuntime {
-  return { nextTag: 0, inFlight: new Map() };
+  return { nextTag: Math.floor(Math.random() * TAG_COUNT), busy: new Map() };
 }
 
 const tagKey = (bytes: Uint8Array): number => (bytes[0] << 8) | bytes[1];
 
-/** The next generated tag (2 bytes) not already in flight. */
-function nextTag(rt: CompanionCliRuntime): Buffer {
+/** Claim the next tag (2 bytes) that is neither in flight nor quarantined. */
+function claimTag(rt: CompanionCliRuntime): Buffer {
+  const now = Date.now();
+  for (const [key, until] of rt.busy) if (until <= now) rt.busy.delete(key);
   for (let tries = 0; tries < TAG_COUNT; tries++) {
     const n = rt.nextTag;
     rt.nextTag = (n + 1) % TAG_COUNT;
@@ -131,9 +146,19 @@ function nextTag(rt: CompanionCliRuntime): Buffer {
       TAG_ALPHABET[Math.floor(n / TAG_ALPHABET.length)] + TAG_ALPHABET[n % TAG_ALPHABET.length],
       'latin1',
     );
-    if (!rt.inFlight.has(tagKey(tag))) return tag;
+    const key = tagKey(tag);
+    if (rt.busy.has(key)) continue;
+    rt.busy.set(key, Number.POSITIVE_INFINITY);
+    return tag;
   }
-  throw new Error(`runCli has ${TAG_COUNT} commands awaiting a reply; no reply tag is free`);
+  throw new Error(`runCli has all ${TAG_COUNT} reply tags awaiting a reply or held back after a timeout; try again later`);
+}
+
+/** Release a claimed tag: free at once when its command was answered (its
+ *  reply, or RESP_ERR), else quarantined for {@link LOCAL_CLI_TAG_QUARANTINE_MS}. */
+function releaseTag(rt: CompanionCliRuntime, key: number, answered: boolean): void {
+  if (answered) rt.busy.delete(key);
+  else rt.busy.set(key, Date.now() + LOCAL_CLI_TAG_QUARANTINE_MS);
 }
 
 /** The command runCli writes and the tag its reply must carry. */
@@ -174,7 +199,7 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
         `CLI command must be at most ${LOCAL_CLI_MAX_FRAME_COMMAND_BYTES} UTF-8 bytes, got ${body.length}`,
       );
     }
-    const tag = nextTag(rt);
+    const tag = claimTag(rt);
     return { text: Buffer.concat([tag, body.subarray(2)]), tag, prefix: Buffer.from(body.subarray(0, 3)) };
   }
   if (body.length > LOCAL_CLI_MAX_COMMAND_BYTES) {
@@ -183,7 +208,7 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
         `(${LOCAL_CLI_MAX_FRAME_COMMAND_BYTES} less the ${LOCAL_CLI_TAG_BYTES}-byte reply tag), got ${body.length}`,
     );
   }
-  const tag = nextTag(rt);
+  const tag = claimTag(rt);
   return { text: Buffer.concat([tag, Buffer.from([PIPE]), body]), tag, prefix: null };
 }
 
@@ -210,16 +235,24 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   if (signal?.aborted) throw signal.reason;
   const rt = ctx.rt.companionCli;
   const { text, tag, prefix } = tagCommand(rt, command);
-  // `text` is `command`'s UTF-8 from a character boundary, with an ASCII tag.
-  const frame = encodeRunCliCommand(text.toString('utf8'));
   const key = tagKey(tag);
+  let frame: Buffer;
+  try {
+    // `text` is `command`'s UTF-8 from a character boundary, with an ASCII tag.
+    frame = encodeRunCliCommand(text.toString('utf8'));
+  } catch (err) {
+    releaseTag(rt, key, true); // nothing was sent
+    throw err;
+  }
+  // The command was answered (its reply, or RESP_ERR): no late reply can
+  // follow, so its tag is free at once. Otherwise it is quarantined.
+  let answered = false;
   const matchesTag = (f: Buffer) => f.length >= 4 && f[1] === tag[0] && f[2] === tag[1] && f[3] === PIPE;
 
   return new Promise<string>((resolve, reject) => {
     // Listen before the write: a transport may abort the signal from send().
     const onAbort = () => reject(signal?.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
-    rt.inFlight.set(key, (rt.inFlight.get(key) ?? 0) + 1);
     // The waiter stays armed after an abort, so the reply is consumed here.
     ctx
       .requestOrError(frame, RESP.CLI_REPLY, {
@@ -227,9 +260,13 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
         match: matchesTag,
       })
       .then(
-        (f) => decodeCliReply(Buffer.concat([f.subarray(0, 1), prefix ?? EMPTY, f.subarray(1 + LOCAL_CLI_TAG_BYTES)])),
+        (f) => {
+          answered = true;
+          return decodeCliReply(Buffer.concat([f.subarray(0, 1), prefix ?? EMPTY, f.subarray(1 + LOCAL_CLI_TAG_BYTES)]));
+        },
         (err: unknown) => {
           if (!(err instanceof ProtocolError)) throw err;
+          answered = true;
           throw new ProtocolError(
             err.errorCode,
             err.errorCode === ERR_CODE.UNSUPPORTED_CMD
@@ -240,9 +277,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
       )
       .then(resolve, reject)
       .finally(() => {
-        const n = (rt.inFlight.get(key) ?? 1) - 1;
-        if (n > 0) rt.inFlight.set(key, n);
-        else rt.inFlight.delete(key);
+        releaseTag(rt, key, answered);
         signal?.removeEventListener('abort', onAbort);
       });
   });
