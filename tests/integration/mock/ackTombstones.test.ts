@@ -250,14 +250,15 @@ describe('disconnect with a tombstone outstanding', () => {
 });
 
 describe('a handshake whose first replies are lost', () => {
-  // The first four replies are dropped, which in the handshake's fixed order
-  // are DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START (asserted
+  // The first five replies are dropped, which in the handshake's fixed order
+  // are DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG, CUSTOM_VARS (the GPS probe)
+  // and CONTACTS_START (asserted
   // against the frame log; `replyTo('GET_CONTACTS', { drop })` would also drop
   // the streamed CONTACT/END_OF_CONTACTS). The lost START costs its
   // 3 s wait; the CONTACT and END_OF_CONTACTS that follow still finish the
   // contact sync well inside the 10 s watchdog. With no START the walk cannot
   // be shown complete, so it reports no `contactsSynced` and prunes nothing.
-  test('DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
+  test('DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG, CUSTOM_VARS and CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
     world,
     radio,
     transport,
@@ -266,21 +267,23 @@ describe('a handshake whose first replies are lost', () => {
     world.link(radio, alice, { snr: 8, rssi: -80 });
     radio.knows(alice);
 
-    transport.faults.dropNext = 4;
+    transport.faults.dropNext = 5;
     const startedAt = Date.now();
     const { session, events } = await connect({ radio, transport }, { until: 'done' });
     expect(Date.now() - startedAt).toBeLessThan(10_000);
     const dropped = radio.frames.filter((f) => f.dir === 'out' && f.dropped?.length).map((f) => f.type);
-    expect(dropped).toEqual(['DEVICE_INFO', 'SELF_INFO', 'AUTOADD_CONFIG', 'CONTACTS_START']);
+    expect(dropped).toEqual(['DEVICE_INFO', 'SELF_INFO', 'AUTOADD_CONFIG', 'CUSTOM_VARS', 'CONTACTS_START']);
 
     expect(session.getSyncProgress()).toMatchObject({ phase: 'done', contacts: { done: 1, total: 1 } });
     expect(events.of('contactsSynced')).toEqual([]);
     expect(session.state.getContacts().map((c) => c.name)).toEqual(['Alice']);
 
-    // The session does not ask again for the two replies it lost: the radio's
+    // The session does not ask again for the replies it lost: the radio's
     // identity and device info stay unknown until the app asks.
     expect(session.state.getDeviceIdentity()).toMatchObject({ name: '', publicKeyHex: '' });
     expect(session.state.getDeviceInfo()).toMatchObject({ firmwareVerCode: 0, firmwareVersion: '' });
+    // The lost GPS probe leaves the capability unknown.
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
     const self = track(session.getSelfInfo());
     await settle(100);
     expect(self.value).toMatchObject({ name: 'Base' });
