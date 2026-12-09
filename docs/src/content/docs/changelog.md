@@ -80,9 +80,11 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `command`, the firmware's `reply`, and `unknownCommand: true` when the
   firmware or board lacks the key (a 1.19 key on 1.18, `buzzer` on a board
   without one). `setCompanionTzOffset` reads a fractional offset back and
-  rejects on 1.18, which keeps whole hours; on 1.19 the value reads back at
-  the precision the radio prints (5.125 as 5.1). `setCompanionBleName`
-  refuses `[ ] \ : , ? *`, control characters and names over 31 UTF-8 bytes
+  rejects on 1.18, which keeps whole hours; on 1.19 the read-back must match
+  the radio's print of the float32 value (5.125 as 5.1, 5.14999999 as 5.2),
+  and the session runs its tz writes one at a time so one call's read-back
+  never sees another's value. `setCompanionBleName` resolves the configured
+  name (an RP2040 board advertises at most 29 bytes of it) and refuses `[ ] \ : , ? *`, control characters and names over 31 UTF-8 bytes
   (`Features.MAX_COMPANION_BLE_NAME_BYTES`) before sending. Types:
   `Features.CompanionGpsStatus`, `CompanionGpsFix`, `CompanionGpsFixStats`,
   `SetBleNameResult`. See
@@ -126,8 +128,9 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   the tag: the first commands of the next session on the same radio, or a
   command after the counter wrapped. Each session now starts at a random tag,
   and a tag whose command got no reply (timeout, abort after the write,
-  dropped link) is held back for 5 minutes
-  (`Features.LOCAL_CLI_TAG_QUARANTINE_MS`). The reply carries only the tag, so
+  dropped link) is held back for 5 minutes of monotonic time
+  (`Features.LOCAL_CLI_TAG_QUARANTINE_MS`), so a wall-clock change can't
+  end it early. The reply carries only the tag, so
   a stale reply from an earlier session can still match by chance (about 1 in
   3844).
 - **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
