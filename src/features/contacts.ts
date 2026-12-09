@@ -282,6 +282,11 @@ const CONTACTS_BULK_IDLE_MS = 10_000;
  *  and far shorter than the 10 s done wait. */
 const CONTACTS_SHORT_END_GRACE_MS = 1_000;
 
+/** How long a GET_CONTACTS stays owed its START. Matches the session's 10 s
+ *  wait for a walk to finish: past it nobody is waiting on the walk, and an
+ *  END with no open walk is treated as an orphan again. */
+const CONTACTS_START_OWED_MS = 10_000;
+
 export interface PendingContactByKey {
   publicKeyHex: string;
   /** Write-order stamp (replyOrder.ts): a RESP_ERR NOT_FOUND is this lookup's
@@ -359,8 +364,11 @@ export interface ContactsIterRuntime {
   /** CMD_GET_CONTACTS writes still owed a RESP_CONTACTS_START. The radio
    *  answers in order, so each START, RESP_ERR, or END standing in for a lost
    *  START settles one. While non-zero, an END with no open walk is the end of
-   *  a walk whose START was lost, not an orphan. Zeroed by a disconnect. */
-  startsPending: number;
+   *  a walk whose START was lost, not an orphan. Each entry also expires on its
+   *  own after {@link CONTACTS_START_OWED_MS}, so a request the radio never
+   *  answered at all can't leave a later stray END looking legitimate. Each
+   *  entry is that expiry's timer, oldest first. Cleared by a disconnect. */
+  startsOwed: ReturnType<typeof setTimeout>[];
   /** An END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
   shortEndTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -382,7 +390,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     streamKeys: new Set(),
     lookupKeys: new Set(),
     streamMaxLastmod: 0,
-    startsPending: 0,
+    startsOwed: [],
     shortEndTimer: null,
   };
 }
@@ -785,7 +793,8 @@ export function abandonContactsIter(ctx: FeatureContext): void {
   // would move the progress bar and flush a snapshot on a dead link.
   it.iterCount = 0;
   it.iterTotal = 0;
-  it.startsPending = 0;
+  for (const timer of it.startsOwed) clearTimeout(timer);
+  it.startsOwed = [];
   clearShortEnd(ctx);
   resetWalkRecords(ctx);
   closeContactsBulk(ctx);
@@ -813,19 +822,33 @@ function clearShortEnd(ctx: FeatureContext): void {
  *  GET_CONTACTS the library sends goes through here. */
 export function requestContacts(ctx: FeatureContext, onErr?: (ack: AckResult) => void): Promise<void> {
   const it = ctx.rt.contactsIter;
-  const settle = () => {
-    if (it.startsPending > 0) it.startsPending -= 1;
-  };
-  it.startsPending += 1;
+  const timer = setTimeout(() => dropOwedStart(ctx, timer), CONTACTS_START_OWED_MS);
+  it.startsOwed.push(timer);
   return ctx
     .writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
-      settle();
+      settleOwedStart(ctx);
       onErr?.(ack);
     })
     .catch((err: unknown) => {
-      settle();
+      dropOwedStart(ctx, timer);
       throw err;
     });
+}
+
+/** The radio answers in order, so a START, a RESP_ERR, or an END standing in
+ *  for a lost START answers the oldest request still owed one. */
+function settleOwedStart(ctx: FeatureContext): void {
+  const timer = ctx.rt.contactsIter.startsOwed.shift();
+  if (timer !== undefined) clearTimeout(timer);
+}
+
+/** Forget one request's owed START (its write failed, or it expired). */
+function dropOwedStart(ctx: FeatureContext, timer: ReturnType<typeof setTimeout>): void {
+  const owed = ctx.rt.contactsIter.startsOwed;
+  const i = owed.indexOf(timer);
+  if (i === -1) return;
+  clearTimeout(timer);
+  owed.splice(i, 1);
 }
 
 /** Clear the iterator counters + any pending resync (called on stop). */
@@ -982,7 +1005,7 @@ export const contactsFeature: Feature = {
       const total = decodeContactsStart(frame);
       // Any START begins a new walk on the radio, decodable or not.
       ctx.rt.contactsIter.iterCount = 0;
-      if (ctx.rt.contactsIter.startsPending > 0) ctx.rt.contactsIter.startsPending -= 1;
+      settleOwedStart(ctx);
       clearShortEnd(ctx);
       resetWalkRecords(ctx);
       if (total !== null) {
@@ -1060,7 +1083,7 @@ export const contactsFeature: Feature = {
       // Ignore it — it would otherwise prune every full-key contact against an
       // empty seen-set and report a `contactsSynced` whose cursor could skip
       // what it dropped.
-      if (!it.iterOpen && it.startsPending === 0) {
+      if (!it.iterOpen && it.startsOwed.length === 0) {
         ctx.log.warn(`ignoring RESP_END_OF_CONTACTS with no open iteration (most_recent_lastmod=${mostRecent})`);
         return;
       }
@@ -1068,7 +1091,7 @@ export const contactsFeature: Feature = {
       // this END stands in for it. Ends the walk so waiters and the progress
       // bar settle, but without a declared count it can never reconcile.
       if (!it.iterOpen) {
-        it.startsPending -= 1;
+        settleOwedStart(ctx);
         finishContactsIter(ctx, mostRecent, false);
         return;
       }

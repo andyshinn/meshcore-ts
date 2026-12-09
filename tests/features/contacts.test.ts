@@ -1155,6 +1155,27 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     expect(t.synced).toEqual([]);
   });
 
+  it('a GET_CONTACTS the radio never answered stops owing a START once it expires', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const t = track(session);
+
+    void session.getContacts(); // every reply is lost
+    await vi.advanceTimersByTimeAsync(11_000); // the call gives up; so does its owed START
+    const second = session.getContacts(); // a later walk completes normally
+    await vi.advanceTimersByTimeAsync(0);
+    driveSync(transport, 1, 5);
+    await second;
+    const progress = session.getSyncProgress().contacts;
+    const snapshots = t.contacts;
+
+    deliver(transport, endOfContacts(5)); // that walk's END, replayed
+
+    expect(session.getSyncProgress().contacts).toEqual(progress);
+    expect(t.contacts).toBe(snapshots);
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 5 }]);
+  });
+
   it('a fresh START after an orphan END still completes normally', () => {
     const { session, transport } = makeSession();
     const t = track(session);
