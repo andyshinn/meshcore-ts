@@ -151,21 +151,28 @@ Upstream firmware `main` is the authority, not either TypeScript project.
 
 ### Mock improvements already identified
 
-- **Targeted faults.** `dropNext` / `dropNextIn` / `delay` are count- or connection-wide. Phase 6 needs "delay
-  the `RESP_OK` to this `SET_DEVICE_TIME`" while the handshake's other frames flow normally; a predicate or
-  frame-type filter on faults would make that direct.
-- **Advance until a condition.** The README waits for the handshake with a fixed
-  `vi.advanceTimersByTimeAsync(5_000)`. An `advanceUntil(predicate)` (or a documented guarantee that
-  `expectCommand` / `waitForPush` advance a `'vitest'` clock) would remove hard-coded durations.
-- **Stale meshcore-ts dev dependency.** The mock dev-depends on `@andyshinn/meshcore-ts@^0.9.0`, which excludes
-  0.10.x, so its own client tests do not run against the current session.
-- **Repeater CLI gaps.** `gps …`, `start ota` and `erase` are not implemented (companion-side GPS works).
-- **Strict-mode errors are swallowed by the client.** A fixture option such as `failOnWarnings` would replace
+Resolved in mock 0.2.0 / 0.3.0 and adopted here:
+
+- **Targeted faults:** `faults.replyTo(command, { delay } | { drop: true }, where?)`.
+- **Advance until a condition:** `world.advanceUntil(condition | promise)`.
+- **Stale meshcore-ts dev dependency:** the mock now dev-depends on `^0.11.0`, with Dependabot PRs for new minors.
+- **Repeater CLI gaps:** fw-1.19 adds the `gps …` family (answered as a board with no GPS).
+- **Strict-mode errors swallowed by the client:** the fixture's `failOnWarnings` (default `world.strict`) replaced
   our `noMockWarnings` fixture.
-- **Frames dropped by a fault look delivered** in the frame log and transcript.
-- **Fake-timer start time** defaults to real now; a `startTime` option would make transcripts deterministic.
-- **Transcript header** can show real time while frames show fake time.
-- **`frameLog.format()`** has no `collapse` option.
+- **Dropped frames look delivered:** `FrameLogEntry.dropped` / `cut`, marked in transcripts.
+- **Fake-timer start time / transcript header time:** `startTime`, fixed fake-timer start, header stamped in world
+  time.
+- **Frame log collapsing:** `TranscriptOptions.collapse`.
+- **Cutting a frame in half:** `faults.cutNext` (TCP / WS serial), used by the TCP de-framer reset test.
+
+Still open on `meshcore-mock-radio`:
+
+- [#73](https://github.com/andyshinn/meshcore-mock-radio/issues/73) export the firmware UTF-8 text validator.
+- [#74](https://github.com/andyshinn/meshcore-mock-radio/issues/74) companion board options for buzzer,
+  `adc.multiplier` and a scriptable GPS.
+- [#75](https://github.com/andyshinn/meshcore-mock-radio/issues/75) drop a single reply frame by type
+  (e.g. `CONTACTS_START`).
+- `start ota` and `erase` are still not implemented on the repeater CLI.
 
 ## Risks
 

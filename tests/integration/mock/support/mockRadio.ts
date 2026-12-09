@@ -1,6 +1,6 @@
 import { type MockRadio, toHex } from '@andyshinn/meshcore-mock-radio';
 import { createMockRadioTest, DEFAULT_FAKE_TIMERS } from '@andyshinn/meshcore-mock-radio/vitest';
-import { expect, onTestFinished, vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 import { MeshCoreSession, type MeshCoreSessionOptions, Ports } from '../../../../src/index.js';
 
 /**
@@ -20,9 +20,9 @@ export const START_TIME = Date.UTC(2026, 5, 1);
  * record a warning. The throw lands in whatever called the mock, which for the
  * in-process transport is `transport.send()` — and the session catches and
  * logs write failures, so a strict-mode rejection alone does not fail a test.
- * The auto `noMockWarnings` fixture closes that gap: a strict test fails in
- * teardown if `world.warnings` is not empty. A test that provokes a warning on
- * purpose turns strict mode off with
+ * The mock's `failOnWarnings` check closes that gap (it defaults to
+ * `world.strict`): a strict test fails in teardown if `world.warnings` is not
+ * empty. A test that provokes a warning on purpose turns strict mode off with
  * `test.override({ mockRadioOptions: { world: { strict: false } } })` and
  * asserts `world.warnings` itself.
  */
@@ -34,21 +34,6 @@ export const test = createMockRadioTest({
   ...(process.env.MOCK_PROFILE ? { profile: process.env.MOCK_PROFILE } : {}),
   fakeTimers: { ...DEFAULT_FAKE_TIMERS, now: START_TIME },
   world: { strict: true },
-}).extend({
-  noMockWarnings: [
-    async ({ world, onTestFinished }, use) => {
-      onTestFinished(() => {
-        if (world.strict) {
-          expect(
-            world.warnings.map((w) => `[${w.source}] ${w.message}`),
-            'mock radio warnings',
-          ).toEqual([]);
-        }
-      });
-      await use(undefined);
-    },
-    { auto: true },
-  ],
 });
 
 /** One session log call, as collected by {@link connect}. */

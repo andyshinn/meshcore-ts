@@ -1,7 +1,8 @@
 import type { FaultSettings, MockRadio, TcpServerHandle } from '@andyshinn/meshcore-mock-radio';
 import { createMockRadioTest } from '@andyshinn/meshcore-mock-radio/vitest';
-import { expect, onTestFinished } from 'vitest';
-import { MeshCoreSession, type Models, Transports } from '../../../../src/index.js';
+import { onTestFinished } from 'vitest';
+import { MeshCoreSession, type Models, type Ports, Transports } from '../../../../src/index.js';
+import type { LogLine } from './mockRadio';
 
 // Real-clock counterpart of `mockRadio.ts` for the TCP smoke tests. `connect()`
 // there drives fake timers, which cannot move a real socket, so these tests run
@@ -10,27 +11,12 @@ import { MeshCoreSession, type Models, Transports } from '../../../../src/index.
 
 /**
  * The mock's fixture `test` on the real clock, strict, with the same
- * `noMockWarnings` check as the shared harness (see `mockRadio.ts` for why the
- * check is needed on top of strict mode).
+ * `failOnWarnings` check as the shared harness (the mock's default for a strict
+ * world; see `mockRadio.ts` for why the check is needed on top of strict mode).
  */
 export const test = createMockRadioTest({
   clock: 'real',
   world: { strict: true },
-}).extend({
-  noMockWarnings: [
-    async ({ world, onTestFinished }, use) => {
-      onTestFinished(() => {
-        if (world.strict) {
-          expect(
-            world.warnings.map((w) => `[${w.source}] ${w.message}`),
-            'mock radio warnings',
-          ).toEqual([]);
-        }
-      });
-      await use(undefined);
-    },
-    { auto: true },
-  ],
 });
 
 /** Upper bound for a single wait in the TCP tests, in real ms. */
@@ -115,6 +101,8 @@ export interface TcpConnected {
   transport: Transports.Tcp;
   /** Every `transportState` the session broadcast, from before `start()`. */
   states: Models.TransportState[];
+  /** Every session log call, from before `start()`. */
+  logs: LogLine[];
 }
 
 /**
@@ -126,12 +114,24 @@ export interface TcpConnected {
 export async function connectTcp(radio: MockRadio, server: TcpServerHandle): Promise<TcpConnected> {
   const transport = tcpTransport(server);
   await transport.connect();
-  const session = new MeshCoreSession({ transport });
+  const logs: LogLine[] = [];
+  const logAt =
+    (level: LogLine['level']) =>
+    (...args: unknown[]) =>
+      logs.push({ level, message: args.map(String).join(' ') });
+  const logger: Ports.Logger = {
+    trace: logAt('trace'),
+    debug: logAt('debug'),
+    info: logAt('info'),
+    warn: logAt('warn'),
+    error: logAt('error'),
+  };
+  const session = new MeshCoreSession({ transport, logger });
   const states = recordTransportStates(session);
   const drainsBefore = drainsAnswered(radio);
   session.start();
   onTestFinished(() => session.stop());
   await untilSynced(session, radio, drainsBefore);
   radio.frameLog.mark('handshake done');
-  return { session, transport, states };
+  return { session, transport, states, logs };
 }
