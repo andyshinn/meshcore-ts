@@ -73,6 +73,15 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **`encodeAddUpdateContact` throws on an all-zero public key.** That is the
   key of an empty firmware slot. v1.19 skips such slots in every lookup, so
   each write would add a contact that can never be found or removed.
+- **A disconnect right after `start()` tears the connection down.** On a
+  transport already connected at `start()`, the session accepted commands at
+  once but recorded the connection a microtask later, so a link drop in
+  between ended nothing: a telemetry grant from the dead link still
+  installed a subscription, and the firmware ver code read on it gated
+  `runCli` on the next connection. The session now owns the connection
+  before `start()` returns. The `'connected'` broadcast and handshake are
+  still deferred a microtask; a `stop()` in the same tick as `start()` now
+  fails in-flight requests as it does for any connection.
 
 ### For consumers
 

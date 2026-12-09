@@ -43,7 +43,9 @@ describe('runCli on fw-1.19', () => {
     await expect(drive(session.runCli('frobnicate'))).resolves.toBe('Unknown command');
     await expect(drive(session.runCli('ab|frobnicate'))).resolves.toBe('ab|Unknown command');
     // The radio sees the session's tag in place of the caller's prefix.
-    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringMatching(/^[0-9A-Za-z]{2}\|frobnicate$/) });
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', {
+      command: expect.stringMatching(/^[0-9A-Za-z]{2}\|frobnicate$/),
+    });
     expect(radio).not.toHaveReceivedCommand('RUN_CLI_COMMAND', { command: 'ab|frobnicate' });
     // A handled command keeps the prefix too (fw: MyMesh.cpp:2073-2078).
     await expect(drive(session.runCli('ab|get tz.offset'))).resolves.toBe('ab|> 0.0');

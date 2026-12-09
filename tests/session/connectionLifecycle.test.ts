@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { MeshCoreSession, Transports } from '../../src/index.js';
 
@@ -283,5 +284,133 @@ describe('a handshake overtaken by a disconnect', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Regression (review 2, finding 3): on an already-connected transport, start()
+// accepted commands at once but recorded the connected edge a microtask later.
+// A disconnect in between matched no edge, so nothing was torn down: the
+// connection generation the telemetry guard checks did not move, and the
+// firmware ver code read on the dead link survived into the next one.
+describe('a disconnect before the deferred connect drive runs', () => {
+  const PK = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
+  const CMD_SEND_BINARY_REQ = 0x32;
+  const RESP_SENT = 0x06;
+  const PUSH_BINARY_RESPONSE = 0x8c;
+  const LPP_VOLTAGE = 116;
+
+  function sentReply(tag: number): Buffer {
+    const f = Buffer.alloc(10);
+    f[0] = RESP_SENT;
+    f.writeUInt32LE(tag, 2);
+    return f;
+  }
+
+  function grantReply(tag: number, secs: number): Buffer {
+    const head = Buffer.alloc(6);
+    head[0] = PUSH_BINARY_RESPONSE;
+    head.writeUInt32LE(tag, 2);
+    const body = Buffer.alloc(4);
+    body.writeUInt16LE(secs, 0);
+    return Buffer.concat([head, body, Buffer.from('#ops\0'), Buffer.alloc(3)]);
+  }
+
+  it('tears the connection down, so a grant from the dead link commits nothing', async () => {
+    const { session, transport } = startAlreadyConnected();
+    session.state.upsertContact({ key: `c:${PK}`, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+    const ended: string[] = [];
+    session.events.on('telemetrySubscriptionEnded', (e) => ended.push(e.reason));
+
+    const sub = session
+      .subscribeTelemetry(`c:${PK}`, { minDeltas: [{ channel: 1, type: LPP_VOLTAGE, delta: 0.05 }] })
+      .catch((e: unknown) => e);
+    // Same tick as start(): the deferred drive has not run yet.
+    transport.setState('idle');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(opcodes(transport)).toContain(CMD_SEND_BINARY_REQ);
+
+    // The reply to the request written before the drop.
+    transport.receive(Uint8Array.from(sentReply(0x6a000001)));
+    transport.receive(Uint8Array.from(grantReply(0x6a000001, 3600)));
+
+    expect(await sub).toBeInstanceOf(Error);
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+    expect(session.getSyncProgress().phase).toBe('idle');
+  });
+
+  it("forgets the dead link's firmware ver code before the next connect", async () => {
+    const { session, transport } = startAlreadyConnected();
+    // DEVICE_INFO from a v1.17 radio (ver code 13), then the link drops, all
+    // before the deferred drive.
+    transport.receive(Uint8Array.from([0x0d, 13, 50, 40]));
+    transport.setState('idle');
+    await Promise.resolve();
+    // A reflashed radio comes back. Until it reports DEVICE_INFO the ver code
+    // is unknown, so runCli sends.
+    transport.setState('connected');
+    const p = session.runCli('ver').catch((e: unknown) => e);
+    await new Promise((r) => setTimeout(r, 0));
+    const cli = transport.sent.filter((f) => f[0] === 0x42);
+    expect(cli).toHaveLength(1);
+    transport.receive(
+      Uint8Array.from(Buffer.concat([Buffer.from([0x1d]), Buffer.from(cli[0].subarray(1, 4)), Buffer.from('v1.19.0')])),
+    );
+    expect(await p).toBe('v1.19.0');
+  });
+
+  it('runs the connect branch once when the deferred drive finds the link up', async () => {
+    const { session, transport } = startAlreadyConnected();
+    const states: string[] = [];
+    session.events.on('transportState', (s) => states.push(s));
+    await Promise.resolve();
+    expect(states).toEqual(['connected']);
+    expect(deviceQueries(transport)).toBe(1);
+    expect(session.getSyncProgress().phase).toBe('syncing');
+  });
+
+  it("runs the connect branch once when the transport's own announcement comes first", async () => {
+    const transport = new Transports.Loopback();
+    transport.setState('connected');
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    onTestFinished(() => session.stop());
+    const states: string[] = [];
+    session.events.on('transportState', (s) => states.push(s));
+    // What SerialTransport's queued announcement looks like: it lands before
+    // start()'s deferred drive.
+    transport.setState('connected');
+    await Promise.resolve();
+    expect(states).toEqual(['connected']);
+    expect(deviceQueries(transport)).toBe(1);
+  });
+
+  it('ends the connection when the link went down without an announcement', async () => {
+    const { session, transport } = startAlreadyConnected();
+    transport.receive(Uint8Array.from([0x0d, 13, 50, 40]));
+    // The transport reports 'idle' but never told the session.
+    transport.getState = () => 'idle';
+    const states: string[] = [];
+    session.events.on('transportState', (s) => states.push(s));
+    await Promise.resolve();
+    expect(states).toEqual([]);
+    expect(deviceQueries(transport)).toBe(0);
+    transport.getState = () => 'connected';
+    transport.setState('connected');
+    expect(deviceQueries(transport)).toBe(1);
+    // The new connection has no ver code yet, so runCli sends.
+    void session.runCli('ver', { timeoutMs: 10 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(transport.sent.filter((f) => f[0] === 0x42)).toHaveLength(1);
+  });
+
+  it('stop() in the same tick as start() leaves nothing to drive', async () => {
+    const { session, transport } = startAlreadyConnected();
+    const states: string[] = [];
+    session.events.on('transportState', (s) => states.push(s));
+    session.stop();
+    await Promise.resolve();
+    expect(states).toEqual([]);
+    expect(deviceQueries(transport)).toBe(0);
+    expect(session.getSyncProgress().phase).toBe('idle');
   });
 });
