@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../../../src/model/types.js';
+import { channelHashFor, encryptGrpTxt } from '../../support/grpTxt';
 import { deliver, makeSession } from '../../support/harness';
 
 // RESP_CHANNEL_MSG_RECV_V3 (0x11): [0x11][snr*4 int8][2B rsv][idx][path_len]
@@ -31,6 +32,17 @@ function contactMsgV3(prefixHex: string, body: string): Buffer {
   f.writeUInt32LE(1_700_000_000, 12);
   text.copy(f, 16);
   return f;
+}
+
+// RESP_CONTACT (0x03): [code][32B pubkey][type][flags][out_path_len]...[name @100].
+function contactFrame(pubkeyHex: string, name: string): Buffer {
+  const frame = Buffer.alloc(148);
+  frame[0] = 0x03;
+  Buffer.from(pubkeyHex, 'hex').copy(frame, 1);
+  frame[33] = 1; // chat
+  frame[35] = 0xff;
+  Buffer.from(name, 'utf8').copy(frame, 100);
+  return frame;
 }
 
 function setup() {
@@ -107,5 +119,82 @@ describe('removed messages stay removed when re-delivered', () => {
     expect(upserted).toEqual([]);
     expect(lists).toEqual([]);
     expect(session.state.getMessage(id)).toBeUndefined();
+  });
+
+  it('a suppressed DM from an unknown sender still records the sender as a placeholder contact', () => {
+    // Suppression covers the message only; contact discovery is independent.
+    const earlier = setup();
+    deliver(earlier.transport, contactMsgV3('cccccccccccc', 'gone'));
+    const id = earlier.upserted[0].id;
+
+    const { session, transport, upserted } = setup();
+    session.state.suppressMessageIds([id]);
+    deliver(transport, contactMsgV3('cccccccccccc', 'gone'));
+    expect(upserted).toEqual([]);
+    expect(session.state.getContact('c:cccccccccccc')).not.toBeNull();
+  });
+
+  it('a late RX-log copy of a removed channel message does not bring it back', () => {
+    const channel = {
+      key: 'ch:Diamond',
+      name: 'Diamond',
+      kind: 'public' as const,
+      idx: 2,
+      secretHex: '00112233445566778899aabbccddeeff',
+    };
+    const ts = 1_768_616_500;
+    const body = 'Alice: hello diamond';
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    session.state.setChannels([channel]);
+    session.rt.channels.channelByIdx.set(channel.idx, channel);
+    const upserted: Message[] = [];
+    session.events.on('messageUpserted', (m: Message) => upserted.push(m));
+
+    const cipher = encryptGrpTxt(channel.secretHex, { timestampUnix: ts, body });
+    const logRx = (path: number[]): Buffer => {
+      const header = (0x05 << 2) | 0x01; // GRP_TXT, FLOOD
+      const mesh = Buffer.concat([
+        Buffer.from([header, path.length & 0x3f, ...path, channelHashFor(channel.secretHex)]),
+        Buffer.from(cipher, 'hex'),
+      ]);
+      return Buffer.concat([Buffer.from([0x88, 20, -60 & 0xff]), mesh]);
+    };
+    const frame = channelMsgV3(channel.idx, ts, body);
+    frame[5] = 1; // flood, 1 hop
+
+    deliver(transport, logRx([0xaa]));
+    deliver(transport, frame);
+    expect(upserted).toHaveLength(1);
+    const id = upserted[0].id;
+    session.state.removeMessage(id);
+
+    deliver(transport, logRx([0xb1, 0xb2, 0xb3])); // later copy, longer route
+    expect(upserted).toHaveLength(1);
+    expect(session.state.getMessage(id)).toBeUndefined();
+  });
+});
+
+describe('placeholder reconciliation respects removals made by listeners', () => {
+  it('does not announce a moved DM that a listener removed mid-batch', () => {
+    const { session, transport, upserted } = setup();
+    const pk = 'dd'.repeat(32);
+    const prefix = pk.slice(0, 12);
+    deliver(transport, contactMsgV3(prefix, 'first'));
+    const second = contactMsgV3(prefix, 'second');
+    second.writeUInt32LE(1_700_000_001, 12);
+    deliver(transport, second);
+    const [a, b] = upserted;
+    upserted.length = 0;
+
+    // While handling the first moved row, the consumer deletes the second.
+    session.events.on('messageUpserted', (m: Message) => {
+      if (m.id === a.id) session.state.removeMessage(b.id);
+    });
+    // RESP_CONTACT for the full key reconciles the placeholder the DMs made.
+    deliver(transport, contactFrame(pk, 'Dora'));
+
+    expect(upserted.map((m) => m.id)).toEqual([a.id]);
+    expect(session.state.getMessage(b.id)).toBeUndefined();
   });
 });

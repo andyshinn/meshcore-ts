@@ -130,6 +130,11 @@ session.state.suppressMessageIds(await db.deletedMessageIds());
 session.start();
 ```
 
+Suppression covers the message only: a suppressed DM from an unknown sender
+still records the sender as a placeholder contact. A channel message's id
+doesn't include its sender, so two senders posting the same text on one
+channel in the same second share an id — suppressing one drops the other too.
+
 `removeMessage` and `suppressMessageIds` emit nothing — your app made the
 change, so it already knows. `suppressedMessageIds()` lists the set and
 `unsuppressMessageIds(ids)` lifts entries, e.g. to expire ones old enough that
