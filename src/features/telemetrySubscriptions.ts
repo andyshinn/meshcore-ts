@@ -72,7 +72,7 @@ const MAX_REPLY_TIMEOUT_MS = 0x7fffffff;
 function checkReplyTimeout(replyTimeoutMs: number | undefined): void {
   if (replyTimeoutMs === undefined) return;
   if (typeof replyTimeoutMs !== 'number' || !(replyTimeoutMs >= 0 && replyTimeoutMs <= MAX_REPLY_TIMEOUT_MS)) {
-    throw new RangeError(`replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${replyTimeoutMs}`);
+    throw new RangeError(`replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${String(replyTimeoutMs)}`);
   }
 }
 
@@ -291,8 +291,11 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
 export function subscribeTelemetry(
   ctx: FeatureContext,
   contactKey: string,
-  opts: SubscribeTelemetryOptions,
+  callerOpts: SubscribeTelemetryOptions,
 ): Promise<TelemetrySubscription> {
+  // Read the options once: what is validated here is what the queued request
+  // and its renewals use, even if the caller mutates the object afterwards.
+  const opts = { ...callerOpts };
   const timeoutSecs = opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS;
   const minDeltas = opts.minDeltas.map((d) => ({ channel: d.channel, type: d.type, delta: d.delta }));
   try {
@@ -475,8 +478,10 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
 export function unsubscribeTelemetry(
   ctx: FeatureContext,
   contactKey: string,
-  opts: UnsubscribeTelemetryOptions = {},
+  callerOpts: UnsubscribeTelemetryOptions = {},
 ): Promise<void> {
+  // Read once, as subscribeTelemetry does.
+  const opts = { replyTimeoutMs: callerOpts.replyTimeoutMs, signal: callerOpts.signal };
   try {
     checkReplyTimeout(opts.replyTimeoutMs);
   } catch (err) {
