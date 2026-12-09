@@ -1244,13 +1244,18 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     await expect(u).resolves.toBeUndefined();
   });
 
-  it("a RESP_ERR surely the request's own (nothing written since) lets the login go at once", async () => {
+  it("a RESP_ERR does not end the wait even with nothing written since: it may be an older command's late error", async () => {
+    vi.useFakeTimers();
     const { ctx, writes } = setup();
+    // E.g. a contact lookup whose waiter timed out answers NOT_FOUND late; it
+    // lands on the unsubscribe, whose own RESP_SENT is then lost.
     const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
     const login = repeaterLogin(ctx, KEY, 'hunter2');
-    failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
+    failOldestAdminSend(ctx, ERR_CODE.NOT_FOUND);
     expect(await u).toBeInstanceOf(ProtocolError);
-    await flush();
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
     expect(loginWrites(writes)).toBe(1);
     sentOnly(ctx);
     repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);

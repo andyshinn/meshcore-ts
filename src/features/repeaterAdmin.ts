@@ -49,11 +49,11 @@ import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import {
+  errorKeepsQueuesInStep,
   markNextReplyMaybeTaken,
   nextReplySeq,
   noteSentDisturbance,
   notifySentQueues,
-  refusalIsCertain,
   type SentWaiter,
 } from './replyOrder';
 import {
@@ -288,7 +288,7 @@ export function describeErrCode(errorCode: number | undefined): string {
  *  takeAdminSent). */
 export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | undefined, onDropped?: () => void): void {
   const head = takeAdminSent(ctx, onDropped);
-  if (head && !refusalIsCertain(ctx, head)) noteSentDisturbance(ctx);
+  if (head && !errorKeepsQueuesInStep(ctx, head)) noteSentDisturbance(ctx);
   notifySentQueues(ctx);
   if (!head) return;
   head.fail(new ProtocolError(errorCode, `${head.label} rejected by radio: ${describeErrCode(errorCode)}`));
@@ -447,10 +447,6 @@ export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
    *  or a tombstone ahead may have dropped this request's own (see
    *  markNextReplyMaybeTaken), so it may belong to another send. */
   onTag?: (tagHex: string, certain: boolean) => void;
-  /** Fires when the radio answers RESP_ERR in place of RESP_SENT, even after
-   *  an abort. `certain` is true when the error is surely this request's
-   *  (see refusalIsCertain), so the request never went on the air. */
-  onRefused?: (certain: boolean) => void;
 }
 
 /** Write a pre-built request frame, park an admin RESP_SENT slot for it, then
@@ -483,7 +479,6 @@ function sendTaggedReq(
     signal?: AbortSignal;
     onSent?: (sent: SentAck) => void;
     onTag?: (tagHex: string, certain: boolean) => void;
-    onRefused?: (certain: boolean) => void;
   } = {},
 ): Promise<Buffer> {
   const { signal } = opts;
@@ -535,18 +530,7 @@ function sendTaggedReq(
       // the caller still learns its tag. The slot is not claimed: the
       // tombstone drops this RESP_SENT as it always has.
       onLateSent: (sent) => opts.onTag?.(sent.expectedAckHex, false),
-      fail: (err) => {
-        // RESP_ERR (the only ProtocolError here): the radio didn't send it,
-        // if the error is this request's. Told even after an abort.
-        if (err instanceof ProtocolError) {
-          try {
-            opts.onRefused?.(refusalIsCertain(ctx, entry));
-          } catch (cbErr) {
-            ctx.log.warn(`${label}: onRefused callback threw: ${(cbErr as Error).message}`);
-          }
-        }
-        settle(() => reject(err));
-      },
+      fail: (err) => settle(() => reject(err)),
     });
     signal?.addEventListener('abort', onAbort, { once: true });
     ctx.writeFrame(frame).catch((err) => {
@@ -578,12 +562,11 @@ export function sendBinaryReq(
   } catch (err) {
     return Promise.reject(err);
   }
-  const { onSent, onTag, onRefused } = opts;
+  const { onSent, onTag } = opts;
   return sendTaggedReq(ctx, frame, 'binary request', {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
     onTag,
-    onRefused,
     onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
   });
 }

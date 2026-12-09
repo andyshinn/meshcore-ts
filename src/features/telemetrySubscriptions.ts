@@ -117,8 +117,7 @@ function priorPushLeaseEnd(ctx: FeatureContext, contactKey: string): number {
  *  RESP_SENT, or one whose RESP_SENT came after it timed out: the request is
  *  on the air, and its tag arrives after.
  *
- *  Logins to the contact wait until the request's tag is certain (or the
- *  radio surely refused it), for at
+ *  Logins to the contact wait until the request's tag is certain, for at
  *  most ADMIN_REPLY_TIMEOUT_MS (see markTelemetryReqUnresolved): a tag
  *  learned late, or perhaps from another send's RESP_SENT, may not be the
  *  one the node's reply carries. */
@@ -138,7 +137,6 @@ async function sendTelemetryReq(
     const body = await sendBinaryReq(ctx, contactKey, reqData, {
       timeoutMs: opts.replyTimeoutMs,
       signal: opts.signal,
-      onRefused: (certain) => outcome.refused(certain),
       onTag: (tag, certain) => {
         outcome.credited(certain);
         if (gaveUp) {

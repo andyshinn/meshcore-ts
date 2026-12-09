@@ -195,7 +195,8 @@ export function telemetryLoginImpostor(
 // (ReplyOrderRuntime.sentDisturbances unchanged since the request was
 // written). Once every send has had a RESP_SENT and none went missing or
 // spare, each had its own. A RESP_ERR doesn't count: it is routed across
-// more queues than these, so it may be another command's.
+// more queues than these, so it may be another command's, even an older one
+// whose waiter timed out.
 
 interface UnresolvedReq {
   /** When it stops holding back logins regardless. */
@@ -213,14 +214,13 @@ export interface TelemetryReqOutcome {
   /** A RESP_SENT was credited to it; `certain` false when it may be another
    *  send's (`replyMaybeTaken`, or it came after the wait timed out). */
   credited(certain: boolean): void;
-  /** The radio answered RESP_ERR; `certain` true when the error is surely
-   *  this request's, so it never went on the air. */
-  refused(certain: boolean): void;
 }
 
 /** A SUBSCRIBE / UNSUBSCRIBE to `contactKey` is about to be written. Logins
- *  to the contact wait until its tag is certain, or the radio surely refused
- *  it, or ADMIN_REPLY_TIMEOUT_MS has passed (see untilTelemetryReqsResolved). */
+ *  to the contact wait until its tag is certain or ADMIN_REPLY_TIMEOUT_MS has
+ *  passed (see untilTelemetryReqsResolved). A RESP_ERR never ends the wait:
+ *  it may be an older command's late error, whose waiter (a lookup, an ack)
+ *  is gone, with this request on the air. */
 export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: string): TelemetryReqOutcome {
   const rt = ctx.rt.telemetrySubs;
   sweepUnresolved(ctx);
@@ -243,11 +243,6 @@ export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: stri
     credited: (certain) => {
       req.credited = true;
       if (!certain) req.doubtful = true;
-    },
-    refused: (certain) => {
-      if (!certain) return;
-      rt.unresolvedReqs.get(contactKey)?.delete(req);
-      sweepUnresolved(ctx);
     },
   };
 }

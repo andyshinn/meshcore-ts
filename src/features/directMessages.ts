@@ -11,11 +11,11 @@ import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
 import {
+  errorKeepsQueuesInStep,
   markNextReplyMaybeTaken,
   nextReplySeq,
   noteSentDisturbance,
   notifySentQueues,
-  refusalIsCertain,
   type SentWaiter,
 } from './replyOrder';
 
@@ -628,7 +628,7 @@ export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, on
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
   const slot = takeDmSend(ctx, onDropped);
-  if (slot && !refusalIsCertain(ctx, slot)) noteSentDisturbance(ctx);
+  if (slot && !errorKeepsQueuesInStep(ctx, slot)) noteSentDisturbance(ctx);
   notifySentQueues(ctx);
   const messageId = slot?.id;
   if (!messageId) return;
