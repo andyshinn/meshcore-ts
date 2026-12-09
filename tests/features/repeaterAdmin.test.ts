@@ -1190,6 +1190,74 @@ describe('repeaterAdmin: repeaterSendCli reply-expecting send failure (#4)', () 
     expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
   });
 
+  it("still rejects on a RESP_ERR that arrives after the send's RESP_SENT wait expired", async () => {
+    vi.useFakeTimers();
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    const phases: string[] = [];
+    events.on('cliSendState', (e) => phases.push(e.state));
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    p.catch(() => {});
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 100); // slot is a tombstone now
+    expect(ctx.rt.dm.dmSendQueue[0]?.tombstone).toBe(true);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    failOldestDmSend(ctx, new ProtocolError(ERR_CODE.NOT_FOUND, 'radio rejected send: NOT_FOUND (0x02)'));
+    const err = await p.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).errorCode).toBe(ERR_CODE.NOT_FOUND);
+    expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+    expect(phases).toEqual(['failed']);
+
+    // A second late RESP_ERR has no tombstone left to settle anything.
+    failOldestDmSend(ctx, 'radio rejected send');
+    expect(phases).toEqual(['failed']);
+  });
+
+  it('a late RESP_SENT on the tombstone leaves the reply wait running', async () => {
+    vi.useFakeTimers();
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 100);
+    directMessagesFeature.handle(0x06, sentTag('00000000'), ctx); // dropped by the tombstone
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(p).resolves.toBe('v1.2.3');
+  });
+
+  it("a cliSendState listener retrying on 'failed' does not supersede the failed command", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    let retry: Promise<string> | undefined;
+    events.on('cliSendState', (e) => {
+      if (e.state === 'failed' && !retry) retry = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    });
+
+    const first = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    failOldestDmSend(ctx, new ProtocolError(ERR_CODE.TABLE_FULL, 'radio rejected send: TABLE_FULL (0x03)'));
+
+    const err = await first.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as Error).message).toMatch(/^CLI send failed: radio rejected send: TABLE_FULL/);
+    // The refused command owes no reply, so the retry's instant answer is its own.
+    expect(ctx.rt.adminCorr.staleCli.has(PREFIX)).toBe(false);
+    expect(retry).toBeDefined();
+    directMessagesFeature.handle(0x06, sentTag('00000000'), ctx);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(retry).resolves.toBe('v1.2.3');
+  });
+
   it('a failure after RESP_SENT has nothing left to fail: the reply wait continues', async () => {
     const { ctx, state } = makeCtx();
     addContact(state);
