@@ -137,6 +137,53 @@ describe('fw-1.19 repeater: read-only password', () => {
   });
 });
 
+describe('fw-1.19 repeater: CLI reply length', () => {
+  test('a 160-byte reply arrives whole', async ({ world, radio, transport }) => {
+    const hill = hilltop(world);
+    placeNode(world, radio, hill, 'direct');
+    radio.knows(hill);
+    const long = `> ${'x'.repeat(158)}`;
+    hill.onCli('get long', long);
+    const { session } = await connect({ radio, transport });
+    const key = keyOf(hill);
+    await untilSettled(session.repeaterLogin(key, ADMIN));
+    await settle(1_000);
+
+    await expect(untilSettled(session.repeaterSendCli(key, 'get long'))).resolves.toBe(long);
+  });
+
+  // On the air a 162-byte reply fits; the companion then cuts the contact
+  // message to its 176-byte frame (16-byte V3 header + 160 bytes of text).
+  test('a 162-byte reply is sent; the companion frame cuts it to 160', async ({ world, radio, transport }) => {
+    const hill = hilltop(world);
+    placeNode(world, radio, hill, 'direct');
+    radio.knows(hill);
+    const reply = 'y'.repeat(162);
+    hill.onCli('get long', reply);
+    const { session } = await connect({ radio, transport });
+    const key = keyOf(hill);
+    await untilSettled(session.repeaterLogin(key, ADMIN));
+    await settle(1_000);
+
+    await expect(untilSettled(session.repeaterSendCli(key, 'get long'))).resolves.toBe(reply.slice(0, 160));
+  });
+
+  // 5 + 163 bytes fail createDatagram (MAX_PACKET_PAYLOAD 184 - MAC 2 - block 15
+  // = 167), so firmware sends nothing and the command times out.
+  test('a 163-byte reply is never sent and the command times out', async ({ world, radio, transport }) => {
+    const hill = hilltop(world);
+    placeNode(world, radio, hill, 'direct');
+    radio.knows(hill);
+    hill.onCli('get long', 'z'.repeat(163));
+    const { session } = await connect({ radio, transport });
+    const key = keyOf(hill);
+    await untilSettled(session.repeaterLogin(key, ADMIN));
+    await settle(1_000);
+
+    await expect(untilSettled(session.repeaterSendCli(key, 'get long', { timeoutMs: 10_000 }))).rejects.toThrow(/timed out/);
+  });
+});
+
 describe('fw-1.19 repeater: GET_STATUS', () => {
   test('dup counters saturate at 0xFFFF', async ({ world, radio, transport }) => {
     const hill = hilltop(world);
@@ -247,6 +294,30 @@ describe('fw-1.19 sensor: shared passwords and role-limited telemetry', () => {
     const { login, names } = await telemetryOf({ world, radio, transport }, 'guest');
     expect(login).toMatchObject({ isAdmin: false, aclPermissions: PERM_ACL.GUEST, role: 'guest' });
     expect(names).toEqual(['Voltage']);
+  });
+});
+
+describe('fw-1.19 sensor: saved read-only ACL client', () => {
+  // The GPS cut follows `shared_login`, not the read-only role
+  // (simple_sensor/SensorMesh.cpp handleRequest GET_TELEMETRY_DATA).
+  test('a saved read-only client still gets location', async ({ world, radio, transport }) => {
+    const probe = world.sensor({
+      name: 'Tracker',
+      acl: [{ node: radio, role: 'read-only' }],
+      telemetry: [{ channel: 3, type: 'GPS', value: { lat: 30.25, lon: -97.75, alt: 150 } }],
+    });
+    placeNode(world, radio, probe, 'direct');
+    radio.knows(probe);
+    const { session, events } = await connect({ radio, transport });
+    const key = keyOf(probe);
+
+    await expect(untilSettled(session.repeaterLogin(key, ''))).resolves.toMatchObject({ role: 'readOnly' });
+    expect(probe.clients.map((c) => c.sharedLogin)).toEqual([false]);
+    await settle(1_000);
+    await session.sendTelemetryReq(key);
+    await settle(5_000);
+    const [[t]] = events.of('repeaterTelemetry');
+    expect(t.fields.map((f) => f.name)).toEqual(['Voltage', 'GPS']);
   });
 });
 

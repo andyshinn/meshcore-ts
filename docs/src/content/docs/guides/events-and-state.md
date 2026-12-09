@@ -231,8 +231,12 @@ so it times out:
 - **Repeater:** `GET_STATUS`, telemetry and neighbours answer any logged-in
   client. The ACL list (`repeaterRequestAcl`) answers admins only.
 - **Sensor:** a guest gets base telemetry only (battery voltage and the MCU
-  temperature). A read-only login gets every reading except location (GPS).
-  The min/max/avg series needs read-only or better, and the ACL list needs admin.
+  temperature). A login with the shared read-only password gets every reading
+  except location (GPS). The GPS cut follows how the client logged in, not its
+  role: a client saved in the sensor's ACL with the read-only role still gets
+  location, so `role === 'readOnly'` alone doesn't tell you whether GPS will
+  come back. The min/max/avg series needs read-only or better, and the ACL list
+  needs admin.
 
 On firmware 1.18 and older, `ro.password` doesn't exist: that password gets no
 reply, like any wrong password. A 1.18 sensor accepts only the admin password.
@@ -254,11 +258,13 @@ from `ok` / `error` to `OK` / `Error, …`, so match them case-insensitively if 
 support both 1.18 and 1.19. On 1.18, `get ro.password` and `get advert.loc`
 answer `??: <key>`.
 
-A 1.19 CLI reply can be up to 163 bytes: 160 bytes of text plus a reflected
-`XX|` prefix. The library has no length limit on CLI replies. The companion
-radio does cut each contact message to fit its 176-byte frame, though, which
-leaves 160 bytes for the text, so the end of a maximum-length reply may never
-reach the app.
+A 1.19 CLI reply can be up to 162 bytes on the air, counting any reflected
+`XX|` prefix (1.18 allowed 160). The node's reply buffer holds one more byte,
+but a 163-byte reply doesn't fit in a packet, so the node sends nothing and the
+command times out. The library has no length limit on CLI replies. The
+companion radio does cut each contact message to fit its 176-byte frame,
+though, which leaves 160 bytes for the text, so the last bytes of a
+maximum-length reply may never reach the app.
 
 ### Status: error flags and dup counters
 

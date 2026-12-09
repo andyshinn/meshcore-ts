@@ -448,7 +448,8 @@ export const PERM_BITS = {
 
 // Bits of the GET_STATUS `err_events` field (the 'Error events' status field)
 // — the Dispatcher's `_err_flags`, firmware src/Dispatcher.h. Flags are sticky
-// until the node reboots.
+// until the node reboots or an admin runs the `clear stats` CLI command
+// (Dispatcher::resetStats).
 export const ERR_EVENT = {
   /** Outbound packet pool / queue was full. */
   FULL: 1 << 0,
