@@ -78,8 +78,13 @@ export class SessionState {
   getChannelByKey(key: string): Channel | null {
     return this.channelsByKey.get(key) ?? null;
   }
+  /** Replace every stored channel. Keys should be unique; if `next` repeats
+   *  one, the FIRST entry wins, matching the `find`-by-key lookup this store
+   *  replaced (so a send falls back to the same persisted slot as before). */
   setChannels(next: Channel[]): void {
-    this.channelsByKey = new Map(next.map((c) => [c.key, c]));
+    const byKey = new Map<string, Channel>();
+    for (const c of next) if (!byKey.has(c.key)) byKey.set(c.key, c);
+    this.channelsByKey = byKey;
     this.channelsArray = null;
   }
   upsertChannel(channel: Channel): void {

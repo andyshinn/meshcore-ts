@@ -461,8 +461,11 @@ describe('SessionState channels: Map-backed with a memoized array', () => {
   it('setChannels replaces the whole collection and reindexes by key', () => {
     const s = new SessionState();
     s.upsertChannel(ch('ch:a'));
+    const before = s.getChannels();
     const input = [ch('ch:x', 'X', 0), ch('ch:y', 'Y', 1)];
     s.setChannels(input);
+    expect(s.getChannels()).not.toBe(before);
+    expect(before.map((x) => x.key)).toEqual(['ch:a']);
     expect(s.getChannels().map((x) => x.key)).toEqual(['ch:x', 'ch:y']);
     expect(s.getChannelByKey('ch:a')).toBeNull();
     expect(s.getChannelByKey('ch:y')?.idx).toBe(1);
@@ -470,5 +473,15 @@ describe('SessionState channels: Map-backed with a memoized array', () => {
     // can't change stored state.
     input.push(ch('ch:z'));
     expect(s.getChannels().map((x) => x.key)).toEqual(['ch:x', 'ch:y']);
+  });
+
+  it('setChannels keeps the first entry when a key repeats', () => {
+    const s = new SessionState();
+    s.setChannels([ch('ch:ops', 'first', 1), ch('ch:b'), ch('ch:ops', 'second', 2)]);
+    expect(s.getChannels().map((x) => [x.key, x.idx])).toEqual([
+      ['ch:ops', 1],
+      ['ch:b', undefined],
+    ]);
+    expect(s.getChannelByKey('ch:ops')?.idx).toBe(1);
   });
 });
