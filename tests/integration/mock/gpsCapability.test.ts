@@ -103,6 +103,28 @@ describe('when the GET_CUSTOM_VARS reply is lost', () => {
     expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
     expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
   });
+
+  // The radio answers in order, so once GET_CONTACTS (written after the probe)
+  // is answered the probe's reply is known lost and must stop holding the
+  // oldest RESP_ERR slot.
+  test('the drain starts before the probe would time out, and the next refusal reaches its own command', async ({
+    radio,
+    transport,
+  }) => {
+    transport.faults.replyTo('GET_CUSTOM_VARS', { drop: true });
+    const started = Date.now();
+    const { session } = await connect({ radio, transport });
+    // connect() returns once the drain has ended; all of it inside the
+    // probe's 5 s reply wait (which started after the connect did).
+    expect(radio.frameLog.ofType('SYNC_NEXT_MESSAGE', 'in').length).toBeGreaterThan(0);
+    expect(Date.now() - started).toBeLessThan(5_000);
+
+    // No GPS on this board, so the radio refuses at once.
+    const asked = Date.now();
+    await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
+    expect(radio).toHaveResponded('ERR');
+    expect(Date.now() - asked).toBeLessThan(1_000);
+  });
 });
 
 describe('on firmware without CMD_GET_CUSTOM_VARS', () => {

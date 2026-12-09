@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
-import { CMD, RESP } from '../protocol/codes';
-import type { Feature, FeatureContext } from './feature';
+import { CMD } from '../protocol/codes';
+import type { FeatureContext } from './feature';
 
 // CMD_GET_CUSTOM_VARS: [0x28]. The firmware ignores anything after the opcode
 // and always answers with every setting its sensor manager exposes. `key` is
@@ -48,17 +48,25 @@ export function decodeCustomVars(frame: Buffer): Record<string, string> {
 /** Decode RESP_CUSTOM_VARS, emit `customVars` (always — `{}` is the answer
  *  from a radio with no settings, distinct from no answer at all), set the
  *  `gps` capability (emitting `deviceCapabilities` when it changes), then fold
- *  any gps / gps_interval value into GpsConfig and emit `gpsConfig`. Shared by
- *  the feature handler and requestCustomVars(), which consumes the frame via
- *  the typed-reply path and so must invoke this itself. */
+ *  any gps / gps_interval value into GpsConfig and emit `gpsConfig`. Used by
+ *  every session path that reads RESP_CUSTOM_VARS.
+ *
+ *  `live`, when given, says whether the connection the reply came in on is
+ *  still up. It is checked before each step, so a reply from a torn-down link
+ *  changes nothing, and a listener that tears the link down mid-way stops the
+ *  rest. Returns the decoded map either way. */
 export function applyCustomVars(
   ctx: FeatureContext,
   frame: Buffer,
-  opts: { gpsOnlyOnChange?: boolean } = {},
+  opts: { gpsOnlyOnChange?: boolean; live?: () => boolean } = {},
 ): Record<string, string> {
   const kv = decodeCustomVars(frame);
+  const live = opts.live ?? (() => true);
+  if (!live()) return kv;
   ctx.events.emit('customVars', { ...kv });
+  if (!live()) return kv;
   setGpsCapability(ctx, 'gps' in kv);
+  if (!live()) return kv;
   foldGpsVars(ctx, kv, opts.gpsOnlyOnChange);
   return kv;
 }
@@ -95,11 +103,3 @@ export function foldGpsVars(ctx: FeatureContext, kv: Record<string, string>, onl
   ctx.state.setGpsConfig(next);
   ctx.events.emit('gpsConfig', next);
 }
-
-// RESP handler: an unsolicited (or late) RESP_CUSTOM_VARS.
-export const customVarsFeature: Feature = {
-  handles: [RESP.CUSTOM_VARS],
-  handle: (_code, frame, ctx) => {
-    applyCustomVars(ctx, frame);
-  },
-};
