@@ -912,18 +912,18 @@ export class MeshCoreSession {
     } else if (oldest === adminSeq) {
       repeaterAdmin.failOldestAdminSend(this.ctx, errorCode);
     } else if (oldest === lookupSeq) {
-      if (failPendingContactByKey(this.ctx) === 'dropped') {
-        // A lookup tombstone dropped the error. If its own answer was lost,
-        // the error belonged to the next live waiter in write order, on any
-        // queue a RESP_ERR can answer, so that waiter leaves no tombstone of
-        // its own if it times out.
+      // If a lookup tombstone drops the error and its own answer was lost,
+      // the error belonged to the next live waiter in write order, on any
+      // queue a RESP_ERR can answer, so that waiter leaves no tombstone of
+      // its own if it times out.
+      failPendingContactByKey(this.ctx, () =>
         markNextReplyMaybeTaken(
           this.pendingAcks,
           this.rt.adminCorr.adminSentQueue,
           this.rt.dm.dmSendQueue,
           this.rt.contactsIter.pendingContactByKey,
-        );
-      }
+        ),
+      );
     } else {
       // Carry the error byte so a CLI send can say why: the firmware answers a
       // CLI_DATA send NOT_FOUND when the repeater isn't in its contacts and

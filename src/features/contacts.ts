@@ -434,6 +434,10 @@ export interface ContactsIterRuntime {
    *  counted in `streamKeys`. A walk that needed it to reach its declared
    *  count is reported incomplete rather than risk pruning a lost record. */
   lookupKeys: Set<string>;
+  /** Bumped each time the lookup queue is cleared (disconnect, stop). A held
+   *  same-key lookup released under a newer epoch belongs to a link that has
+   *  gone, so it resolves as a miss instead of being written. */
+  lookupEpoch: number;
   /** Highest `lastmod` among the records the open walk counted in
    *  `streamKeys`. Firmware's END carries exactly this
    *  (`_most_recent_lastmod`), which is how an END from an earlier walk is
@@ -471,6 +475,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     bulkWatchdog: null,
     streamKeys: new Set(),
     lookupKeys: new Set(),
+    lookupEpoch: 0,
     streamMaxLastmod: 0,
     walk: null,
     nextWalk: null,
@@ -1151,6 +1156,7 @@ export function contactByKeyHeadSeq(ctx: FeatureContext): number | undefined {
  *  misses too, rather than being written to a link that has gone. */
 export function clearPendingContactByKey(ctx: FeatureContext): void {
   const queue = ctx.rt.contactsIter.pendingContactByKey;
+  ctx.rt.contactsIter.lookupEpoch += 1;
   for (const entry of queue.splice(0)) {
     leaveContactByKey(entry, false);
     entry.resolve(null);
@@ -1168,20 +1174,24 @@ export function contactByKeyTakesErr(errorCode: number | undefined): boolean {
 
 /** Resolve the oldest pending getContactByKey with null. The session routes a
  *  RESP_ERR (NOT_FOUND) here when this lookup is the oldest command still
- *  waiting for an answer. A tombstone drops the RESP_ERR instead. Returns
- *  'answered' when a live lookup took it, 'dropped' when a tombstone did (the
- *  session then marks the next waiter in write order `replyMaybeTaken`), and
- *  undefined when no lookup was queued. */
-export function failPendingContactByKey(ctx: FeatureContext): 'answered' | 'dropped' | undefined {
+ *  waiting for an answer. A tombstone drops the RESP_ERR instead and calls
+ *  `onDropped`, where the session marks the next waiter in write order
+ *  `replyMaybeTaken`. That runs before the same-key lookups held behind the
+ *  entry are released and written, so none of them can be marked for an
+ *  error that arrived before it was sent. Returns true when a lookup or its
+ *  tombstone was queued. */
+export function failPendingContactByKey(ctx: FeatureContext, onDropped?: () => void): boolean {
   const entry = ctx.rt.contactsIter.pendingContactByKey.shift();
-  if (!entry) return undefined;
-  leaveContactByKey(entry);
+  if (!entry) return false;
+  clearTimeout(entry.timer);
   if (entry.tombstone) {
     ctx.log.debug('late RESP_ERR dropped: its getContactByKey already timed out');
-    return 'dropped';
+    onDropped?.();
+  } else {
+    entry.resolve(null);
   }
-  entry.resolve(null);
-  return 'answered';
+  leaveContactByKey(entry);
+  return true;
 }
 
 /** Look up a single contact on the radio by public key (CMD_GET_CONTACT_BY_KEY).
@@ -1203,12 +1213,16 @@ function lookupContactByKey(ctx: FeatureContext, frame: Buffer, publicKeyHex: st
   // left the queue, and start its timeout then.
   const ahead = ctx.rt.contactsIter.pendingContactByKey.find((e) => e.publicKeyHex === publicKeyHex);
   if (ahead) {
+    const epoch = ctx.rt.contactsIter.lookupEpoch;
     return new Promise<ContactRecord | null>((resolve, reject) => {
       ahead.onLeave ??= [];
       // Queue the lookup in the same turn the earlier entry leaves, not in a
       // later microtask, so a stop() or reconnect in that turn finds it.
       ahead.onLeave.push((proceed) => {
-        if (!proceed) resolve(null);
+        // A release can come after the link went: releasing an earlier held
+        // lookup may write it, and a transport that drops synchronously on
+        // that write clears the queue before this one is released.
+        if (!proceed || epoch !== ctx.rt.contactsIter.lookupEpoch) resolve(null);
         else lookupContactByKey(ctx, frame, publicKeyHex).then(resolve, reject);
       });
     });

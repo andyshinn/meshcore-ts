@@ -410,6 +410,45 @@ describe('getContactByKey tombstones', () => {
     await expect(b).resolves.toBeNull();
   });
 
+  it('does not mark a held same-key lookup for an error that arrived before it was written', async () => {
+    await timedOutLookup(PK_A);
+
+    const retry = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND); // A's late answer releases the retry
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(2);
+    // The retry's answer is late: it times out and must leave a tombstone.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(retry).resolves.toBeNull();
+
+    const { p: d, state: dState } = await send('d');
+    deliver(transport, NOT_FOUND); // the retry's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dState.settled).toBe(false);
+    deliver(transport, RESP_OK);
+    expect((await d).ok).toBe(true);
+  });
+
+  it('does not write a held same-key lookup after a disconnect during an earlier release', async () => {
+    const a = session.getContactByKey(PK_A);
+    const b = session.getContactByKey(PK_A);
+    const c = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1);
+    // The link drops synchronously while B is being written.
+    vi.spyOn(transport, 'send').mockImplementationOnce(() => {
+      transport.setState('idle');
+      return Promise.resolve();
+    });
+    deliver(transport, contactFrame(PK_A, 'Alice')); // A's answer releases B and C
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await a)?.publicKeyHex).toBe(PK_A);
+    await expect(b).resolves.toBeNull();
+    await expect(c).resolves.toBeNull();
+    expect(transport.send).toHaveBeenCalledTimes(1); // B only, never C
+  });
+
   it('resolves a held same-key lookup as a miss on disconnect, without writing it', async () => {
     await timedOutLookup(PK_A);
 
