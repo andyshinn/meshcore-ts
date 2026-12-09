@@ -232,6 +232,16 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   - an END arriving after a disconnect no longer moves the sync progress or
     emits a `contacts` snapshot.
 
+- **Telemetry `replyTimeoutMs` is validated.** `subscribeTelemetry` and
+  `unsubscribeTelemetry` accepted any `replyTimeoutMs`, and `setTimeout`
+  fires almost at once for `NaN`, a negative value, `Infinity` or anything
+  over 2147483647, so the reply wait and every auto-renewal timed out
+  immediately. They now reject with `RangeError`, before anything is queued
+  or sent, unless it is a number from 0 to 2147483647. The options are read
+  once, when the method is called, so changing the object afterwards no longer
+  affects the queued request or later renewals.
+  ([#101](https://github.com/andyshinn/meshcore-ts/issues/101))
+
 ### For consumers
 
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
