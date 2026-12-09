@@ -290,18 +290,6 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   START was lost, and the END ends it unpruned, as before.
   ([#107](https://github.com/andyshinn/meshcore-ts/issues/107))
 
-- **Commands sent from `stop()`'s teardown listeners are refused.**
-  `session.stop()` emitted its teardown events (`telemetrySubscriptionEnded`,
-  `syncProgress`, ...) while the session still accepted commands, so one sent
-  from a listener, a re-subscribe say, raced the rest of the shutdown onto the
-  wire. The session now counts as stopped before the first of those events,
-  and every command is refused while it is stopped, including those that had
-  no check of their own (`setChannel`, `sendStatusReq`, the feature getters,
-  ...): they reject with `session not started`, or return their usual failure
-  value. A getter queued behind the handshake before a `stop()` no longer runs
-  after a following `start()`. A `start()` from a teardown listener is ignored
-  with a warning, and a nested `stop()` returns at once. A refused
-
 - **Radio writes are blocked during `stop()`.** `session.stop()` emitted its teardown events
   (`telemetrySubscriptionEnded`, `syncProgress`, ...) while the session still
   accepted commands, so one sent from a listener, a re-subscribe say, raced
