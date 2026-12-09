@@ -13,13 +13,17 @@ describe('Features namespace barrel', () => {
   it('exposes only the text budget and local CLI helpers as values', () => {
     expect(Object.keys(Features).sort()).toEqual([
       'LOCAL_CLI_MAX_COMMAND_BYTES',
+      'LOCAL_CLI_TAG_QUARANTINE_MS',
       'LOCAL_CLI_UNKNOWN_COMMAND',
       'MAX_CHANNEL_TEXT_BYTES',
+      'MAX_COMPANION_BLE_NAME_BYTES',
       'MAX_DM_TEXT_BYTES',
       'channelTextBudget',
     ]);
     expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(172);
     expect(Features.LOCAL_CLI_UNKNOWN_COMMAND).toBe('Unknown command');
+    expect(Features.LOCAL_CLI_TAG_QUARANTINE_MS).toBe(300_000);
+    expect(Features.MAX_COMPANION_BLE_NAME_BYTES).toBe(31);
     expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(Features.channelTextBudget).toBeTypeOf('function');
