@@ -13,7 +13,7 @@ import type { Contact, PathHashSize } from '../model/types';
 import { truncateUtf8 } from '../protocol/buffer';
 import { ADV_TYPE, CMD, ERR_CODE, PUSH, RESP } from '../protocol/codes';
 import { parsePublicKey } from '../protocol/pubkey';
-import type { Feature, FeatureContext } from './feature';
+import type { AckResult, Feature, FeatureContext } from './feature';
 import { nextReplySeq } from './replyOrder';
 
 // ---- Wire types --------------------------------------------------------
@@ -270,6 +270,16 @@ const GET_CONTACT_BY_KEY_TIMEOUT_MS = 5_000;
  *  CONTACTS_DONE_WAIT_MS so the watchdog never pre-empts a healthy sync. */
 const CONTACTS_BULK_IDLE_MS = 10_000;
 
+/** How long a RESP_END_OF_CONTACTS that arrives before the walk's declared
+ *  count is held before it ends the walk. START/END carry no iteration id, so
+ *  a short END is either this walk's own (a RESP_CONTACT was lost) or a stale
+ *  END from an earlier walk with this walk's records still to come. A stream
+ *  record arriving within the grace proves the latter and discards it; only
+ *  silence lets it end the walk, unpruned. The radio streams the next record
+ *  as soon as its write queue drains, so this is far longer than any real gap
+ *  between frames and far shorter than the 10 s done wait. */
+const CONTACTS_SHORT_END_GRACE_MS = 1_000;
+
 export interface PendingContactByKey {
   publicKeyHex: string;
   /** Write-order stamp (replyOrder.ts): a RESP_ERR NOT_FOUND is this lookup's
@@ -326,6 +336,24 @@ export interface ContactsIterRuntime {
   pendingDiscovered: boolean;
   /** Idle watchdog that force-closes a window the radio never terminated. */
   bulkWatchdog: ReturnType<typeof setTimeout> | null;
+  /** Distinct keys the open walk itself streamed. Completeness is judged on
+   *  these alone: a getContactByKey reply proves the radio stores a contact
+   *  (so it still lands in `syncSeen` and is spared from pruning), but it is
+   *  not one of the records the walk's START count declared, and so cannot
+   *  stand in for a stream frame that was lost. */
+  streamKeys: Set<string>;
+  /** Highest `lastmod` among the records the open walk streamed. Firmware's
+   *  END carries exactly this (`_most_recent_lastmod`), so the cursor reported
+   *  in `contactsSynced` is never lower than it, even when the END that closed
+   *  the walk was a stale one from an earlier walk. */
+  streamMaxLastmod: number;
+  /** CMD_GET_CONTACTS writes whose RESP_CONTACTS_START has not arrived (or
+   *  been refused). While non-zero, an END with no open walk is the end of a
+   *  walk whose START was lost, not an orphan. Cleared by START, END and a
+   *  disconnect. */
+  startsPending: number;
+  /** A short END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
+  shortEndTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export function createContactsIterRuntime(): ContactsIterRuntime {
@@ -342,6 +370,10 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     pendingContacts: false,
     pendingDiscovered: false,
     bulkWatchdog: null,
+    streamKeys: new Set(),
+    streamMaxLastmod: 0,
+    startsPending: 0,
+    shortEndTimer: null,
   };
 }
 
@@ -478,14 +510,12 @@ export function scheduleContactsResync(ctx: FeatureContext): void {
     ctx.rt.contactsIter.resyncTimer = null;
     // RESP_ERR BAD_STATE means an enumeration is already streaming (another
     // resync, getContacts, or the handshake): try again once it has settled.
-    void ctx
-      .writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
-        ctx.log.debug(`contacts re-sync refused (${ack.errorCode}); rescheduling`);
-        if (ack.errorCode === ERR_CODE.BAD_STATE) scheduleContactsResync(ctx);
-      })
-      .catch((err) => {
-        ctx.log.warn(`contacts re-sync failed: ${(err as Error).message}`);
-      });
+    void requestContacts(ctx, (ack) => {
+      ctx.log.debug(`contacts re-sync refused (${ack.errorCode}); rescheduling`);
+      if (ack.errorCode === ERR_CODE.BAD_STATE) scheduleContactsResync(ctx);
+    }).catch((err) => {
+      ctx.log.warn(`contacts re-sync failed: ${(err as Error).message}`);
+    });
   }, 1500);
 }
 
@@ -738,18 +768,58 @@ export function ingestContact(
  *  an orphan rather than closing a walk that no longer exists. Firmware clears
  *  its own iterator on CMD_APP_START, so a reconnect can never resume it. */
 export function abandonContactsIter(ctx: FeatureContext): void {
-  ctx.rt.contactsIter.iterOpen = false;
-  ctx.rt.contactsIter.iterDeclared = null;
-  ctx.rt.contactsIter.syncSeen = [];
+  const it = ctx.rt.contactsIter;
+  it.iterOpen = false;
+  it.iterDeclared = null;
+  // The walk's counters go too: a late END must find nothing to finish, or it
+  // would move the progress bar and flush a snapshot on a dead link.
+  it.iterCount = 0;
+  it.iterTotal = 0;
+  it.startsPending = 0;
+  clearShortEnd(ctx);
+  resetWalkRecords(ctx);
   closeContactsBulk(ctx);
+}
+
+/** Forget the records the current walk has delivered. */
+function resetWalkRecords(ctx: FeatureContext): void {
+  const it = ctx.rt.contactsIter;
+  it.syncSeen = [];
+  it.streamKeys = new Set();
+  it.streamMaxLastmod = 0;
+}
+
+function clearShortEnd(ctx: FeatureContext): void {
+  const it = ctx.rt.contactsIter;
+  if (it.shortEndTimer) {
+    clearTimeout(it.shortEndTimer);
+    it.shortEndTimer = null;
+  }
+}
+
+/** Write CMD_GET_CONTACTS (unfiltered) and note that its START is owed, so an
+ *  END arriving in its place still ends the walk if the START was lost. Every
+ *  GET_CONTACTS the library sends goes through here. */
+export function requestContacts(ctx: FeatureContext, onErr?: (ack: AckResult) => void): Promise<void> {
+  const it = ctx.rt.contactsIter;
+  const settle = () => {
+    if (it.startsPending > 0) it.startsPending -= 1;
+  };
+  it.startsPending += 1;
+  return ctx
+    .writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
+      settle();
+      onErr?.(ack);
+    })
+    .catch((err: unknown) => {
+      settle();
+      throw err;
+    });
 }
 
 /** Clear the iterator counters + any pending resync (called on stop). */
 export function resetContactsIter(ctx: FeatureContext): void {
   abandonContactsIter(ctx);
-  ctx.rt.contactsIter.iterTotal = 0;
-  ctx.rt.contactsIter.iterCount = 0;
-  ctx.rt.contactsIter.syncSeen = [];
   if (ctx.rt.contactsIter.resyncTimer) {
     clearTimeout(ctx.rt.contactsIter.resyncTimer);
     ctx.rt.contactsIter.resyncTimer = null;
@@ -847,6 +917,53 @@ export function getContactByKey(ctx: FeatureContext, destPublicKeyHex: string): 
   });
 }
 
+/** End the current walk: reconcile the store when `complete`, flush the
+ *  coalesced snapshots, settle the progress bar and waiters, and report a
+ *  `contactsSynced` summary for a complete walk. */
+function finishContactsIter(ctx: FeatureContext, endLastmod: number | null, complete: boolean): void {
+  const it = ctx.rt.contactsIter;
+  const declared = it.iterDeclared;
+  clearShortEnd(ctx);
+  it.iterOpen = false;
+  it.iterDeclared = null;
+  it.startsPending = 0;
+  // An END from an earlier walk can close a whole one (every declared record
+  // arrived before it), so its value may be that walk's cursor. Firmware's own
+  // END for this walk is the max lastmod streamed, so never report less: a
+  // cursor higher than every stored lastmod skips nothing. A truncated END
+  // (null) still reports no cursor.
+  const mostRecent = endLastmod === null ? null : Math.max(endLastmod, it.streamMaxLastmod);
+  ctx.log.debug(`contacts iterator done: ${it.iterCount}/${it.iterTotal} most_recent_lastmod=${mostRecent}`);
+  if (complete) {
+    const seen = it.syncSeen;
+    ctx.state.discovered.reconcileOnRadio(seen);
+    const seenSet = new Set(seen.map((pk) => `c:${pk}`));
+    for (const c of ctx.state.getContacts()) {
+      if (!seenSet.has(c.key) && c.publicKeyHex.length >= 64) {
+        removeContact(ctx, c.key);
+      }
+    }
+  } else {
+    ctx.log.warn(`contacts iteration incomplete (${it.streamKeys.size}/${declared ?? '?'} records) — skipping reconcile`);
+  }
+  resetWalkRecords(ctx);
+  // Flush unconditionally: reconcileOnRadio rewrote on_radio across the
+  // pool without going through an emit helper, so an iteration that
+  // delivered nothing still has state consumers must see.
+  it.pendingContacts = true;
+  it.pendingDiscovered = true;
+  closeContactsBulk(ctx);
+  // Snap contact total to the actual delivered count so the bar reads N/N
+  // even if the radio's CONTACTS_START total was optimistic.
+  const done = it.iterCount;
+  it.iterTotal = 0;
+  it.iterCount = 0;
+  ctx.contactsSync({ phase: 'done', done });
+  // Only a whole walk reports a summary: an incomplete one's cursor could
+  // skip records that were lost in transit.
+  if (complete) ctx.events.emit('contactsSynced', { count: done, mostRecentLastmod: mostRecent });
+}
+
 export const contactsFeature: Feature = {
   handles: [RESP.CONTACTS_START, RESP.CONTACT, RESP.END_OF_CONTACTS, PUSH.NEW_ADVERT, PUSH.ADVERT, PUSH.CONTACT_DELETED],
   handle: (code, frame, ctx) => {
@@ -854,7 +971,9 @@ export const contactsFeature: Feature = {
       const total = decodeContactsStart(frame);
       // Any START begins a new walk on the radio, decodable or not.
       ctx.rt.contactsIter.iterCount = 0;
-      ctx.rt.contactsIter.syncSeen = [];
+      ctx.rt.contactsIter.startsPending = 0;
+      clearShortEnd(ctx);
+      resetWalkRecords(ctx);
       if (total !== null) {
         ctx.rt.contactsIter.iterTotal = total;
         ctx.log.debug(`contacts iterator starting: total=${total}`);
@@ -878,12 +997,22 @@ export const contactsFeature: Feature = {
         // prunes every contact missing from `syncSeen`, and the iterator may
         // never emit this one (it can be auto-added into an already-streamed
         // slot). The radio answering for the key is itself proof it is stored,
-        // so recording it here can never wrongly spare a stale row.
+        // so recording it here can never wrongly spare a stale row. It does not
+        // count toward the walk's completeness, though: see `streamKeys`.
         if (ctx.rt.contactsIter.bulk) ctx.rt.contactsIter.syncSeen.push(record.publicKeyHex);
         return;
       }
       if (record) {
-        ctx.rt.contactsIter.syncSeen.push(record.publicKeyHex);
+        const it = ctx.rt.contactsIter;
+        it.syncSeen.push(record.publicKeyHex);
+        it.streamKeys.add(record.publicKeyHex);
+        if (record.lastmod > it.streamMaxLastmod) it.streamMaxLastmod = record.lastmod;
+        // The walk is still streaming, so a short END held before this record
+        // was a stale one from an earlier walk: this walk's own END is to come.
+        if (it.shortEndTimer) {
+          ctx.log.warn('contacts walk continued after a short RESP_END_OF_CONTACTS — treating that END as stale');
+          clearShortEnd(ctx);
+        }
         ingestContact(ctx, record, 'sync');
         ctx.rt.contactsIter.iterCount += 1;
         if (ctx.rt.contactsIter.bulk) armBulkWatchdog(ctx);
@@ -909,56 +1038,37 @@ export const contactsFeature: Feature = {
       // questions: does this END finish a walk somebody is waiting on, and may
       // it prune the store against `syncSeen`?
       //
-      // Nothing open and nothing streamed: a pure duplicate. Ignore it — it
-      // would otherwise prune every full-key contact against an empty seen-set
-      // and report a `contactsSynced` whose cursor could skip what it dropped.
-      if (!it.iterOpen && it.iterCount === 0) {
+      // No walk open and no GET_CONTACTS owed a START: a pure duplicate.
+      // Ignore it — it would otherwise prune every full-key contact against an
+      // empty seen-set and report a `contactsSynced` whose cursor could skip
+      // what it dropped.
+      if (!it.iterOpen && it.startsPending === 0) {
         ctx.log.warn(`ignoring RESP_END_OF_CONTACTS with no open iteration (most_recent_lastmod=${mostRecent})`);
         return;
       }
-      // Otherwise it ends the walk (even one whose START was lost), so waiters
-      // and the progress bar settle. But only a walk that is provably whole may
-      // reconcile: a decoded START, and at least as many records as it declared.
-      // START/END carry no iteration id, so a delayed END from an earlier walk
-      // landing mid-walk is indistinguishable from the real one except by this
-      // count; it then ends the walk early, unpruned, and the real END (with
-      // records streamed since) ends it again — also unpruned.
-      // Count distinct keys, not frames: a duplicated RESP_CONTACT must not
-      // stand in for a dropped one. Every key in `syncSeen` is one the radio
-      // proved it stores, so `declared` distinct keys account for the store.
+      // Only a walk that is provably whole may reconcile: a decoded START, and
+      // at least as many distinct streamed keys as it declared. Distinct keys,
+      // not frames: a duplicated RESP_CONTACT must not stand in for a dropped
+      // one. Streamed, not looked up: see `streamKeys`.
       const declared = it.iterOpen ? it.iterDeclared : null;
-      const complete = declared !== null && new Set(it.syncSeen).size >= declared;
-      it.iterOpen = false;
-      it.iterDeclared = null;
-      ctx.log.debug(`contacts iterator done: ${it.iterCount}/${it.iterTotal} most_recent_lastmod=${mostRecent}`);
-      if (complete) {
-        const seen = it.syncSeen;
-        ctx.state.discovered.reconcileOnRadio(seen);
-        const seenSet = new Set(seen.map((pk) => `c:${pk}`));
-        for (const c of ctx.state.getContacts()) {
-          if (!seenSet.has(c.key) && c.publicKeyHex.length >= 64) {
-            removeContact(ctx, c.key);
+      if (declared !== null && it.streamKeys.size < declared) {
+        // Short of the declared count: a lost record, or a stale END landing
+        // mid-walk. Hold it briefly rather than end the walk under a waiter
+        // with records still to come; see CONTACTS_SHORT_END_GRACE_MS.
+        clearShortEnd(ctx);
+        it.shortEndTimer = setTimeout(() => {
+          it.shortEndTimer = null;
+          try {
+            finishContactsIter(ctx, mostRecent, false);
+          } catch (err) {
+            ctx.log.warn(`contacts walk close failed: ${(err as Error).message}`);
           }
-        }
-      } else {
-        ctx.log.warn(`contacts iteration incomplete (${it.iterCount}/${declared ?? '?'} records) — skipping reconcile`);
+        }, CONTACTS_SHORT_END_GRACE_MS);
+        return;
       }
-      ctx.rt.contactsIter.syncSeen = [];
-      // Flush unconditionally: reconcileOnRadio rewrote on_radio across the
-      // pool without going through an emit helper, so an iteration that
-      // delivered nothing still has state consumers must see.
-      ctx.rt.contactsIter.pendingContacts = true;
-      ctx.rt.contactsIter.pendingDiscovered = true;
-      closeContactsBulk(ctx);
-      // Snap contact total to the actual delivered count so the bar reads N/N
-      // even if the radio's CONTACTS_START total was optimistic.
-      const done = ctx.rt.contactsIter.iterCount;
-      ctx.rt.contactsIter.iterTotal = 0;
-      ctx.rt.contactsIter.iterCount = 0;
-      ctx.contactsSync({ phase: 'done', done });
-      // Only a whole walk reports a summary: an incomplete one's cursor could
-      // skip records that were lost in transit.
-      if (complete) ctx.events.emit('contactsSynced', { count: done, mostRecentLastmod: mostRecent });
+      // Ends the walk (even one whose START was lost), so waiters and the
+      // progress bar settle; reconciles only when it is provably whole.
+      finishContactsIter(ctx, mostRecent, declared !== null);
       return;
     }
     if (code === PUSH.NEW_ADVERT) {

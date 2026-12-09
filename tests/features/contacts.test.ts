@@ -345,14 +345,22 @@ describe('contacts decoders', () => {
 });
 
 // Helper: build a full 148-byte RESP_CONTACT frame for a known pubkey.
-function contactFrame(pubkeyHex: string, name: string, outPathLen = 0xff): Buffer {
+function contactFrame(pubkeyHex: string, name: string, outPathLen = 0xff, lastmod = 0): Buffer {
   const frame = Buffer.alloc(148);
   frame[0] = 0x03; // RESP_CONTACT
   Buffer.from(pubkeyHex, 'hex').copy(frame, 1);
   frame[33] = 1; // type = chat
   frame[35] = outPathLen;
   Buffer.from(name, 'utf8').copy(frame, 100);
+  frame.writeUInt32LE(lastmod, 144);
   return frame;
+}
+
+function contactsStart(count: number): Buffer {
+  const start = Buffer.alloc(5);
+  start[0] = 0x02; // RESP_CONTACTS_START
+  start.writeUInt32LE(count, 1);
+  return start;
 }
 
 describe('PUSH_ADVERT schedules a single-contact refresh (Fix B)', () => {
@@ -865,11 +873,15 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     expect(t.removed).toEqual([]);
     expect(session.state.getContacts()).toHaveLength(2);
 
-    // The rest of walk 2 and its real END: still unpruned, no summary.
+    // The rest of walk 2 shows the END was stale; walk 2's real END then
+    // completes it normally.
     deliver(transport, contactFrame('01'.repeat(32), 'Contact1'));
     deliver(transport, endOfContacts(200));
     expect(t.removed).toEqual([]);
-    expect(t.synced).toEqual([{ count: 2, mostRecentLastmod: 100 }]); // walk 1 only
+    expect(t.synced).toEqual([
+      { count: 2, mostRecentLastmod: 100 },
+      { count: 2, mostRecentLastmod: 200 },
+    ]);
     expect(session.state.getContacts()).toHaveLength(2);
   });
 
@@ -921,6 +933,151 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     expect(t.removed).toEqual([]);
     expect(t.synced).toEqual([]);
     expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
+  it('a lookup reply for a key the walk never streamed cannot stand in for a dropped frame', async () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice')); // Kept's frame is lost
+    // A lookup for a contact the radio added after START: answered mid-walk.
+    const newcomer = 'dd'.repeat(32);
+    const lookup = session.getContactByKey(newcomer);
+    await Promise.resolve();
+    deliver(transport, contactFrame(newcomer, 'Newcomer'));
+    expect(await lookup).toMatchObject({ publicKeyHex: newcomer });
+    deliver(transport, endOfContacts(7));
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
+  it('a lookup reply still spares a contact the stream never lists from a complete walk', async () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+    const newcomer = 'dd'.repeat(32);
+    session.state.upsertContact({ key: `c:${newcomer}`, publicKeyHex: newcomer, name: 'Newcomer', kind: 'chat' });
+
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    const lookup = session.getContactByKey(newcomer);
+    await Promise.resolve();
+    deliver(transport, contactFrame(newcomer, 'Newcomer'));
+    await lookup;
+    deliver(transport, endOfContacts(7));
+
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 7 }]);
+    expect(t.removed).toEqual([]);
+    expect(session.state.getContact(`c:${newcomer}`)).not.toBeNull();
+  });
+
+  it('getContacts does not resolve a partial list when a stale END lands mid-walk', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const t = track(session);
+    driveSync(transport, 2, 100); // walk 1
+
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // Walk 2 gains a contact; walk 1's END is replayed after its first record.
+    deliver(transport, contactsStart(3));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0'));
+    deliver(transport, endOfContacts(100)); // stale
+    await vi.advanceTimersByTimeAsync(50);
+    expect(result).toBeUndefined();
+
+    deliver(transport, contactFrame('01'.repeat(32), 'Contact1'));
+    deliver(transport, contactFrame('02'.repeat(32), 'Contact2'));
+    deliver(transport, endOfContacts(200));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(result?.map((c) => c.name).sort()).toEqual(['Contact0', 'Contact1', 'Contact2']);
+    expect(t.synced).toEqual([
+      { count: 2, mostRecentLastmod: 100 },
+      { count: 3, mostRecentLastmod: 200 },
+    ]);
+  });
+
+  it('a short END that nothing follows still ends the walk after a short grace, unpruned', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    let resolved = false;
+    void session.getContacts().then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice')); // Kept's frame is lost
+    deliver(transport, endOfContacts(7));
+    await vi.advanceTimersByTimeAsync(2_000); // well short of the 10s done wait
+
+    expect(resolved).toBe(true);
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+  });
+
+  it('a stale END after every record does not publish the previous walk’s cursor', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+    driveSync(transport, 1, 100); // walk 1: cursor 100
+
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0', 0xff, 200)); // modified since walk 1
+    deliver(transport, endOfContacts(100)); // walk 1's END, replayed late
+    deliver(transport, endOfContacts(200)); // walk 2's real END
+
+    expect(t.synced).toEqual([
+      { count: 1, mostRecentLastmod: 100 },
+      { count: 1, mostRecentLastmod: 200 },
+    ]);
+  });
+
+  it('a lost START on an empty radio: END still resolves getContacts promptly', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const t = track(session);
+
+    let resolved = false;
+    void session.getContacts().then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, endOfContacts(0)); // START lost; the radio holds nothing
+    await vi.advanceTimersByTimeAsync(3_500); // past the START wait, well short of the 10s done wait
+
+    expect(resolved).toBe(true);
+    expect(t.synced).toEqual([]);
+    expect(t.removed).toEqual([]);
+  });
+
+  it('an END arriving after a transport drop leaves progress and snapshots alone', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+
+    transport.setState('connected');
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    transport.setState('error'); // disconnect abandons the walk
+    const progress = session.getSyncProgress().contacts;
+    const snapshots = t.contacts;
+
+    deliver(transport, endOfContacts(3));
+
+    expect(session.getSyncProgress().contacts).toEqual(progress);
+    expect(t.contacts).toBe(snapshots);
+    expect(t.synced).toEqual([]);
   });
 
   it('a fresh START after an orphan END still completes normally', () => {
