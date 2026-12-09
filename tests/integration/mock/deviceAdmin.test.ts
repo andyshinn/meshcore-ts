@@ -284,18 +284,33 @@ describe('reboot and factory reset', () => {
 
   // Firmware disables the serial interface before formatting
   // (`_serial->disable(); // Phone app disconnects before we can send OK frame`,
-  // upstream examples/companion_radio/MyMesh.cpp:1966-1969, same at
-  // companion-v1.18.0), so the RESP_OK it writes afterwards never reaches the
-  // client.
-  test('no OK is written to the client for FACTORY_RESET', async ({ radio, transport }) => {
-    const { session } = await connect({ radio, transport });
+  // upstream examples/companion_radio/MyMesh.cpp:1956-1974 @ companion-v1.19.0),
+  // so the RESP_OK it writes afterwards never reaches a BLE or WiFi client.
+  // factoryReset() waits for no reply: it resolves once the frame is written.
+  test('FACTORY_RESET gets no OK; the link drops and the radio boots with factory defaults', async ({
+    radio,
+    transport,
+  }) => {
+    const { session, events, logs } = await connect({ radio, transport });
+    await drive(session.setAdvertName('Before'));
+    const oldKey = toHex(radio.publicKey);
+    events.clear();
+    radio.frameLog.mark();
 
-    await drive(session.factoryReset());
+    await expect(drive(session.factoryReset())).resolves.toBeUndefined();
     await settle(100);
 
-    const reset = radio.frameLog.ofType('FACTORY_RESET', 'in')[0];
-    const after = radio.frames.filter((f) => f.seq > reset.seq && f.dir === 'out' && f.conns.length > 0);
-    expect(after.map((f) => f.type)).toEqual([]);
+    expect(radio).toHaveReceivedCommand('FACTORY_RESET');
+    expect(radio.frameLog.since().filter((f) => f.dir === 'out')).toEqual([]);
+    expect(transport.getState()).not.toBe('connected');
+    expect(events.of('transportState').length).toBeGreaterThan(0);
+    expect(events.of('transportState').map(([s]) => s)).not.toContain('connected');
+    expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
+
+    // The radio rebooted with factory defaults: a new identity and the default name.
+    const newKey = toHex(radio.publicKey);
+    expect(newKey).not.toBe(oldKey);
+    expect(radio.state.prefs.nodeName).toBe(newKey.slice(0, 8).toUpperCase());
   });
 });
 

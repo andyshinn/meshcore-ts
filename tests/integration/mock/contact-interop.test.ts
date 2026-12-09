@@ -1,7 +1,6 @@
 import { ERR_CODE, encodePacket, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors } from '../../../src/index.js';
-import { commandsSinceMark, recordHeard } from './support/frames';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Contacts as advert blobs: share (re-broadcast zero-hop), export and import.
@@ -17,8 +16,6 @@ describe('shareContact', () => {
     world.link(radio, hill, { snr: 9.5, rssi: -72 });
     world.link(hill, bob, { snr: 4, rssi: -101 });
     radio.knows(alice);
-    const heardByHill = recordHeard(world, hill);
-    const heardByBob = recordHeard(world, bob);
     const { session } = await connect({ radio, transport });
 
     await session.shareContact(toHex(alice.publicKey));
@@ -27,9 +24,9 @@ describe('shareContact', () => {
     expect(radio).toHaveReceivedCommand('SHARE_CONTACT', { publicKey: alice.publicKey });
     // Zero-hop with transport codes {0, 0}: TRANSPORT_DIRECT, empty path.
     expect(radio).toHaveSentOnAir('ADVERT', { routeType: 'TRANSPORT_DIRECT', hops: 0 });
-    expect(heardByHill.map((e) => [e.from, e.payloadType])).toEqual([[radio.id, 'ADVERT']]);
+    expect(hill).toHaveHeard('ADVERT', { from: radio.id });
     expect(hill).not.toHaveSentOnAir('ADVERT');
-    expect(heardByBob).toEqual([]);
+    expect(bob).not.toHaveHeard('ADVERT');
     // The packet on air is Alice's own signed advert, not the radio's.
     const shared = world.onAir.filter((e) => e.from === radio.id && e.payloadType === 'ADVERT');
     expect(shared).toHaveLength(1);
@@ -49,7 +46,7 @@ describe('shareContact', () => {
   test('a malformed key throws before anything is sent', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(session.shareContact('abcd')).rejects.toThrow();
-    expect(commandsSinceMark(radio, 'SHARE_CONTACT')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('SHARE_CONTACT', undefined, { since: 'mark' });
   });
 });
 
@@ -147,6 +144,6 @@ describe('importContact', () => {
   test('a blob under 98 bytes throws before anything is sent', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(session.importContact('11'.repeat(40))).rejects.toThrow(/need ≥98/);
-    expect(commandsSinceMark(radio, 'IMPORT_CONTACT')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('IMPORT_CONTACT', undefined, { since: 'mark' });
   });
 });

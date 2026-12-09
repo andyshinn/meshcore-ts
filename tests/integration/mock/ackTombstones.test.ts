@@ -1,18 +1,16 @@
 import { toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
-import { faultReplyTo } from './support/faults';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
-import { ReconnectableTransport } from './support/reconnectable';
 
 // RESP_OK / RESP_ERR carry no request id, so the session pairs them with
 // commands in write order. Here the mock radio produces the late or lost
 // reply that #46, #48 and #52 describe, and every later command must still
 // get its own answer (#68's ack tombstones).
 //
-// The mock's faults are connection-wide, so `faultReplyTo` aims one at the
-// reply to one command. A delayed reply also holds back every frame after it
-// (the link keeps order), which is what a slow serial or BLE link does too.
+// `faults.replyTo` aims a fault at the reply to one command. A delayed reply
+// also holds back every frame after it (the link keeps order), which is what a
+// slow serial or BLE link does too.
 
 /** Past the session's 5 s request timeout. */
 const LATE_MS = 7_000;
@@ -54,7 +52,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
     const { session } = await connect({ radio, transport });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, transport.faults, 'SEND_CHANNEL_TXT_MSG', { delayMs: LATE_MS });
+    transport.faults.replyTo('SEND_CHANNEL_TXT_MSG', { delay: LATE_MS });
     const a = track(session.sendChannelText(pub, 'a'));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.value).toMatchObject({ ok: false, timedOut: true });
@@ -78,7 +76,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
     const { session } = await connect({ radio, transport });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, transport.faults, 'SET_DEVICE_TIME', { delayMs: LATE_MS });
+    transport.faults.replyTo('SET_DEVICE_TIME', { delay: LATE_MS });
     const a = track(session.setDeviceTime(PAST_SECS));
     await settle(REQUEST_TIMEOUT_MS);
     // A timeout rejects ProtocolTimeoutError, not a ProtocolError a bare RESP_ERR would.
@@ -100,7 +98,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
     // Not a contact, so the radio answers CMD_EXPORT_CONTACT with RESP_ERR NOT_FOUND.
     const stranger = toHex(new Uint8Array(32).fill(0xab));
 
-    faultReplyTo(radio, transport.faults, 'EXPORT_CONTACT', { delayMs: LATE_MS });
+    transport.faults.replyTo('EXPORT_CONTACT', { delay: LATE_MS });
     const a = track(session.exportContact(stranger));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.error).toBeInstanceOf(Errors.ProtocolTimeoutError);
@@ -117,7 +115,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
   test("a timed-out typed request's late typed reply clears its tombstone", async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
-    faultReplyTo(radio, transport.faults, 'GET_DEVICE_TIME', { delayMs: LATE_MS });
+    transport.faults.replyTo('GET_DEVICE_TIME', { delay: LATE_MS });
     const a = track(session.getDeviceTime());
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.error).toBeInstanceOf(Errors.ProtocolTimeoutError);
@@ -137,7 +135,7 @@ describe('a late RESP_OK / RESP_ERR (faults.delay)', () => {
       radio,
       transport,
     }) => {
-      faultReplyTo(radio, transport.faults, 'SET_DEVICE_TIME', { delayMs: LATE_MS });
+      transport.faults.replyTo('SET_DEVICE_TIME', { delay: LATE_MS });
       const { session, logs } = await connect({ radio, transport }, { until: 'done' });
       await advanceUntil(() => radio.frameLog.ofType('SET_DEVICE_TIME', 'in').length > 0, {
         what: 'the handshake to set the radio clock',
@@ -160,7 +158,7 @@ describe('a lost RESP_OK (faults.dropNext)', () => {
     const { session } = await connect({ radio, transport });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, transport.faults, 'SEND_CHANNEL_TXT_MSG', { drop: true });
+    transport.faults.replyTo('SEND_CHANNEL_TXT_MSG', { drop: true });
     const a = track(session.sendChannelText(pub, 'a'));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.value).toMatchObject({ ok: false, timedOut: true });
@@ -184,7 +182,7 @@ describe('a lost RESP_OK (faults.dropNext)', () => {
     const { session } = await connect({ radio, transport });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, transport.faults, 'SEND_CHANNEL_TXT_MSG', { drop: true });
+    transport.faults.replyTo('SEND_CHANNEL_TXT_MSG', { drop: true });
     const a = track(session.sendChannelText(pub, 'a'));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.value).toMatchObject({ ok: false, timedOut: true });
@@ -225,22 +223,22 @@ describe('a command the radio never saw (faults.dropNextIn)', () => {
 describe('disconnect with a tombstone outstanding', () => {
   test('the tombstone does not outlive the link: the first command after a reconnect gets its own reply', async ({
     radio,
+    transport,
   }) => {
-    const link = new ReconnectableTransport(radio);
-    const { session, events } = await connect({ radio, transport: link });
+    const { session, events } = await connect({ radio, transport });
     const pub = session.state.getChannels()[0].key;
 
-    faultReplyTo(radio, link.current.faults, 'SEND_CHANNEL_TXT_MSG', { delayMs: LATE_MS });
+    transport.faults.replyTo('SEND_CHANNEL_TXT_MSG', { delay: LATE_MS });
     const a = track(session.sendChannelText(pub, 'a'));
     await settle(REQUEST_TIMEOUT_MS);
     expect(a.value).toMatchObject({ ok: false, timedOut: true });
 
     // The radio drops the link with A's reply still owed; A's reply is lost
     // with it. Reconnect at once, well inside the tombstone's 5 s.
-    link.disconnect();
+    transport.faults.disconnect();
     expect(events.of('transportState').at(-1)).toEqual(['idle']);
     const linkedAt = Date.now();
-    link.reconnect();
+    transport.reconnect();
     await advanceUntil(() => session.getSyncProgress().phase === 'done', { what: 'the re-sync' });
     expect(Date.now() - linkedAt).toBeLessThan(TOMBSTONE_MS);
 

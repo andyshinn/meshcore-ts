@@ -85,7 +85,7 @@ describe.each(REACHES)('sensor admin, %s', (reach) => {
     const probe = sensorWith(world);
     placeNode(world, radio, probe, reach);
     radio.knows(probe);
-    probe.cliHandler = (command) => (command === 'get interval' ? '> 900' : undefined);
+    probe.onCli('get interval', '> 900');
     const { session } = await connect({ radio, transport });
     const key = keyOf(probe);
     await untilSettled(session.repeaterLogin(key, 'password'));
@@ -93,16 +93,29 @@ describe.each(REACHES)('sensor admin, %s', (reach) => {
 
     await expect(untilSettled(session.repeaterSendCli(key, 'get interval'))).resolves.toBe('> 900');
   });
+
+  // SensorMesh::handleCommand falls through to the CommonCLI
+  // (`_cli.handleCommand`, upstream examples/simple_sensor/SensorMesh.cpp:608 @
+  // companion-v1.19.0), so the repeater's commands answer the same way.
+  test('default CommonCLI replies', async ({ world, radio, transport }) => {
+    const probe = sensorWith(world);
+    placeNode(world, radio, probe, reach);
+    radio.knows(probe);
+    const { session } = await connect({ radio, transport });
+    const key = keyOf(probe);
+    await untilSettled(session.repeaterLogin(key, 'password'));
+    await settle(1_000);
+    const { fwVersion, buildDate } = probe.profile;
+
+    await expect(untilSettled(session.repeaterSendCli(key, 'ver'))).resolves.toBe(`${fwVersion} (Build: ${buildDate})`);
+    await expect(untilSettled(session.repeaterSendCli(key, 'get name'))).resolves.toBe('> Soil Probe');
+    await expect(untilSettled(session.repeaterSendCli(key, 'set owner.info Field|Team'))).resolves.toBe('OK');
+    expect(probe.state.prefs.ownerInfo).toBe('Field\nTeam');
+    await expect(untilSettled(session.repeaterSendCli(key, 'get owner.info'))).resolves.toBe('> Field|Team');
+  });
 });
 
 describe('sensor admin, permissions and failure paths', () => {
-  // MOCK GAP: firmware SensorMesh::handleCommand falls through to the CommonCLI
-  // (`_cli.handleCommand`, simple_sensor/SensorMesh.cpp), so `ver`, `get name`, `set …` answer
-  // as on a repeater. The mock's sensor only reflects the prefix and calls `cliHandler`; anything
-  // else replies `mock: not implemented` with a warning. Until it has the CommonCLI, only a
-  // scripted reply can be tested.
-  test.todo('default CommonCLI replies from a sensor (ver, get name, set owner.info)');
-
   test('a blank password from a client not in the ACL gets no reply', async ({ world, radio, transport }) => {
     const probe = sensorWith(world);
     placeNode(world, radio, probe, 'direct');

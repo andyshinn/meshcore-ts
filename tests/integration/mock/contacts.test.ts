@@ -1,7 +1,6 @@
 import { ERR_CODE, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors } from '../../../src/index.js';
-import { commandsSinceMark } from './support/frames';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Contact management against the radio's contact table: add, remove,
@@ -47,7 +46,7 @@ describe('addContactToRadio', () => {
 
     // The session re-walks the table afterwards; Carol survives it.
     await settle(3_000);
-    expect(commandsSinceMark(radio, 'GET_CONTACTS')).not.toEqual([]);
+    expect(radio).toHaveReceivedCommand('GET_CONTACTS', undefined, { since: 'mark' });
     expect(session.state.getContact(keyOf(carol))).not.toBeNull();
   });
 
@@ -56,7 +55,7 @@ describe('addContactToRadio', () => {
     const { session } = await connect({ radio, transport });
 
     await expect(session.addContactToRadio(toHex(ghost.publicKey))).rejects.toBeInstanceOf(Errors.UnknownContactError);
-    expect(commandsSinceMark(radio, 'ADD_UPDATE_CONTACT')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
   });
 });
 
@@ -197,7 +196,7 @@ describe('favourite and telemetry permissions on a discovered-only node', () => 
 
     await session.setContactFavourite(toHex(carol.publicKey), true);
     await expect(session.setContactTelemetryPerms(keyOf(carol), { base: true, loc: false, env: false })).resolves.toBe(true);
-    expect(commandsSinceMark(radio, 'ADD_UPDATE_CONTACT')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
     expect(session.state.listDiscovered()).toEqual([
       expect.objectContaining({
         key: keyOf(carol),
@@ -258,7 +257,7 @@ describe('setContactTelemetryPerms', () => {
     await settle(100);
 
     await expect(session.setContactTelemetryPerms(keyOf(alice), { base: true, loc: true, env: true })).resolves.toBe(false);
-    expect(commandsSinceMark(radio, 'ADD_UPDATE_CONTACT')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
   });
 
   test('an unknown key throws UnknownContactError', async ({ world, radio, transport }) => {
@@ -354,8 +353,8 @@ describe('setContactPath and resetContactPath', () => {
     await expect(session.setContactPath(keyOf(alice), 'abc')).rejects.toThrow(/even-length/);
     await expect(session.setContactPath(keyOf(ghost), 'ab')).rejects.toThrow(/unknown contact/);
     await expect(session.resetContactPath(keyOf(ghost))).rejects.toThrow(/unknown contact/);
-    expect(commandsSinceMark(radio, 'ADD_UPDATE_CONTACT')).toEqual([]);
-    expect(commandsSinceMark(radio, 'RESET_PATH')).toEqual([]);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
+    expect(radio).not.toHaveReceivedCommand('RESET_PATH', undefined, { since: 'mark' });
   });
 
   test('setContactPath refused by the radio rejects with ProtocolError', async ({ world, radio, transport }) => {
