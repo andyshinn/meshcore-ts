@@ -40,7 +40,11 @@ const STATE_RANK: Record<MessageState, number> = {
  *  pool, and message log for one connected device. It has NO dependency on the
  *  events port and NEVER persists — features mutate this and emit separately. */
 export class SessionState {
-  private channels: Channel[] = [];
+  private channelsByKey = new Map<string, Channel>();
+  /** Materialized `channelsByKey` values, with the same invalidation contract
+   *  as `contactsArray`: mutators null it, never mutate it, so a reference a
+   *  caller already holds stays a valid snapshot. */
+  private channelsArray: Channel[] | null = null;
   private contactsByKey = new Map<string, Contact>();
   /** Materialized `contactsByKey` values, rebuilt on demand and nulled by every
    *  mutator. Invalidation MUST allocate a new array rather than mutate this
@@ -65,17 +69,25 @@ export class SessionState {
   // ----- Channels -----
 
   getChannels(): Channel[] {
-    return this.channels;
+    this.channelsArray ??= [...this.channelsByKey.values()];
+    return this.channelsArray;
+  }
+  /** O(1) lookup by channel key (e.g. `ch:Public`). Null when absent. Not to
+   *  be confused with `MeshCoreSession.getChannel(idx)`, which reads a radio
+   *  slot by index. */
+  getChannelByKey(key: string): Channel | null {
+    return this.channelsByKey.get(key) ?? null;
   }
   setChannels(next: Channel[]): void {
-    this.channels = next;
+    this.channelsByKey = new Map(next.map((c) => [c.key, c]));
+    this.channelsArray = null;
   }
   upsertChannel(channel: Channel): void {
-    const idx = this.channels.findIndex((c) => c.key === channel.key);
-    this.channels = idx === -1 ? [...this.channels, channel] : this.channels.map((c, i) => (i === idx ? channel : c));
+    this.channelsByKey.set(channel.key, channel);
+    this.channelsArray = null;
   }
   removeChannel(key: string): void {
-    this.channels = this.channels.filter((c) => c.key !== key);
+    if (this.channelsByKey.delete(key)) this.channelsArray = null;
   }
 
   // ----- Contacts -----

@@ -1651,7 +1651,10 @@ export class MeshCoreSession {
     return this.state.getContacts().find((c) => c.publicKeyHex.toLowerCase().startsWith(p)) ?? null;
   }
 
-  /** Find a channel in current session state by exact name, or null. */
+  /** Find a channel in current session state by exact name, or null. Linear
+   *  on purpose (as is findChannelBySecret): channel counts are bounded by the
+   *  radio's slot count (MAX_GROUP_CHANNELS is at most 40), so a second index
+   *  isn't worth keeping in sync. Use SessionState.getChannelByKey for keys. */
   findChannelByName(name: string): Channel | null {
     return this.state.getChannels().find((c) => c.name === name) ?? null;
   }
