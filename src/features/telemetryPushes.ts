@@ -56,6 +56,13 @@ export interface TelemetrySubsRuntime {
    *  current lease when it answers. Holds back `'expired'` (see
    *  telemetrySubscriptions scheduleTimers). Valued by the operation's token. */
   subscribing: Map<string, object>;
+  /** Latest a node may keep pushing under a lease from a SUBSCRIBE (or
+   *  renewal) whose grant hasn't reached us: set when the request goes out
+   *  (send time + reply wait + the time asked for, which a node never
+   *  exceeds), and put back once the node answers, since an answered grant
+   *  is tracked in `byContact`. Lets a reset guard the push tag for as long
+   *  as such a lease could run. */
+  unansweredLeaseEnd: Map<string, number>;
 }
 
 /** What a guarded tag was used for. */
@@ -84,6 +91,7 @@ export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
     resetReason: 'disconnected',
     guardTags: new Map(),
     subscribing: new Map(),
+    unansweredLeaseEnd: new Map(),
   };
 }
 
@@ -204,13 +212,18 @@ export function dropRouting(ctx: FeatureContext, contactKey: string, guardUntil?
  *  or awaiting a reply belong to the old connection: they reject with
  *  `reason` instead of committing, even when their reply was already in hand.
  *  The node keeps pushing until its lease runs out, so each tag stays guarded
- *  against login replies until then (plus {@link TELEMETRY_TAG_GUARD_MS}). */
+ *  against login replies until then (plus {@link TELEMETRY_TAG_GUARD_MS}),
+ *  counting leases a SUBSCRIBE or renewal may have started without its grant
+ *  reaching us (lost, or still in flight). */
 export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disconnected'): void {
   const rt = ctx.rt.telemetrySubs;
   rt.generation += 1;
   rt.resetReason = reason;
   const now = Date.now();
-  const leaseEnd = new Map([...rt.byContact].map(([key, entry]) => [key, entry.sub.expiresAt]));
+  const leaseEnd = new Map(rt.unansweredLeaseEnd);
+  for (const [key, entry] of rt.byContact) {
+    leaseEnd.set(key, Math.max(entry.sub.expiresAt, leaseEnd.get(key) ?? 0));
+  }
   for (const entry of [...rt.byContact.values()]) endSubscription(ctx, entry, 'disconnected');
   rt.byContact.clear();
   for (const contactKey of [...rt.tagByContact.keys()]) {
@@ -219,4 +232,5 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   rt.contactByTag.clear();
   rt.queues.clear();
   rt.subscribing.clear();
+  rt.unansweredLeaseEnd.clear();
 }

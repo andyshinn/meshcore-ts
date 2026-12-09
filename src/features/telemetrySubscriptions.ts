@@ -1,5 +1,6 @@
 import type { Buffer } from 'node:buffer';
 import { ProtocolError, TelemetrySubscribeRefusedError } from '../model/errors';
+import { ADMIN_REPLY_TIMEOUT_MS } from '../model/timeouts';
 import type { TelemetrySubscription } from '../model/types';
 import {
   buildSubscribeReqData,
@@ -120,8 +121,29 @@ async function requestSubscription(
   opts: { replyTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<{ grantedSecs: number; scopeName: string; sentAt: number }> {
   const reqData = buildSubscribeReqData({ pushTag, timeoutSecs, minDeltas });
+  const rt = ctx.rt.telemetrySubs;
   const sentAt = Date.now();
-  const body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
+  // Until the node answers, it may hold a lease from this request that no
+  // entry records; a node grants at most what was asked (MyMesh.cpp:478).
+  const generation = rt.generation;
+  const prior = rt.unansweredLeaseEnd.get(contactKey);
+  const bound = sentAt + (opts.replyTimeoutMs ?? ADMIN_REPLY_TIMEOUT_MS) + timeoutSecs * 1000;
+  rt.unansweredLeaseEnd.set(contactKey, Math.max(prior ?? 0, bound));
+  // Once answered (a grant the caller records, or a refusal, which leaves
+  // the node's lease alone) or never sent, this request adds nothing.
+  const restore = (): void => {
+    if (rt.generation !== generation) return; // a reset already consumed it
+    if (prior === undefined) rt.unansweredLeaseEnd.delete(contactKey);
+    else rt.unansweredLeaseEnd.set(contactKey, prior);
+  };
+  let body: Buffer;
+  try {
+    body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
+  } catch (err) {
+    if (err instanceof ProtocolError) restore();
+    throw err;
+  }
+  restore();
   const resp = parseSubscribeResponse(body);
   if (!resp || resp.grantedSecs === 0) throw new TelemetrySubscribeRefusedError(contactKey);
   return { ...resp, sentAt };
@@ -425,6 +447,8 @@ export function unsubscribeTelemetry(
     }
     await sendTelemetryReq(ctx, contactKey, 'unsubscribe', buildUnsubscribeReqData(), opts);
     assertGeneration(ctx, generation);
+    // The node has dropped whatever lease it held for us.
+    rt.unansweredLeaseEnd.delete(contactKey);
     const current = rt.byContact.get(contactKey);
     if (current) endSubscription(ctx, current, 'unsubscribed', { dropRouting: true });
     else dropRouting(ctx, contactKey);
