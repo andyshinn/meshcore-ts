@@ -19,6 +19,9 @@ interface Transport {
   onData(cb: (chunk: Uint8Array) => void): void; // one complete frame per call
   onStateChange(cb: (s: TransportState) => void): void;
   getState(): TransportState; // 'idle' | 'scanning' | 'connecting' | 'connected' | 'error'
+  // Optional, for a send() that resolves once the frame is only queued:
+  // resolves when every frame sent so far has left the host.
+  whenWritten?(): Promise<void>;
 }
 ```
 

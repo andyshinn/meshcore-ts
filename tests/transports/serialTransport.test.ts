@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
-import { SerialTransport } from '../../src/transports/serialTransport';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SERIAL_WRITE_CALLBACK_GRACE_MS, SerialTransport } from '../../src/transports/serialTransport';
 
 // Minimal node-serialport stand-in: EventEmitter + write() + isOpen.
 class FakeSerialPort extends EventEmitter {
@@ -102,5 +102,132 @@ describe('SerialTransport', () => {
     const t = new SerialTransport(port);
     await t.send(Uint8Array.from([0xaa, 0xbb]));
     expect([...port.writes[0]]).toEqual([0x3c, 0x02, 0x00, 0xaa, 0xbb]);
+  });
+
+  describe('whenWritten', () => {
+    // node-serialport-style port: write callbacks run when the test says so,
+    // in write order, as a Writable stream calls them.
+    class CallbackPort extends FakeSerialPort {
+      callbacks: ((err?: Error | null) => void)[] = [];
+      override write(bytes: Uint8Array, cb?: (err?: Error | null) => void): boolean {
+        if (cb) this.callbacks.push(cb);
+        return super.write(bytes);
+      }
+      finish(err: Error | null = null): void {
+        this.callbacks.shift()?.(err);
+      }
+    }
+
+    /** Settled state of a promise without awaiting it. */
+    async function isSettled(p: Promise<unknown>): Promise<boolean> {
+      let done = false;
+      void p.then(() => {
+        done = true;
+      });
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      return done;
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('resolves at once with no write outstanding', async () => {
+      const t = new SerialTransport(new CallbackPort());
+      expect(await isSettled(t.whenWritten())).toBe(true);
+    });
+
+    it('send() resolves on queueing; whenWritten() waits for the write callback', async () => {
+      const port = new CallbackPort();
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1])); // the callback has not run
+      const written = t.whenWritten();
+      expect(await isSettled(written)).toBe(false);
+      port.finish();
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('counts a failed write as settled', async () => {
+      const port = new CallbackPort();
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      const written = t.whenWritten();
+      port.finish(new Error('write failed'));
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('waits for every earlier write, but not for a later one', async () => {
+      const port = new CallbackPort();
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      await t.send(Uint8Array.from([2]));
+      const written = t.whenWritten();
+      await t.send(Uint8Array.from([3]));
+      port.finish();
+      expect(await isSettled(written)).toBe(false);
+      port.finish();
+      expect(await isSettled(written)).toBe(true);
+      expect(port.callbacks).toHaveLength(1); // the later write is still out
+    });
+
+    it('settles a write whose port.write() throws, and rethrows', async () => {
+      const port = new CallbackPort();
+      port.write = () => {
+        throw new Error('port gone');
+      };
+      const t = new SerialTransport(port);
+      await expect(t.send(Uint8Array.from([1]))).rejects.toThrow('port gone');
+      expect(await isSettled(t.whenWritten())).toBe(true);
+    });
+
+    it('waits on a port that has called back, past the grace', async () => {
+      vi.useFakeTimers();
+      const port = new CallbackPort();
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      port.finish(); // the port reports writes
+      await t.send(Uint8Array.from([2]));
+      const written = t.whenWritten();
+      vi.advanceTimersByTime(10 * SERIAL_WRITE_CALLBACK_GRACE_MS);
+      expect(await isSettled(written)).toBe(false);
+      port.finish();
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('gives up on a port that never calls back after the grace', async () => {
+      vi.useFakeTimers();
+      const port = new FakeSerialPort(); // ignores the callback
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      const written = t.whenWritten();
+      vi.advanceTimersByTime(SERIAL_WRITE_CALLBACK_GRACE_MS - 1);
+      expect(await isSettled(written)).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('keeps waiting when the first callback comes within the grace', async () => {
+      vi.useFakeTimers();
+      const port = new CallbackPort();
+      const t = new SerialTransport(port);
+      await t.send(Uint8Array.from([1]));
+      await t.send(Uint8Array.from([2]));
+      const written = t.whenWritten();
+      port.finish(); // the first write reports: the port does call back
+      vi.advanceTimersByTime(SERIAL_WRITE_CALLBACK_GRACE_MS);
+      expect(await isSettled(written)).toBe(false);
+      port.finish();
+      expect(await isSettled(written)).toBe(true);
+    });
+
+    it('does not keep writes forever on a port that never calls back', async () => {
+      vi.useFakeTimers();
+      const port = new FakeSerialPort();
+      const t = new SerialTransport(port);
+      for (let i = 0; i < 100; i++) await t.send(Uint8Array.from([i]));
+      vi.advanceTimersByTime(SERIAL_WRITE_CALLBACK_GRACE_MS);
+      await t.send(Uint8Array.from([0xff]));
+      expect((t as unknown as { unwritten: Map<number, number> }).unwritten.size).toBe(1);
+    });
   });
 });

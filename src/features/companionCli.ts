@@ -253,7 +253,8 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   // follow, so its tag is free at once. Otherwise it is quarantined, but only
   // once the write has finished: a timeout does not wait for the transport, and
   // a write still pending may reach the radio long after, so the hold-back
-  // must run from then.
+  // must run from then. On serial that is when the port hands the bytes to the
+  // OS (Transport.whenWritten), not when send() queues them.
   let answered = false;
   let done = false;
   let written = false;

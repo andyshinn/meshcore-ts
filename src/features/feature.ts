@@ -75,7 +75,8 @@ export interface FeatureContext {
    *  the reply is handled, before the promise settles — for bookkeeping that
    *  must happen in wire order. `onWriteSettled` runs once the transport write
    *  completes or fails, which may be after the request has settled (a timeout
-   *  does not wait for the write). Rejects ProtocolTimeoutError on timeout. */
+   *  does not wait for the write); on a transport with `whenWritten`, once
+   *  that resolves too. Rejects ProtocolTimeoutError on timeout. */
   requestOrError(
     frame: Buffer,
     expect: number,

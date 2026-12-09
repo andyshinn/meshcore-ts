@@ -600,7 +600,8 @@ export class MeshCoreSession {
    *  for the next ack waiter. The two waiters share one write-order stamp, a
    *  timer and a settle guard; whichever fires first removes the other.
    *  Rejects ProtocolTimeoutError on timeout, or the write error.
-   *  `onWriteSettled` runs when the write completes or fails, even after the
+   *  `onWriteSettled` runs when the write completes or fails (and the
+   *  transport's `whenWritten`, if any, resolves), even after the
    *  promise has settled. Aborting `signal` gives up the request's place in
    *  both FIFOs, tombstone included, for when the caller knows its answer was
    *  lost; a pending promise rejects with `signal.reason`. */
@@ -693,24 +694,34 @@ export class MeshCoreSession {
         },
         { once: true },
       );
-      this.writeFrame(frame)
-        .catch((err) => {
-          // A write that fails after the timeout never reached the radio, so no
-          // answer is coming for its tombstone.
-          this.popPendingAck(ackEntry);
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          removeTyped();
-          reject(err as Error);
-        })
-        .finally(() => {
+      const write = this.writeFrame(frame);
+      write.catch((err) => {
+        // A write that fails after the timeout never reached the radio, so no
+        // answer is coming for its tombstone.
+        this.popPendingAck(ackEntry);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeTyped();
+        reject(err as Error);
+      });
+      if (onWriteSettled) {
+        const writeSettled = () => {
           try {
-            onWriteSettled?.();
+            onWriteSettled();
           } catch (err) {
             this.log.warn(`onWriteSettled threw: ${(err as Error).message}`);
           }
-        });
+        };
+        // A transport whose send() resolves on queueing (serial) reports when
+        // the bytes left the host; only this callback waits for it.
+        write
+          .then(
+            () => this.transport.whenWritten?.(),
+            () => undefined,
+          )
+          .then(writeSettled, writeSettled);
+      }
     });
   }
 

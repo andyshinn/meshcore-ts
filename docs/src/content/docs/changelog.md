@@ -179,6 +179,17 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   started then. A write stalled past it (a blocked BLE or serial write)
   reached the radio after its tag was reused, and the late reply answered the
   newer command. The hold-back now starts once the write completes or fails.
+- **Over serial, a `runCli` tag's hold-back starts once the port hands the
+  bytes to the OS.** `SerialTransport.send()` resolves once node-serialport
+  has queued the frame, which can be long before it is written (a write
+  queued while the port is closed waits for the next open), so the hold-back
+  could still end before the command reached the radio. `SerialTransport`
+  now passes a callback to `port.write()` and exposes it as the new optional
+  `Transport.whenWritten()`, which runCli's hold-back waits on. No command's
+  timing changes: `send()` still resolves on queueing. A port that has never
+  called a write callback is waited on for at most 10 seconds, so one that
+  ignores the callback can't hold tags forever. The callback means the OS has
+  the bytes, not the radio. ([#100](https://github.com/andyshinn/meshcore-ts/issues/100))
 - **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
   and `encodeTelemetryMinDeltas` rounded each `delta` to the type's
   resolution, so a switch `delta` of 0.6 went out as 1 and the node's strict

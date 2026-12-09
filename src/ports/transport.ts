@@ -3,8 +3,15 @@ import type { TransportState } from '../model/types';
 
 /** Byte-stream port to the radio. The library injects an implementation (BLE, serial, etc.). */
 export interface Transport {
-  /** Write one complete companion frame to the radio. */
+  /** Write one complete companion frame to the radio. May resolve once the
+   *  frame is queued, before its bytes leave the host (see whenWritten). */
   send(bytes: Uint8Array): Promise<void>;
+  /** Optional. For a transport whose send() resolves once the frame is
+   *  queued: resolves when every frame whose send() has resolved by the call
+   *  has left the host's queue (handed to the OS, or failed). The session
+   *  waits on it only to time runCli's tag hold-back, never to time a
+   *  command. Without it, a frame counts as written when send() resolves. */
+  whenWritten?(): Promise<void>;
   /** Each chunk is ONE complete companion frame (a BLE notification payload). */
   onData(cb: (chunk: Uint8Array) => void): void;
   onStateChange(cb: (s: TransportState) => void): void;

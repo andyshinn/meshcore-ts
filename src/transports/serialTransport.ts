@@ -7,12 +7,22 @@ import { encodeSerialFrame, SerialDeframer } from './serialFraming';
  * their own already-constructed port; meshcore-ts never imports serialport.
  */
 export interface SerialPortLike {
-  write(bytes: Uint8Array): unknown; // node-serialport returns boolean; ignored
+  /** node-serialport returns a boolean, ignored. `cb` runs once the bytes are
+   *  handed to the OS, or the write fails (node-serialport's write callback);
+   *  a port may ignore it (whenWritten then waits at most
+   *  SERIAL_WRITE_CALLBACK_GRACE_MS, 10 s). */
+  write(bytes: Uint8Array, cb?: (err?: Error | null) => void): unknown;
   readonly isOpen?: boolean;
   on(event: 'data', cb: (chunk: Uint8Array) => void): unknown;
   on(event: 'open' | 'close', cb: () => void): unknown;
   on(event: 'error', cb: (err: Error) => void): unknown;
 }
+
+/** How long {@link SerialTransport.whenWritten} waits for a write callback from
+ *  a port that has not yet called one. A port may ignore `write`'s callback,
+ *  and waiting for it would hold runCli's reply tags forever; once a port has
+ *  called one, whenWritten waits for its callbacks however long they take. */
+export const SERIAL_WRITE_CALLBACK_GRACE_MS = 10_000;
 
 /**
  * Transport that frames the MeshCore serial protocol over a duck-typed port.
@@ -24,6 +34,14 @@ export class SerialTransport implements Transport {
   private dataCb?: (chunk: Uint8Array) => void;
   private stateCb?: (s: TransportState) => void;
   private state: TransportState;
+  /** Writes issued, numbering the next one. */
+  private writesIssued = 0;
+  /** Writes whose callback has not run, by number (ascending) to the
+   *  `performance.now()` time each was issued. */
+  private readonly unwritten = new Map<number, number>();
+  /** True once the port has called a write callback. */
+  private reportsWrites = false;
+  private writtenWaiters: { upTo: number; resolve: () => void }[] = [];
 
   constructor(port: SerialPortLike, opts?: { maxFrameBytes?: number }) {
     this.port = port;
@@ -63,8 +81,76 @@ export class SerialTransport implements Transport {
     }
   }
 
+  /** Resolves once the port has queued the frame, not once its bytes left the
+   *  host: node-serialport queues writes, even across a close and reopen. */
   async send(bytes: Uint8Array): Promise<void> {
-    this.port.write(encodeSerialFrame(bytes));
+    const now = performance.now();
+    if (!this.reportsWrites) this.forgetUnreported(now);
+    const n = this.writesIssued++;
+    this.unwritten.set(n, now);
+    try {
+      this.port.write(encodeSerialFrame(bytes), () => {
+        this.reportsWrites = true;
+        this.settleWrite(n);
+      });
+    } catch (err) {
+      this.settleWrite(n); // nothing was queued
+      throw err;
+    }
+  }
+
+  /** Resolves when every frame sent so far has been handed to the OS (or its
+   *  write failed), by the port's write callbacks. Not the radio receiving
+   *  it: the OS may still buffer the bytes. A port that has never called a
+   *  write callback is waited on for at most
+   *  {@link SERIAL_WRITE_CALLBACK_GRACE_MS}. */
+  whenWritten(): Promise<void> {
+    const upTo = this.writesIssued - 1;
+    if (!this.pendingUpTo(upTo)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const waiter = { upTo, resolve };
+      this.writtenWaiters.push(waiter);
+      if (this.reportsWrites) return;
+      const timer = setTimeout(() => {
+        // A port that has called back since is waited on for real.
+        if (this.reportsWrites) return;
+        this.writtenWaiters = this.writtenWaiters.filter((w) => w !== waiter);
+        resolve();
+      }, SERIAL_WRITE_CALLBACK_GRACE_MS);
+      (timer as { unref?: () => void }).unref?.();
+    });
+  }
+
+  /** True while a write numbered `upTo` or lower has not called back. */
+  private pendingUpTo(upTo: number): boolean {
+    for (const n of this.unwritten.keys()) return n <= upTo; // ascending: the first is the lowest
+    return false;
+  }
+
+  /** On a port that has never called a write callback, stop tracking writes
+   *  issued over {@link SERIAL_WRITE_CALLBACK_GRACE_MS} ago: the port may
+   *  ignore the callback, and they would otherwise be kept forever. */
+  private forgetUnreported(now: number): void {
+    let forgot = false;
+    for (const [n, issuedAt] of this.unwritten) {
+      if (now - issuedAt < SERIAL_WRITE_CALLBACK_GRACE_MS) break;
+      this.unwritten.delete(n);
+      forgot = true;
+    }
+    if (forgot) this.wakeWaiters();
+  }
+
+  private settleWrite(n: number): void {
+    if (this.unwritten.delete(n)) this.wakeWaiters();
+  }
+
+  private wakeWaiters(): void {
+    const waiting = this.writtenWaiters;
+    this.writtenWaiters = [];
+    for (const w of waiting) {
+      if (this.pendingUpTo(w.upTo)) this.writtenWaiters.push(w);
+      else w.resolve();
+    }
   }
 
   onData(cb: (chunk: Uint8Array) => void): void {
