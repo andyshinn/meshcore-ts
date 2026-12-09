@@ -45,11 +45,7 @@ const field = (fields: Array<{ name: string; value: number | string }>, name: st
   fields.find((f) => f.name === name)?.value;
 
 describe('fw-1.19 repeater: read-only password', () => {
-  test('ro.password logs in read-only: role readOnly, status works, ACL is refused', async ({
-    world,
-    radio,
-    transport,
-  }) => {
+  test('ro.password logs in read-only: role readOnly, status works, ACL is refused', async ({ world, radio, transport }) => {
     const hill = hilltop(world);
     placeNode(world, radio, hill, 'direct');
     radio.knows(hill);

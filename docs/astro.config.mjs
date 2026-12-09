@@ -44,6 +44,7 @@ export default defineConfig({
             { label: 'Transports', slug: 'guides/transports' },
             { label: 'Messaging', slug: 'guides/messaging' },
             { label: 'Events & state', slug: 'guides/events-and-state' },
+            { label: 'Telemetry subscriptions', slug: 'guides/telemetry-subscriptions' },
             { label: 'Decoding packets', slug: 'guides/decoding-packets' },
           ],
         },

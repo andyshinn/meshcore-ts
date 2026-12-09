@@ -52,6 +52,7 @@ import { nextReplySeq, oldestSeq } from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
+import { resetTelemetrySubscriptions } from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
 import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
@@ -72,6 +73,7 @@ import type {
   RawPacket,
   SyncProgress,
   TelemetryPerms,
+  TelemetrySubscription,
   TransportState,
 } from '../model/types';
 import { DEFAULT_SYNC_PROGRESS } from '../model/types';
@@ -385,6 +387,7 @@ export class MeshCoreSession {
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
     repeaterAdmin.resetAdmin(this.ctx, 'session stopped');
+    resetTelemetrySubscriptions(this.ctx);
     deviceAdmin.resetDeviceAdmin(this.ctx, 'session stopped');
     pathDiagnostics.resetPathDiagnostics(this.ctx, 'session stopped');
     // Outgoing sends nobody has relayed yet must not survive the session:
@@ -2309,6 +2312,39 @@ export class MeshCoreSession {
     opts: { startSecsAgo: number; endSecsAgo: number },
   ): Promise<AvgMinMaxResult> {
     return repeaterAdmin.repeaterRequestAvgMinMax(this.ctx, contactKey, opts);
+  }
+
+  /** Subscribe to a repeater's (firmware 1.19+) or sensor's telemetry
+   *  (REQ_TYPE_SUBSCRIBE). Needs a login with the read-only role or better.
+   *  The node pushes its telemetry whenever a value in `opts.minDeltas` moves
+   *  past its delta, until the subscription expires; each push is emitted as
+   *  `telemetryPush`. Resolves the node's answer (`granted: false` = refused:
+   *  no flood-scope region, or bad deltas); rejects when the node doesn't
+   *  answer, which is what a repeater before 1.19 does. Subscribing again to
+   *  the same contact renews it. Subscriptions survive a transport reconnect
+   *  and are dropped by `stop()`. See `Protocol.TelemetryMinDelta` for the
+   *  delta units and the 14-byte budget. */
+  async subscribeTelemetry(
+    contactKey: string,
+    opts: repeaterAdmin.SubscribeTelemetryOptions,
+  ): Promise<repeaterAdmin.SubscribeTelemetryResult> {
+    return repeaterAdmin.subscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** End a telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Local tracking stops
+   *  at once; resolves when the node confirms. */
+  async unsubscribeTelemetry(contactKey: string, opts: repeaterAdmin.UnsubscribeTelemetryOptions = {}): Promise<void> {
+    return repeaterAdmin.unsubscribeTelemetry(this.ctx, contactKey, opts);
+  }
+
+  /** The granted telemetry subscription tracked for a contact, or null. */
+  getTelemetrySubscription(contactKey: string): TelemetrySubscription | null {
+    return repeaterAdmin.getTelemetrySubscription(this.ctx, contactKey);
+  }
+
+  /** Every granted telemetry subscription being tracked. */
+  getTelemetrySubscriptions(): TelemetrySubscription[] {
+    return repeaterAdmin.getTelemetrySubscriptions(this.ctx);
   }
 
   /** Send a remote CLI command; the reply is routed back by sender prefix.
