@@ -48,7 +48,7 @@ import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite,
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
-import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
+import { markNextReplyMaybeTaken, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
 import {
   hasUnresolvedTelemetryReq,
   routeTelemetryPush,
@@ -131,6 +131,9 @@ export interface AdminCorrRuntime {
   pendingCli: Map<string, PendingCli>;
   /** Late CLI replies still owed, by 6B sender prefix hex. */
   staleCli: Map<string, StaleCliReplies>;
+  /** Cancels each login still waiting out a telemetry request (see
+   *  repeaterLogin), so teardown fails it instead of it writing later. */
+  waitingLogins: Set<(err: Error) => void>;
   /** The RESP_SENT tag of the newest status request to each contact, by
    *  contact key, while its reply may still arrive by tag. See awaitStatusByTag. */
   statusTags: Map<string, string>;
@@ -150,6 +153,7 @@ export function createAdminCorrRuntime(): AdminCorrRuntime {
     pendingCli: new Map(),
     staleCli: new Map(),
     statusTags: new Map(),
+    waitingLogins: new Set(),
     pendingLocalStats: null,
   };
 }
@@ -277,6 +281,7 @@ export function describeErrCode(errorCode: number | undefined): string {
  *  takeAdminSent). */
 export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | undefined, onDropped?: () => void): void {
   const head = takeAdminSent(ctx, onDropped);
+  notifySentQueues(ctx);
   if (!head) return;
   head.fail(new ProtocolError(errorCode, `${head.label} rejected by radio: ${describeErrCode(errorCode)}`));
 }
@@ -295,6 +300,7 @@ function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdmi
   clearTimeout(head.timer);
   if (!head.tombstone) return head;
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
+  noteSentDisturbance(ctx);
   if (onDropped) onDropped();
   else markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
   return undefined;
@@ -313,7 +319,12 @@ function retireAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
     return;
   }
   entry.tombstone = true;
-  entry.timer = setTimeout(() => unparkAdminSent(ctx, entry), ADMIN_SENT_TOMBSTONE_MS);
+  entry.timer = setTimeout(() => {
+    // Its reply never came: if it was only late, it may yet be credited to
+    // a send behind.
+    noteSentDisturbance(ctx);
+    unparkAdminSent(ctx, entry);
+  }, ADMIN_SENT_TOMBSTONE_MS);
 }
 
 /** Queue an admin send's RESP_SENT slot. Call it in the same synchronous turn
@@ -332,6 +343,7 @@ function parkAdminSent(
     onLateSent: handlers.onLateSent,
     fail: handlers.fail,
     timer: setTimeout(() => {
+      noteSentDisturbance(ctx);
       retireAdminSent(ctx, entry);
       handlers.fail(new Error(`admin RESP_SENT timed out after ${ADMIN_SENT_TIMEOUT_MS}ms`));
     }, ADMIN_SENT_TIMEOUT_MS),
@@ -367,6 +379,8 @@ export function resetAdmin(ctx: FeatureContext, reason: string): void {
   corr.staleCli.clear();
   corr.statusTags.clear();
   corr.meshRequestSlot = null;
+  for (const cancel of [...corr.waitingLogins]) cancel(new Error(reason));
+  corr.waitingLogins.clear();
   if (corr.pendingLocalStats) {
     clearTimeout(corr.pendingLocalStats.timer);
     corr.pendingLocalStats.reject(new Error(reason));
@@ -815,7 +829,8 @@ function emitTelemetryFromBinary(ctx: FeatureContext, contactKey: string, lpp: B
  *  may have been credited to another send), the login waits before it is
  *  sent, for at most ADMIN_REPLY_TIMEOUT_MS: the companion would deliver
  *  that request's reply as the login's, and an unknown tag can't be told
- *  apart from the node's clock (see telemetryPushes, untilTelemetryReqsResolved). */
+ *  apart from the node's clock (see telemetryPushes, untilTelemetryReqsResolved).
+ *  A disconnect or stop meanwhile rejects the login with its reason, unsent. */
 export async function repeaterLogin(
   ctx: FeatureContext,
   contactKey: string,
@@ -838,11 +853,30 @@ export async function repeaterLogin(
         ? 'direct' // known 0-hop route = direct
         : 'path';
 
-  // Checked first so a login with nothing to wait for is written in the
-  // caller's turn, as before.
+  // Checked in the turn the login is written: a login with nothing to wait
+  // for goes out in the caller's turn, as before, and one that waited can't
+  // miss a request started while it was resuming.
   if (hasUnresolvedTelemetryReq(ctx, contactKey)) {
     ctx.log.debug(`login to ${contactKey} waits for a telemetry request whose tag is not yet certain`);
-    await untilTelemetryReqsResolved(ctx, contactKey);
+    const corr = ctx.rt.adminCorr;
+    const giveUpAt = Date.now() + ADMIN_REPLY_TIMEOUT_MS;
+    let cancelled: Error | undefined;
+    let cancel!: (err: Error) => void;
+    const teardown = new Promise<void>((resolve) => {
+      cancel = (err) => {
+        cancelled = err;
+        resolve();
+      };
+    });
+    corr.waitingLogins.add(cancel);
+    try {
+      while (cancelled === undefined && Date.now() < giveUpAt && hasUnresolvedTelemetryReq(ctx, contactKey)) {
+        await Promise.race([untilTelemetryReqsResolved(ctx, contactKey, giveUpAt), teardown]);
+      }
+    } finally {
+      corr.waitingLogins.delete(cancel);
+    }
+    if (cancelled !== undefined) throw cancelled;
   }
   const prefix = lookup.publicKeyHex.slice(0, 12);
   // `rejectMine` fails only this login's awaiter: a rejection keyed by prefix

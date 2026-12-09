@@ -147,7 +147,11 @@ one's reply. Requests to different nodes don't wait for each other.
     (`Models.ADMIN_REPLY_TIMEOUT_MS`) after the request went out, so the
     node's reply arrives while no login is pending. The login is never
     refused for this, only delayed, and never by more than 20 s. Usually
-    the delay is just the moment until the `RESP_SENT` arrives.
+    the delay is just the moment until the radio has answered every send
+    still waiting for its `RESP_SENT`. It lasts the full 20 s when any
+    `RESP_SENT` went missing or came late meanwhile, or when the radio
+    refused the request (`RESP_ERR`), since that error may be another
+    command's. A disconnect or `stop()` while it waits rejects the login.
   - The session can't catch every case. A push or reply that arrives after
     those windows, or after the app restarts, isn't recognised. Neither is a
     reply to a request of uncertain tag that arrives once the login has

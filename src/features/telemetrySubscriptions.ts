@@ -117,10 +117,10 @@ function priorPushLeaseEnd(ctx: FeatureContext, contactKey: string): number {
  *  RESP_SENT, or one whose RESP_SENT came after it timed out: the request is
  *  on the air, and its tag arrives after.
  *
- *  Logins to the contact wait until the request's RESP_SENT arrives cleanly
- *  or the radio refuses it (RESP_ERR), for at most ADMIN_REPLY_TIMEOUT_MS
- *  (see markTelemetryReqUnresolved): a tag learned late, or perhaps from
- *  another send's RESP_SENT, may not be the one the node's reply carries. */
+ *  Logins to the contact wait until the request's tag is certain, for at
+ *  most ADMIN_REPLY_TIMEOUT_MS (see markTelemetryReqUnresolved): a tag
+ *  learned late, or perhaps from another send's RESP_SENT, may not be the
+ *  one the node's reply carries. */
 async function sendTelemetryReq(
   ctx: FeatureContext,
   contactKey: string,
@@ -132,13 +132,13 @@ async function sendTelemetryReq(
   let tagHex: string | undefined;
   let answered = false;
   let gaveUp = false;
-  const resolved = markTelemetryReqUnresolved(ctx, contactKey);
+  const credited = markTelemetryReqUnresolved(ctx, contactKey);
   try {
     const body = await sendBinaryReq(ctx, contactKey, reqData, {
       timeoutMs: opts.replyTimeoutMs,
       signal: opts.signal,
       onTag: (tag, certain) => {
-        if (certain) resolved();
+        credited(certain);
         if (gaveUp) {
           // Gave up before RESP_SENT (aborted, or RESP_SENT timed out):
           // nothing awaits the reply, but it is coming.
@@ -151,10 +151,6 @@ async function sendTelemetryReq(
     });
     answered = true;
     return body;
-  } catch (err) {
-    // RESP_ERR: the request never went on the air.
-    if (radioRefusedSend(err, opts.signal)) resolved();
-    throw err;
   } finally {
     gaveUp = !answered;
     const guard = tagHex !== undefined ? guards.get(tagHex) : undefined;

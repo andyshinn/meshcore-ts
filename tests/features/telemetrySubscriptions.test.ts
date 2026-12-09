@@ -8,6 +8,7 @@ import {
   repeaterAdminFeature,
   repeaterLogin,
   repeaterTracePath,
+  resetAdmin,
   sendBinaryReq,
 } from '../../src/features/repeaterAdmin';
 import { pushTagHexOf, resetTelemetrySubscriptions, TELEMETRY_TAG_GUARD_MS } from '../../src/features/telemetryPushes';
@@ -1243,17 +1244,90 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     await expect(u).resolves.toBeUndefined();
   });
 
-  it('a request the radio refuses (RESP_ERR) never went out, so the login goes out at once', async () => {
+  it("a RESP_ERR does not end the wait: it may be another command's", async () => {
+    vi.useFakeTimers();
     const { ctx, writes } = setup();
     const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
     const login = repeaterLogin(ctx, KEY, 'hunter2');
     failOldestAdminSend(ctx, ERR_CODE.TABLE_FULL);
     expect(await u).toBeInstanceOf(ProtocolError);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
+  it('a RESP_SENT lost ahead shifts every credit: a clean-looking one waits until the queues settle', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    // A's RESP_SENT is lost. U's goes to A and the next send's (C) to U, which
+    // looks clean. Only C, left without one, shows something went missing.
+    const a = sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const c = sendBinaryReq(ctx, KEY, Buffer.from([REQ_TYPE.GET_TELEMETRY_DATA])).catch((e: unknown) => e);
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    sentOnly(ctx);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await c).toBeInstanceOf(Error);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - ADMIN_SENT_TIMEOUT_MS - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loginWrites(writes)).toBe(1);
+    void a;
+    void u;
+    void login;
+  });
+
+  it('a request started while a released login resumes is still waited for', async () => {
+    const { ctx, writes } = setup();
+    const ac = new AbortController();
+    const u1 = unsubscribeTelemetry(ctx, KEY, { signal: ac.signal }).catch((e: unknown) => e);
+    ac.abort();
+    await u1;
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    // U1's RESP_SENT releases the login, and before the login resumes a
+    // second unsubscribe goes out.
+    sentOnly(ctx);
+    let u2: Promise<unknown> | undefined;
+    queueMicrotask(() => {
+      u2 = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    });
+    await flush();
+    expect(u2).toBeDefined();
+    expect(loginWrites(writes)).toBe(0);
+    const reqTag = sentOnly(ctx);
     await flush();
     expect(loginWrites(writes)).toBe(1);
     sentOnly(ctx);
     repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, realLoginReply(), ctx);
     await expect(login).resolves.toMatchObject({ role: 'admin' });
+    reply(ctx, reqTag, Buffer.alloc(10));
+    await expect(u2).resolves.toBeUndefined();
+  });
+
+  it('a disconnect while a login waits rejects it, and it is never sent', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    void unsubscribeTelemetry(ctx, KEY).catch(() => {});
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+    resetAdmin(ctx, 'link lost');
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(await login).toMatchObject({ message: 'link lost' });
+    // The request may still be answered: a new login still waits it out.
+    void repeaterLogin(ctx, KEY, 'hunter2').catch(() => {});
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1_000 - 1);
+    expect(loginWrites(writes)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    // Only the new login went out.
+    expect(loginWrites(writes)).toBe(1);
   });
 
   it('a lost RESP_SENT: the node answers under an unknown tag before the login goes out, which then succeeds', async () => {

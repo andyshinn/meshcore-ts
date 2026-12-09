@@ -69,12 +69,9 @@ export interface TelemetrySubsRuntime {
    *  until a reset, or an acknowledged unsubscribe. */
   unansweredLeaseEnd: Map<string, number>;
   /** SUBSCRIBE / UNSUBSCRIBE requests per contact whose request tag the
-   *  session can't be sure of (see {@link markTelemetryReqUnresolved}),
-   *  each valued by when it stops holding back logins to that contact.
+   *  session can't be sure of yet (see {@link markTelemetryReqUnresolved}).
    *  Survives a reset: the node may still answer. */
-  unresolvedReqs: Map<string, Map<object, number>>;
-  /** Wakes logins waiting in {@link untilTelemetryReqsResolved}. */
-  unresolvedListeners: Set<() => void>;
+  unresolvedReqs: Map<string, Set<UnresolvedReq>>;
 }
 
 /** What a guarded tag was used for. */
@@ -106,7 +103,6 @@ export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
     inFlightLeaseMs: new Map(),
     unansweredLeaseEnd: new Map(),
     unresolvedReqs: new Map(),
-    unresolvedListeners: new Set(),
   };
 }
 
@@ -181,49 +177,80 @@ export function telemetryLoginImpostor(
 // ---- Logins wait out telemetry requests of unknown tag ------------------
 //
 // A request's tag is learned only from its RESP_SENT, which carries no
-// correlation id: the admin FIFO credits it by write order. When the RESP_SENT
-// of a SUBSCRIBE / UNSUBSCRIBE times out (lost, or late), or a tombstone ahead
-// may have taken it (`replyMaybeTaken`), the session can't tell which tag the
-// request went out under: its tag may go unguarded, or be credited to another
-// send. The node's reply would then pass as a login to that node if a login
-// were pending when it arrived (see telemetryLoginImpostor). So a login to the
-// node waits until the request's RESP_SENT arrives cleanly, or for at most
-// ADMIN_REPLY_TIMEOUT_MS after the request was written, by which time its
-// reply has normally come and gone. A reply later than that may still pass as
-// a login: an accepted risk.
+// correlation id: the RESP_SENT queues (admin and DM sends) credit it by
+// write order. A RESP_SENT that is lost, late, or surplus puts the queues out
+// of step, so a SUBSCRIBE / UNSUBSCRIBE may be credited another send's tag,
+// or none, and its own goes unguarded. The node's reply would then pass as a
+// login to that node if a login were pending when it arrived (see
+// telemetryLoginImpostor). So a login to the node waits until the request's
+// tag is certain, or for at most ADMIN_REPLY_TIMEOUT_MS after the request was
+// written, by which time its reply has normally come and gone. A reply later
+// than that may still pass as a login: an accepted risk.
+//
+// The tag is certain once the request has been credited a RESP_SENT and both
+// RESP_SENT queues have since emptied, with nothing out of step on the way
+// (ReplyOrderRuntime.sentDisturbances unchanged since the request was
+// written). Once every send has had a RESP_SENT and none went missing or
+// spare, each had its own. A RESP_ERR doesn't count: it is routed across
+// more queues than these, so it may be another command's.
 
-/** A SUBSCRIBE / UNSUBSCRIBE to `contactKey` is about to be written. Until the
- *  returned function is called (its RESP_SENT arrived cleanly, or the radio
- *  refused it), or ADMIN_REPLY_TIMEOUT_MS has passed, logins to the contact
- *  wait (see untilTelemetryReqsResolved). */
-export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: string): () => void {
+interface UnresolvedReq {
+  /** When it stops holding back logins regardless. */
+  until: number;
+  /** `sentDisturbances` when the request was written. */
+  disturbances: number;
+  /** A RESP_SENT has been credited to it. */
+  credited: boolean;
+  /** A RESP_SENT credited to it may have been another send's. */
+  doubtful: boolean;
+}
+
+/** A SUBSCRIBE / UNSUBSCRIBE to `contactKey` is about to be written. Logins
+ *  to the contact wait until its tag is certain or ADMIN_REPLY_TIMEOUT_MS has
+ *  passed (see untilTelemetryReqsResolved). Call the returned function when
+ *  a RESP_SENT is credited to the request; `certain` false when it may be
+ *  another send's (`replyMaybeTaken`, or it came after the wait timed out). */
+export function markTelemetryReqUnresolved(ctx: FeatureContext, contactKey: string): (certain: boolean) => void {
   const rt = ctx.rt.telemetrySubs;
-  const token = {};
+  const req: UnresolvedReq = {
+    until: Date.now() + ADMIN_REPLY_TIMEOUT_MS,
+    disturbances: ctx.rt.replyOrder.sentDisturbances,
+    credited: false,
+    doubtful: false,
+  };
   let reqs = rt.unresolvedReqs.get(contactKey);
   if (!reqs) {
-    reqs = new Map();
+    reqs = new Set();
     rt.unresolvedReqs.set(contactKey, reqs);
   }
-  reqs.set(token, Date.now() + ADMIN_REPLY_TIMEOUT_MS);
-  return () => {
-    const current = rt.unresolvedReqs.get(contactKey);
-    if (!current?.delete(token)) return;
-    if (current.size === 0) rt.unresolvedReqs.delete(contactKey);
-    for (const wake of [...rt.unresolvedListeners]) wake();
+  reqs.add(req);
+  return (certain) => {
+    req.credited = true;
+    if (!certain) req.doubtful = true;
   };
 }
 
+function isResolved(ctx: FeatureContext, req: UnresolvedReq): boolean {
+  return (
+    req.credited &&
+    !req.doubtful &&
+    req.disturbances === ctx.rt.replyOrder.sentDisturbances &&
+    ctx.rt.adminCorr.adminSentQueue.length === 0 &&
+    ctx.rt.dm.dmSendQueue.length === 0
+  );
+}
+
 /** When the last unresolved telemetry request to `contactKey` stops holding
- *  back logins, or 0 when none does. Prunes lapsed ones. */
+ *  back logins, or 0 when none does. Drops resolved and lapsed ones. */
 function unresolvedUntil(ctx: FeatureContext, contactKey: string): number {
   const rt = ctx.rt.telemetrySubs;
   const reqs = rt.unresolvedReqs.get(contactKey);
   if (!reqs) return 0;
   const now = Date.now();
   let until = 0;
-  for (const [token, end] of reqs) {
-    if (end <= now) reqs.delete(token);
-    else until = Math.max(until, end);
+  for (const req of reqs) {
+    if (req.until <= now || isResolved(ctx, req)) reqs.delete(req);
+    else until = Math.max(until, req.until);
   }
   if (reqs.size === 0) rt.unresolvedReqs.delete(contactKey);
   return until;
@@ -234,16 +261,12 @@ export function hasUnresolvedTelemetryReq(ctx: FeatureContext, contactKey: strin
   return unresolvedUntil(ctx, contactKey) > 0;
 }
 
-/** Resolve once no telemetry request to `contactKey` is unresolved, or after
- *  `maxWaitMs` at most (a request started meanwhile is waited for too, but
- *  never past that). Never rejects. */
-export async function untilTelemetryReqsResolved(
-  ctx: FeatureContext,
-  contactKey: string,
-  maxWaitMs = ADMIN_REPLY_TIMEOUT_MS,
-): Promise<void> {
-  const listeners = ctx.rt.telemetrySubs.unresolvedListeners;
-  const giveUpAt = Date.now() + maxWaitMs;
+/** Resolve once no telemetry request to `contactKey` looks unresolved, or at
+ *  `giveUpAt` (wall-clock ms) at the latest. Never rejects. The state can
+ *  change again before the caller resumes, so check
+ *  {@link hasUnresolvedTelemetryReq} again in the turn that acts on it. */
+export async function untilTelemetryReqsResolved(ctx: FeatureContext, contactKey: string, giveUpAt: number): Promise<void> {
+  const listeners = ctx.rt.replyOrder.sentQueueListeners;
   for (;;) {
     const until = Math.min(unresolvedUntil(ctx, contactKey), giveUpAt);
     const now = Date.now();

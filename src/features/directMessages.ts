@@ -10,7 +10,7 @@ import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
-import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
+import { markNextReplyMaybeTaken, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
 
 // After RESP_SENT lands we hold the expected_ack hash → message id mapping
 // until a PUSH_SEND_CONFIRMED arrives (or until ACK_RETENTION_MS).
@@ -322,6 +322,7 @@ export function enqueueDmSend(ctx: FeatureContext, id: string): DmSendSlot {
  *  decides what happens to it. */
 function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
+  noteSentDisturbance(ctx);
   // A CLI send's id is unique to this slot, and no reply will reach it now
   // (a tombstone drops it), so free its tag here or it is never freed. A
   // reply-expecting command keeps waiting for the repeater's answer: a late
@@ -334,7 +335,12 @@ function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
     return;
   }
   slot.tombstone = true;
-  slot.timer = setTimeout(() => removeDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
+  slot.timer = setTimeout(() => {
+    // Its reply never came: if it was only late, it may yet be credited to
+    // a send behind.
+    noteSentDisturbance(ctx);
+    removeDmSlot(ctx, slot);
+  }, DM_SENT_TOMBSTONE_MS);
 }
 
 function removeDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
@@ -356,6 +362,7 @@ function takeDmSend(ctx: FeatureContext, onDropped?: () => void): DmSendSlot | u
   clearTimeout(head.timer);
   if (!head.tombstone) return head;
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: send id=${head.id} already timed out`);
+  noteSentDisturbance(ctx);
   if (onDropped) onDropped();
   else markNextReplyMaybeTaken(queue, ctx.rt.dm.adminHooks.sentWaiters?.() ?? []);
   return undefined;
@@ -610,6 +617,7 @@ export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, on
   const error = typeof reason === 'string' ? undefined : reason;
   const text = error ? error.message : (reason as string);
   const messageId = takeDmSend(ctx, onDropped)?.id;
+  notifySentQueues(ctx);
   if (!messageId) return;
   emitSendState(ctx, messageId, 'failed', text, error);
   ctx.log.warn(`send failed id=${messageId}: ${text}`);
@@ -787,6 +795,14 @@ function takeDmObservations(parsed: ContactMsgV3, senderKeyHex: string, ctx: Fea
 }
 
 function handleSent(frame: Buffer, ctx: FeatureContext): void {
+  try {
+    handleSentFrame(frame, ctx);
+  } finally {
+    notifySentQueues(ctx);
+  }
+}
+
+function handleSentFrame(frame: Buffer, ctx: FeatureContext): void {
   const sent = decodeSentAck(frame);
   if (!sent) return;
   // Admin sends and DM sends both answer with RESP_SENT. The firmware replies
@@ -800,6 +816,9 @@ function handleSent(frame: Buffer, ctx: FeatureContext): void {
     hooks.onSent?.(sent);
     return;
   }
+  // Nothing waits for it at all: it belongs to a send whose slot is gone
+  // (its tombstone expired), so the queues may have been out of step.
+  if (ctx.rt.dm.dmSendQueue.length === 0) noteSentDisturbance(ctx);
   const messageId = takeDmSend(ctx)?.id;
   if (!messageId) {
     // RESP_SENT for a non-DM (e.g. channel send echo) — no state machine — or

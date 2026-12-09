@@ -18,10 +18,29 @@
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {
   next: number;
+  /** Bumped whenever the RESP_SENT queues (admin sends, DM sends) may have
+   *  credited a RESP_SENT to the wrong waiter: a RESP_SENT wait timed out, a
+   *  tombstone dropped a reply or expired without one, or a RESP_SENT came
+   *  with no waiter at all. While it stays put and both queues have emptied,
+   *  every RESP_SENT went to its own send. */
+  sentDisturbances: number;
+  /** Called after each RESP_SENT / RESP_ERR the RESP_SENT queues handle. */
+  sentQueueListeners: Set<() => void>;
 }
 
 export function createReplyOrderRuntime(): ReplyOrderRuntime {
-  return { next: 0 };
+  return { next: 0, sentDisturbances: 0, sentQueueListeners: new Set() };
+}
+
+/** The RESP_SENT queues lost track of which reply is whose (see
+ *  `sentDisturbances`). */
+export function noteSentDisturbance(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  ctx.rt.replyOrder.sentDisturbances += 1;
+}
+
+/** A RESP_SENT queue handled a RESP_SENT or RESP_ERR: wake its listeners. */
+export function notifySentQueues(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  for (const listener of [...ctx.rt.replyOrder.sentQueueListeners]) listener();
 }
 
 /** Take the next write-order stamp. Call it in the same synchronous turn as
