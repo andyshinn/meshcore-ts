@@ -576,6 +576,48 @@ describe('a SUBSCRIBE the node refuses still moves its lease onto the new tag (#
     );
   });
 
+  it('a disconnect between the refusal and its settling still guards for the moved lease', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 }).catch((e: unknown) => e);
+    const minted = pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0);
+    answer(ctx, Buffer.alloc(12)); // refusal in hand, catch not yet run
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await p;
+    expect(ctx.rt.telemetrySubs.guardTags.get(minted)?.until).toBeGreaterThanOrEqual(
+      Date.now() + 3_600_000 + TELEMETRY_TAG_GUARD_MS - 1000,
+    );
+  });
+
+  it('a disconnect while the SUBSCRIBE awaits its reply guards for the moved lease, not the time asked', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 }).catch(() => {});
+    const minted = pushTagHexOf(writes.at(-1)?.subarray(34).readUInt32LE(0) ?? 0);
+    sentOnly(ctx);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(minted)?.until).toBeGreaterThanOrEqual(
+      Date.now() + 3_600_000 + TELEMETRY_TAG_GUARD_MS - 1000,
+    );
+  });
+
+  it('a grant replaces the moved lease, so its bound is dropped', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    await leaseLeftByEarlierConnection(ctx, 3600);
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 });
+    expect(ctx.rt.telemetrySubs.unansweredLeaseEnd.has(KEY)).toBe(true);
+    answer(ctx, grant(60));
+    const sub = await p;
+    expect(ctx.rt.telemetrySubs.unansweredLeaseEnd.has(KEY)).toBe(false);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(sub.pushTagHex)?.until).toBeLessThanOrEqual(
+      Date.now() + 60_000 + TELEMETRY_TAG_GUARD_MS,
+    );
+  });
+
   it('a send the radio refuses (RESP_ERR) moves nothing and drops the minted tag', async () => {
     vi.useFakeTimers();
     const { ctx } = setup();
