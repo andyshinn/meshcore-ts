@@ -15,6 +15,13 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### Added
 
+- **`SessionState.getChannelByKey(key)`** — O(1) lookup by channel key,
+  returning `null` when absent. `SessionState` channels are now backed by a
+  `Map` with a memoized `getChannels()` array, mirroring contacts: ordering is
+  unchanged, and an array a caller already holds stays a valid snapshot across
+  later mutations. Named `ByKey` to avoid confusion with
+  `session.getChannel(idx)`, which reads a radio slot. ([#9](https://github.com/andyshinn/meshcore-ts/issues/9))
+
 - **`session.runCli(command, opts?)` runs a command on the radio's own CLI.**
   Firmware v1.18+ (`FIRMWARE_VER_CODE` 14) answers `CMD_RUN_CLI_COMMAND` with
   `RESP_CODE_CLI_REPLY`, and `runCli` resolves that reply text verbatim, e.g.

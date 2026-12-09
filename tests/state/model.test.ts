@@ -404,3 +404,71 @@ describe('SessionState contacts: Map-backed with a memoized array', () => {
     expect(s.getContact('c:aa')).toBeNull();
   });
 });
+
+describe('SessionState channels: Map-backed with a memoized array', () => {
+  const ch = (key: string, name = key, idx?: number): Channel => ({ key, name, kind: 'public', idx });
+
+  it('getChannelByKey returns the channel by key, or null when absent', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:Public', 'Public'));
+    expect(s.getChannelByKey('ch:Public')?.name).toBe('Public');
+    expect(s.getChannelByKey('ch:nope')).toBeNull();
+  });
+
+  it('upsert appends new keys and replaces in place, preserving order', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:a'));
+    s.upsertChannel(ch('ch:b'));
+    s.upsertChannel(ch('ch:c'));
+    s.upsertChannel(ch('ch:b', 'Renamed'));
+    expect(s.getChannels().map((x) => x.key)).toEqual(['ch:a', 'ch:b', 'ch:c']);
+    expect(s.getChannels()[1].name).toBe('Renamed');
+    expect(s.getChannelByKey('ch:b')?.name).toBe('Renamed');
+  });
+
+  it('returns the same array reference until a mutation invalidates it', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:a'));
+    const first = s.getChannels();
+    expect(s.getChannels()).toBe(first);
+    s.upsertChannel(ch('ch:a', 'Renamed'));
+    expect(s.getChannels()).not.toBe(first);
+  });
+
+  it('a previously returned array stays a valid snapshot across mutations', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:a'));
+    s.upsertChannel(ch('ch:b'));
+    const snapshot = s.getChannels();
+    s.removeChannel('ch:a');
+    s.upsertChannel(ch('ch:b', 'Renamed'));
+    s.upsertChannel(ch('ch:c'));
+    expect(snapshot.map((x) => [x.key, x.name])).toEqual([
+      ['ch:a', 'ch:a'],
+      ['ch:b', 'ch:b'],
+    ]);
+    expect(s.getChannels().map((x) => x.key)).toEqual(['ch:b', 'ch:c']);
+  });
+
+  it('removing an absent key leaves the memo intact', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:a'));
+    const first = s.getChannels();
+    s.removeChannel('ch:nope');
+    expect(s.getChannels()).toBe(first);
+  });
+
+  it('setChannels replaces the whole collection and reindexes by key', () => {
+    const s = new SessionState();
+    s.upsertChannel(ch('ch:a'));
+    const input = [ch('ch:x', 'X', 0), ch('ch:y', 'Y', 1)];
+    s.setChannels(input);
+    expect(s.getChannels().map((x) => x.key)).toEqual(['ch:x', 'ch:y']);
+    expect(s.getChannelByKey('ch:a')).toBeNull();
+    expect(s.getChannelByKey('ch:y')?.idx).toBe(1);
+    // The caller's array is not adopted as the memo, so mutating it later
+    // can't change stored state.
+    input.push(ch('ch:z'));
+    expect(s.getChannels().map((x) => x.key)).toEqual(['ch:x', 'ch:y']);
+  });
+});

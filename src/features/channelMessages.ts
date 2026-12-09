@@ -186,8 +186,7 @@ export async function sendChannelText(
   // view of what each slot holds now, though not proof the radio confirmed it.
   const liveIdx = channels.findIdxByKey(ctx, channelKey);
   const channel =
-    (liveIdx !== null ? channels.getChannelByIdx(ctx, liveIdx) : undefined) ??
-    ctx.state.getChannels().find((c) => c.key === channelKey);
+    (liveIdx !== null ? channels.getChannelByIdx(ctx, liveIdx) : undefined) ?? ctx.state.getChannelByKey(channelKey);
   if (!channel) return { ok: false, error: `unknown channel ${channelKey}` };
   const idx = liveIdx ?? channel.idx;
   if (idx === undefined || idx === null) {
