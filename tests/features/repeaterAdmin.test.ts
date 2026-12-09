@@ -1252,6 +1252,24 @@ describe('repeaterAdmin: repeaterSendCli reply-expecting send failure (#4)', () 
     expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
   });
 
+  it('reports no failure on disconnect for a tombstoned send that already got its reply', async () => {
+    vi.useFakeTimers();
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+    const phases: string[] = [];
+    events.on('cliSendState', (e) => phases.push(e.state));
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS + 100);
+    expect(ctx.rt.dm.dmSendQueue[0]?.tombstone).toBe(true);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(p).resolves.toBe('v1.2.3');
+
+    resetDmState(ctx, 'transport disconnected');
+    expect(phases).toEqual([]);
+  });
+
   it('a late RESP_SENT on the tombstone leaves the reply wait running', async () => {
     vi.useFakeTimers();
     const { ctx, state } = makeCtx();

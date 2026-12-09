@@ -83,6 +83,10 @@ export interface CliSendMeta {
    *  `error` is the failure itself when one exists — a {@link ProtocolError}
    *  carrying the firmware's error byte when the radio answered RESP_ERR. */
   onState?: (state: CliSendPhase, reason?: string, error?: Error) => void;
+  /** True once the command has settled (its reply arrived, or it timed out or
+   *  was aborted). A disconnect then reports nothing for its tombstone: the
+   *  send's fate is no longer news to the caller. */
+  isSettled?: () => boolean;
 }
 
 /** Per-session DM send/ack state (was the module-level dmSendQueue /
@@ -644,7 +648,7 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
       // A CLI send still in its tombstone window was never confirmed sent;
       // fail it with the disconnect reason, as before its RESP_SENT wait
       // expired. (A fire-and-forget one already rejected; its hook is a no-op.)
-      if (slot.lateCli) reportCliState(ctx, slot.id, slot.lateCli, 'failed', reason);
+      if (slot.lateCli && !slot.lateCli.isSettled?.()) reportCliState(ctx, slot.id, slot.lateCli, 'failed', reason);
       continue;
     }
     emitSendState(ctx, slot.id, 'failed', reason);
