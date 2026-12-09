@@ -51,10 +51,16 @@ export interface FeatureContext {
    *  (firmware without the command, ERR_CODE_BAD_STATE, ...). A stamped,
    *  RESP_OK-skipping slot holds the command's place: the typed reply frees
    *  it, and a RESP_ERR in its place goes to `onErr` rather than to another
-   *  command. Resolves once the write completes, with a function that frees
-   *  the slot early: for a caller that learns some other way that neither
-   *  answer is coming (a no-op once the slot is settled). */
-  writeExpectingReply(frame: Buffer, replyCode: number, onErr?: (ack: AckResult) => void): Promise<() => void>;
+   *  command. Resolves once the write completes. `onSlot`, if given, receives
+   *  a function that frees the slot early, before the frame is written (so
+   *  before any reply): for a caller that learns some other way that neither
+   *  answer is coming. Freeing a slot already settled is a no-op. */
+  writeExpectingReply(
+    frame: Buffer,
+    replyCode: number,
+    onErr?: (ack: AckResult) => void,
+    onSlot?: (release: () => void) => void,
+  ): Promise<void>;
   /** Send a frame and await its reply. With `expect`, resolves the next inbound
    *  frame whose code === expect (a typed GET reply). Without `expect`, awaits
    *  the next RESP_OK/RESP_ERR and rejects with ProtocolError on RESP_ERR,

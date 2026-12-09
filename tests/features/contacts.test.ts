@@ -1395,7 +1395,6 @@ describe('contacts sync: one walk at a time (#107, #108)', () => {
     ctx.writeExpectingReply = async (frame, _code, onErr) => {
       writes.push(frame);
       if (onErr) onErrs.push(onErr);
-      return () => {};
     };
     const refused: number[] = [];
 
@@ -1512,10 +1511,95 @@ describe('contacts sync: one walk at a time (#107, #108)', () => {
     // Walk B loses its START and delivers a different record, then END.
     deliver(transport, contactFrame('bb'.repeat(32), 'Bob', 0xff, 4));
     deliver(transport, endOfContacts(4));
+    // Bob could be A's delayed tail, so the END waits out the grace.
+    await vi.advanceTimersByTimeAsync(1_100);
     await b;
 
     expect(removed).toEqual([]);
     expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
+  it('a lost START’s slot is freed even when replies beat the write’s completion', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const send = transport.send.bind(transport);
+    let finishWrite!: () => void;
+    let held = false;
+    transport.send = async (bytes) => {
+      await send(bytes);
+      if (!held && bytes[0] === GET_CONTACTS) {
+        held = true;
+        await new Promise<void>((r) => {
+          finishWrite = r;
+        });
+      }
+    };
+
+    // Walk A (a background re-sync): its write has not completed when its
+    // record and END arrive with the START lost.
+    deliver(transport, refusedAdvert('ee'.repeat(32)));
+    await vi.advanceTimersByTimeAsync(1_600);
+    const b = session.getContacts(); // walk B, queued
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 3));
+    deliver(transport, endOfContacts(3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentGets(transport)).toBe(2);
+    driveSync(transport, 1, 3); // B runs normally
+    finishWrite();
+    await b;
+
+    let found: unknown = 'pending';
+    void session.getContactByKey('bb'.repeat(32)).then((r) => {
+      found = r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, radioErr(2)); // NOT_FOUND
+    await vi.advanceTimersByTimeAsync(0);
+    expect(found).toBeNull();
+  });
+
+  it('a given-up walk’s delayed tail cannot end the next walk early', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    deliver(transport, refusedAdvert('ee'.repeat(32)));
+    await vi.advanceTimersByTimeAsync(1_600);
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 3));
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(10_500); // A given up; B sent
+    expect(sentGets(transport)).toBe(2);
+
+    // A's last record and END, delayed, then B's START.
+    deliver(transport, contactFrame('ee'.repeat(32), 'Rita', 0xff, 3));
+    deliver(transport, endOfContacts(3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toBeUndefined();
+    driveSync(transport, 2, 9);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result?.map((c) => c.name).sort()).toEqual(['Contact0', 'Contact1']);
+  });
+
+  it('no contactsSynced when a listener aborts the reconcile', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    for (const k of ['cc', 'dd']) {
+      const pk = k.repeat(32);
+      session.state.upsertContact({ key: `c:${pk}`, publicKeyHex: pk, name: k, kind: 'chat' });
+    }
+    const synced: Models.ContactsSyncedSummary[] = [];
+    session.events.on('contactsSynced', (s) => synced.push(s));
+    session.events.on('contactRemoved', () => {
+      throw new Error('listener blew up');
+    });
+    const p = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(() => driveSync(transport, 1, 3)).toThrow('listener blew up');
+    await p;
+    expect(synced).toEqual([]);
   });
 
   it('a held END does not outlive a walk whose write then fails', async () => {

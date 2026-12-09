@@ -330,7 +330,7 @@ export class MeshCoreSession {
     this.ctx = {
       writeFrame: (frame) => this.writeFrame(frame),
       writeAckSink: (frame, onAck) => this.writeAckSink(frame, onAck),
-      writeExpectingReply: (frame, replyCode, onErr) => this.writeExpectingReply(frame, replyCode, onErr),
+      writeExpectingReply: (frame, replyCode, onErr, onSlot) => this.writeExpectingReply(frame, replyCode, onErr, onSlot),
       request: (frame, reqOpts) => this.request(frame, reqOpts),
       requestOrNull: (frame, expect, timeoutMs) => this.requestOrNull(frame, expect, timeoutMs),
       requestOrError: (frame, expect, reqOpts) => this.requestOrError(frame, expect, reqOpts),
@@ -1149,10 +1149,12 @@ export class MeshCoreSession {
     frame: Buffer,
     replyCode: number,
     onErr?: (ack: AckResult) => void,
-  ): Promise<() => void> {
+    onSlot?: (release: () => void) => void,
+  ): Promise<void> {
     const { promise, entry } = this.awaitAck(REQUEST_TIMEOUT_MS);
     entry.errOnly = true;
     entry.answeredBy = replyCode;
+    onSlot?.(() => this.popPendingAck(entry));
     void promise.then((ack) => {
       if (!ack.ok && !ack.timedOut) onErr?.(ack);
     });
@@ -1162,7 +1164,6 @@ export class MeshCoreSession {
       this.popPendingAck(entry);
       throw err;
     }
-    return () => this.popPendingAck(entry);
   }
 
   /** See FeatureContext.writeAckSink. */
