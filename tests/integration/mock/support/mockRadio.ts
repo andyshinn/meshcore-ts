@@ -83,6 +83,9 @@ export interface ConnectOptions extends Partial<Omit<MeshCoreSessionOptions, 'tr
    * - `'done'`: as soon as `getSyncProgress().phase` is `'done'`.
    */
   until?: 'idle' | 'done';
+  /** Runs on the new session before `start()`, e.g. to seed state the way an
+   *  app restores it at startup. */
+  beforeStart?: (session: MeshCoreSession) => void;
   /** Fake time to give up after, in ms. Default 30 000. */
   timeoutMs?: number;
 }
@@ -111,7 +114,7 @@ export async function connect(
   ctx: { radio: MockRadio; transport: Ports.Transport },
   opts: ConnectOptions = {},
 ): Promise<Connected> {
-  const { until = 'idle', timeoutMs = 30_000, ...sessionOpts } = opts;
+  const { until = 'idle', timeoutMs = 30_000, beforeStart, ...sessionOpts } = opts;
   const { radio, transport } = ctx;
   const logs: LogLine[] = [];
   const logAt =
@@ -127,6 +130,7 @@ export async function connect(
   };
   const session = new MeshCoreSession({ ...sessionOpts, transport, logger });
   const events = recordEvents(session);
+  beforeStart?.(session);
   session.start();
   onTestFinished(() => session.stop());
 

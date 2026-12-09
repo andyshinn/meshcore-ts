@@ -22,16 +22,24 @@ const MAX_FRAME_SIZE = 176;
 // [0x03][flags][chan_idx][ts 4B] ahead of the text.
 const SEND_CHANNEL_TEXT_HEADER = 7;
 
-/** The id an inbound channel message is stored under. `text` is the full
- *  channel text as it arrived, **including** the `"<sender>: "` prefix the
- *  firmware prepends (`BaseChatMesh::sendGroupMessage`), so two senders posting
- *  the same words on one channel in the same second get different ids. For a
- *  stored {@link Message}, that text is `` `${sender}: ${message.body}` `` when
- *  `fromPublicKeyHex` is `name:<sender>`, and `message.body` otherwise.
- *  `timestampUnix` is the sender's timestamp in seconds (`message.ts / 1000`). */
+/** The id an inbound channel message is stored under:
+ *  `chmsg2-<channelKey>-<senderTs>-<hash>`. `text` is the full channel text as
+ *  it arrived, **including** the `"<sender name>: "` prefix the firmware
+ *  prepends (`BaseChatMesh::sendGroupMessage`), so two senders posting the
+ *  same words on one channel in the same second get different ids. The
+ *  firmware reports no sender key for a channel message, so two nodes with
+ *  the same display name can still share one. For a stored {@link Message},
+ *  that text is `` `${sender}: ${message.body}` `` when `fromPublicKeyHex` is
+ *  `name:<sender>`, and `message.body` otherwise. `timestampUnix` is the
+ *  sender's timestamp in seconds (`message.ts / 1000`).
+ *
+ *  The `chmsg2-` prefix keeps these ids apart from the earlier `chmsg-` ids,
+ *  which hashed the text without the prefix: `Alice: Bob: hi` used to hash
+ *  `Bob: hi`, the same input as Bob's `hi` now, so an unversioned id would let
+ *  an old id stand for a different message. */
 export function channelMessageId(channelKey: string, timestampUnix: number, text: string): string {
   const textHash = createHash('sha1').update(text).digest('hex').slice(0, 12);
-  return `chmsg-${channelKey}-${timestampUnix}-${textHash}`;
+  return `chmsg2-${channelKey}-${timestampUnix}-${textHash}`;
 }
 
 /** UTF-8 bytes of `text` the radio can carry on a channel when the sender's

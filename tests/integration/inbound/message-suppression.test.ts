@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { channelMessageId } from '../../../src/features/channelMessages';
 import type { Message } from '../../../src/model/types.js';
@@ -273,5 +274,75 @@ describe('placeholder reconciliation respects removals made by listeners', () =>
 
     expect(upserted.map((m) => m.id)).toEqual([a.id]);
     expect(session.state.getMessage(b.id)).toBeUndefined();
+  });
+});
+
+describe('channel-message id versioning', () => {
+  // The pre-chmsg2 id: the hash covered the text after the sender prefix.
+  const legacyId = (key: string, ts: number, cleanBody: string) =>
+    `chmsg-${key}-${ts}-${createHash('sha1').update(cleanBody).digest('hex').slice(0, 12)}`;
+
+  it("an old tombstone for 'Alice: Bob: hi' doesn't suppress Bob's 'hi'", () => {
+    const { session, transport, upserted } = setup();
+    // Old scheme: Alice's message hashed 'Bob: hi' — the new input for Bob's 'hi'.
+    session.state.suppressMessageIds(legacyId('ch:General', 1_700_000_000, 'Bob: hi'));
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Bob: hi'));
+    expect(upserted.map((m) => [m.fromPublicKeyHex, m.body])).toEqual([['name:Bob', 'hi']]);
+    expect(upserted[0].id.startsWith('chmsg2-')).toBe(true);
+  });
+
+  it('suppressMessageIds / unsuppressMessageIds take a single id string as one id', () => {
+    const { session } = setup();
+    session.state.suppressMessageIds('chmsg2-x');
+    expect(session.state.suppressedMessageIds()).toEqual(['chmsg2-x']);
+    session.state.unsuppressMessageIds('chmsg2-x');
+    expect(session.state.suppressedMessageIds()).toEqual([]);
+  });
+});
+
+describe('late RX-log copies across channels that share a channel hash', () => {
+  it("a suppressed delivery on one channel doesn't take another channel's late copy", () => {
+    const secretA = '00112233445566778899aabbccddeeff';
+    const hash = channelHashFor(secretA);
+    let secretB = '';
+    for (let i = 1; ; i += 1) {
+      const candidate = i.toString(16).padStart(32, '0');
+      if (candidate !== secretA && channelHashFor(candidate) === hash) {
+        secretB = candidate;
+        break;
+      }
+    }
+    const chA = { key: 'ch:A', name: 'A', kind: 'public' as const, idx: 1, secretHex: secretA };
+    const chB = { key: 'ch:B', name: 'B', kind: 'public' as const, idx: 2, secretHex: secretB };
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    session.state.setChannels([chA, chB]);
+    session.rt.channels.channelByIdx.set(1, chA);
+    session.rt.channels.channelByIdx.set(2, chB);
+    const upserted: Message[] = [];
+    session.events.on('messageUpserted', (m: Message) => upserted.push(m));
+
+    const ts = 1_768_616_500;
+    const body = 'Alice: same words';
+    const flood = (idx: number) => {
+      const f = channelMsgV3(idx, ts, body);
+      f[5] = 1; // flood, 1 hop
+      return f;
+    };
+    // Neither delivery has an RX-log copy yet, so both await the fallback.
+    deliver(transport, flood(2));
+    const bId = upserted[0].id;
+    session.state.suppressMessageIds(channelMessageId('ch:A', ts, body));
+    deliver(transport, flood(1));
+    expect(upserted).toHaveLength(1);
+
+    const cipher = encryptGrpTxt(secretB, { timestampUnix: ts, body });
+    const header = (0x05 << 2) | 0x01; // GRP_TXT, FLOOD
+    const mesh = Buffer.concat([Buffer.from([header, 2, 0xb1, 0xb2, hash]), Buffer.from(cipher, 'hex')]);
+    deliver(transport, Buffer.concat([Buffer.from([0x88, 20, -60 & 0xff]), mesh]));
+
+    expect(upserted).toHaveLength(2);
+    expect(upserted[1].id).toBe(bId);
+    expect(session.state.getMessage(bId)?.meta?.paths).toHaveLength(1);
   });
 });
