@@ -527,6 +527,15 @@ export class MeshCoreSession {
     return () => gen === this.connectionGen && this.isCommandable();
   }
 
+  /** Refuse a command up front, before it touches any shared state (a path
+   *  shim, a reply tag, a FIFO slot), on a session that is not started. The
+   *  write itself would be refused too, but only after the command had set
+   *  that state up, and its cleanup could then land after a following
+   *  start() and undo a newer command's. */
+  private assertStarted(): void {
+    if (!this.started) throw new Error(SESSION_NOT_STARTED);
+  }
+
   /** The one path every command frame takes to the radio. Refuses while the
    *  session is not started, so a command issued from an event a stop()
    *  teardown emits (or any time after stop()) never reaches the transport,
@@ -1609,12 +1618,16 @@ export class MeshCoreSession {
     messageId: string,
     opts: { attempt?: number } = {},
   ): Promise<{ ok: boolean; error?: string }> {
+    // Refused before the send takes a FIFO slot: from a `messageState`
+    // listener during stop() it would otherwise be drained, failed and resent.
+    if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
     return directMessages.sendDmText(this.ctx, contactKey, text, messageId, opts);
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
    *  behavior. Text sendDmText would refuse is refused up front. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
+    if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
     return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
   }
 
@@ -2716,6 +2729,7 @@ export class MeshCoreSession {
   /** Fetch a repeater's owner info via the PUBLIC anon OWNER request (works
    *  without a login). Returns null if the response can't be parsed. */
   async repeaterRequestOwnerInfo(contactKey: string): Promise<OwnerInfo | null> {
+    this.assertStarted();
     return repeaterAdmin.repeaterRequestOwnerInfo(this.ctx, contactKey);
   }
 
@@ -2723,16 +2737,19 @@ export class MeshCoreSession {
    *  Protocol.ANON_REQ_TYPE (REGIONS=1, OWNER=2, BASIC/CLOCK=3). Resolves the
    *  tagged response body. Prefer the typed wrappers below where they exist. */
   async sendAnonReq(contactKey: string, anonType: number): Promise<Buffer> {
+    this.assertStarted();
     return repeaterAdmin.sendAnonReq(this.ctx, contactKey, anonType);
   }
 
   /** Public anon REGIONS request — the repeater's region-name listing. */
   async repeaterRequestRegions(contactKey: string): Promise<string> {
+    this.assertStarted();
     return repeaterAdmin.requestRegions(this.ctx, contactKey);
   }
 
   /** Public anon CLOCK request — the repeater's RTC clock (unix seconds). */
   async repeaterRequestClock(contactKey: string): Promise<number> {
+    this.assertStarted();
     return repeaterAdmin.requestClock(this.ctx, contactKey);
   }
 
@@ -2771,11 +2788,13 @@ export class MeshCoreSession {
    *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command with a control character other
    *  than tab, LF or CR rejects up front: firmware ≥ v1.19 drops it unanswered. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
+    this.assertStarted();
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);
   }
 
   /** CMD_SEND_TRACE_PATH — diagnostic trace along a known path. */
   async repeaterTracePath(opts: { tag: number; authCode: number; flags?: number; pathHex: string }): Promise<TraceData> {
+    this.assertStarted();
     return repeaterAdmin.repeaterTracePath(this.ctx, opts);
   }
 

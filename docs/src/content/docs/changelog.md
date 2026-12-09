@@ -319,6 +319,11 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   after a following `start()`. A `start()` from a teardown listener is
   ignored with a warning, and a nested `stop()` returns at once. A refused
   `repeaterGetLocalStats` no longer leaves an unhandled rejection behind.
+  DM sends, anonymous requests (`repeaterRequestOwnerInfo`, ...), CLI
+  commands and traces are refused before they set anything up, so a refused
+  one can't reset a contact's path or fail a newer send or trace reusing its
+  id or tag after a following `start()`; and a `messageState` listener that
+  resends every failed DM can no longer keep `stop()` from returning.
   ([#99](https://github.com/andyshinn/meshcore-ts/issues/99))
 
 ### For consumers

@@ -77,7 +77,20 @@ export class AdminSessionStore {
     pubKeyPrefixHex: string,
     timeoutMs = DEFAULT_TIMEOUT_MS,
   ): { promise: Promise<T>; reject: (err: Error) => boolean } {
-    const key = `login:${pubKeyPrefixHex.toLowerCase()}`;
+    return this.awaitKeyHandle<T>(`login:${pubKeyPrefixHex.toLowerCase()}`, timeoutMs);
+  }
+
+  /** Like awaitTrace, plus a `reject` bound to THIS awaiter (see
+   *  awaitLoginHandle): a refused trace's late cleanup can't fail a newer
+   *  trace that reuses its tag. */
+  awaitTraceHandle<T>(
+    tagHex: string,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  ): { promise: Promise<T>; reject: (err: Error) => boolean } {
+    return this.awaitKeyHandle<T>(`trace:${tagHex.toLowerCase()}`, timeoutMs);
+  }
+
+  private awaitKeyHandle<T>(key: string, timeoutMs: number): { promise: Promise<T>; reject: (err: Error) => boolean } {
     const promise = this.awaitKey<T>(key, timeoutMs);
     const mine = this.pending.get(key);
     return {

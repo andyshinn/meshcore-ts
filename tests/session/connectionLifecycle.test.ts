@@ -392,6 +392,113 @@ describe('stop() tears the connection down', () => {
     expect(transport.sent.length).toBe(sentBefore);
   });
 
+  // Review follow-ups to #99: a command refused from a teardown listener must
+  // not leave state behind that a following start() trips over.
+  describe('commands from a teardown listener leave nothing behind for a restart', () => {
+    const PK = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
+    const K = `c:${PK}`;
+    const CMD_RESET_PATH = 0x0d;
+    const CMD_SEND_TRACE_PATH = 0x24;
+
+    async function connected(): Promise<{ session: MeshCoreSession; transport: Transports.Loopback }> {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      transport.setState('connected');
+      await Promise.resolve();
+      session.state.upsertContact({ key: K, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+      return { session, transport };
+    }
+
+    it('does not loop a DM resent from every failed messageState', async () => {
+      const { session } = await connected();
+      expect((await session.sendDmText(K, 'hi', 'm1')).ok).toBe(true);
+      let failures = 0;
+      session.events.on('messageState', (id, state) => {
+        if (state !== 'failed' || failures >= 20) return;
+        failures += 1;
+        void session.sendDmText(K, 'hi', id);
+      });
+
+      session.stop();
+
+      expect(failures).toBe(1);
+    });
+
+    it('does not reset a flood contact path after a restart', async () => {
+      const { session, transport } = await connected();
+      const fromListener: Promise<unknown>[] = [];
+      let fired = false;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        fromListener.push(session.repeaterRequestOwnerInfo(K).catch((e: unknown) => e));
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      transport.sent.length = 0;
+
+      expect(await Promise.all(fromListener)).toEqual([expect.objectContaining({ message: 'session not started' })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(opcodes(transport)).not.toContain(CMD_RESET_PATH);
+    });
+
+    it('does not fail a newer trace that reuses the tag after a restart', async () => {
+      const { session, transport } = await connected();
+      const opts = { tag: 7, authCode: 2, pathHex: 'aa' };
+      let fired = false;
+      let refused: Promise<unknown> | undefined;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        refused = session.repeaterTracePath(opts).catch((e: unknown) => e);
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      let settled = false;
+      const newer = session.repeaterTracePath(opts);
+      newer.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+
+      expect(await refused).toBeInstanceOf(Error);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(opcodes(transport)).toContain(CMD_SEND_TRACE_PATH);
+      expect(settled).toBe(false);
+    });
+
+    it('does not drop the reply slot of a newer DM that reuses the id after a restart', async () => {
+      const { session, transport } = await connected();
+      let fired = false;
+      let refused: Promise<{ ok: boolean; error?: string }> | undefined;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        refused = session.sendDmText(K, 'hi', 'm1');
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      const states: string[] = [];
+      session.events.on('messageState', (id, state) => {
+        if (id === 'm1') states.push(state);
+      });
+      expect((await session.sendDmText(K, 'hi', 'm1')).ok).toBe(true);
+
+      expect(await refused).toEqual({ ok: false, error: 'session not started' });
+      await new Promise((r) => setTimeout(r, 0));
+      // The newer send still holds its slot, so RESP_SENT (0x06) settles it.
+      transport.receiveHex(`06${'00'.repeat(9)}`);
+      expect(states).toContain('sent');
+    });
+  });
+
   it('does not tear down a session that was never connected', () => {
     const transport = new Transports.Loopback();
     const session = new MeshCoreSession({ transport });
