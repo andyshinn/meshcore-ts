@@ -1203,10 +1203,15 @@ function lookupContactByKey(ctx: FeatureContext, frame: Buffer, publicKeyHex: st
   // left the queue, and start its timeout then.
   const ahead = ctx.rt.contactsIter.pendingContactByKey.find((e) => e.publicKeyHex === publicKeyHex);
   if (ahead) {
-    return new Promise<boolean>((proceed) => {
+    return new Promise<ContactRecord | null>((resolve, reject) => {
       ahead.onLeave ??= [];
-      ahead.onLeave.push(proceed);
-    }).then((proceed) => (proceed ? lookupContactByKey(ctx, frame, publicKeyHex) : null));
+      // Queue the lookup in the same turn the earlier entry leaves, not in a
+      // later microtask, so a stop() or reconnect in that turn finds it.
+      ahead.onLeave.push((proceed) => {
+        if (!proceed) resolve(null);
+        else lookupContactByKey(ctx, frame, publicKeyHex).then(resolve, reject);
+      });
+    });
   }
   return new Promise<ContactRecord | null>((resolve, reject) => {
     const entry: PendingContactByKey = {

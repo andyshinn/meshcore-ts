@@ -396,6 +396,20 @@ describe('getContactByKey tombstones', () => {
     await expect(retry).resolves.toBeNull();
   });
 
+  it('does not write a released same-key lookup after stop() in the same turn', async () => {
+    const a = session.getContactByKey(PK_A);
+    const b = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // A's answer releases B
+    const written = transport.sent.length;
+    session.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.length).toBe(written);
+    expect((await a)?.publicKeyHex).toBe(PK_A);
+    await expect(b).resolves.toBeNull();
+  });
+
   it('resolves a held same-key lookup as a miss on disconnect, without writing it', async () => {
     await timedOutLookup(PK_A);
 
