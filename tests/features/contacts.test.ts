@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  contactsFeature,
   decodeAdvert,
   decodeContact,
   decodeContactDeleted,
@@ -11,6 +12,7 @@ import {
   encodeGetContacts,
   encodeRemoveContact,
   encodeResetPath,
+  requestContacts,
   shouldAutoAdd,
 } from '../../src/features/contacts';
 import type { Models, Transports } from '../../src/index';
@@ -507,7 +509,8 @@ function driveSync(transport: Transports.Loopback, n: number, lastmod = 0): void
   deliver(transport, start);
   for (let i = 0; i < n; i += 1) {
     const pubkey = i.toString(16).padStart(2, '0').repeat(32);
-    deliver(transport, contactFrame(pubkey, `Contact${i}`));
+    // Firmware's END carries the max lastmod the walk streamed.
+    deliver(transport, contactFrame(pubkey, `Contact${i}`, 0xff, lastmod));
   }
   const eoc = Buffer.alloc(5);
   eoc[0] = 0x04; // RESP_END_OF_CONTACTS
@@ -796,7 +799,7 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     start[0] = 0x02;
     start.writeUInt32LE(1, 1);
     deliver(transport, start);
-    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 7));
     await vi.advanceTimersByTimeAsync(11_000); // watchdog flushes the window
     expect(t.synced).toEqual([]);
 
@@ -867,7 +870,7 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     start[0] = 0x02;
     start.writeUInt32LE(2, 1);
     deliver(transport, start);
-    deliver(transport, contactFrame('00'.repeat(32), 'Contact0'));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0', 0xff, 100));
     deliver(transport, endOfContacts(100)); // stale
 
     expect(t.removed).toEqual([]);
@@ -875,7 +878,7 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
 
     // The rest of walk 2 shows the END was stale; walk 2's real END then
     // completes it normally.
-    deliver(transport, contactFrame('01'.repeat(32), 'Contact1'));
+    deliver(transport, contactFrame('01'.repeat(32), 'Contact1', 0xff, 200));
     deliver(transport, endOfContacts(200));
     expect(t.removed).toEqual([]);
     expect(t.synced).toEqual([
@@ -963,7 +966,7 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     session.state.upsertContact({ key: `c:${newcomer}`, publicKeyHex: newcomer, name: 'Newcomer', kind: 'chat' });
 
     deliver(transport, contactsStart(1));
-    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 7));
     const lookup = session.getContactByKey(newcomer);
     await Promise.resolve();
     deliver(transport, contactFrame(newcomer, 'Newcomer'));
@@ -988,13 +991,13 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
     await vi.advanceTimersByTimeAsync(0);
     // Walk 2 gains a contact; walk 1's END is replayed after its first record.
     deliver(transport, contactsStart(3));
-    deliver(transport, contactFrame('00'.repeat(32), 'Contact0'));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0', 0xff, 100));
     deliver(transport, endOfContacts(100)); // stale
     await vi.advanceTimersByTimeAsync(50);
     expect(result).toBeUndefined();
 
     deliver(transport, contactFrame('01'.repeat(32), 'Contact1'));
-    deliver(transport, contactFrame('02'.repeat(32), 'Contact2'));
+    deliver(transport, contactFrame('02'.repeat(32), 'Contact2', 0xff, 200));
     deliver(transport, endOfContacts(200));
     await vi.advanceTimersByTimeAsync(0);
 
@@ -1077,6 +1080,78 @@ describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => 
 
     expect(session.getSyncProgress().contacts).toEqual(progress);
     expect(t.contacts).toBe(snapshots);
+    expect(t.synced).toEqual([]);
+  });
+
+  it('a replayed lookup reply cannot stand in for a lost record either', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const bob = 'bb'.repeat(32);
+    session.state.upsertContact({ key: `c:${bob}`, publicKeyHex: bob, name: 'Bob', kind: 'chat' });
+    const t = track(session);
+
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 7)); // Bob's frame is lost
+    const carol = 'dd'.repeat(32);
+    const lookup = session.getContactByKey(carol);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(carol, 'Carol', 0xff, 9));
+    await lookup;
+    deliver(transport, contactFrame(carol, 'Carol', 0xff, 9)); // the lookup reply, replayed
+    deliver(transport, endOfContacts(7));
+    await vi.advanceTimersByTimeAsync(2_000); // past the grace
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.state.getContact(`c:${bob}`)).not.toBeNull();
+  });
+
+  it('a replayed END whose cursor is above this walk’s is held for the real one', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0', 0xff, 100));
+    deliver(transport, endOfContacts(400)); // an earlier walk's, whose newest contact is gone
+    expect(t.synced).toEqual([]);
+    deliver(transport, endOfContacts(100)); // this walk's own
+
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 100 }]);
+  });
+
+  it('a whole walk whose only END carries another cursor completes after the grace with its own', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const stale = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${stale}`, publicKeyHex: stale, name: 'Stale', kind: 'chat' });
+    const t = track(session);
+
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('00'.repeat(32), 'Contact0', 0xff, 100));
+    deliver(transport, endOfContacts(400)); // stale; this walk's own END is lost
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 100 }]);
+    expect(t.removed).toEqual([`c:${stale}`]); // every declared record arrived
+  });
+
+  it('a replayed record after a genuinely short END does not hold the walk open', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const t = track(session);
+
+    let resolved = false;
+    void session.getContacts().then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 7)); // Bob's frame is lost
+    deliver(transport, endOfContacts(7));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 7)); // replayed
+    await vi.advanceTimersByTimeAsync(2_000); // well short of the 10s done wait
+
+    expect(resolved).toBe(true);
     expect(t.synced).toEqual([]);
   });
 
@@ -1167,5 +1242,29 @@ describe('shouldAutoAdd', () => {
 
     state.setAutoAddConfig(config({ manualAddContacts: 0x01, chat: false }));
     expect(shouldAutoAdd(ctx, 0x7f)).toBe(false);
+  });
+});
+
+describe('contacts sync: GET_CONTACTS requests owed a START', () => {
+  it('finishing one walk keeps a later request’s lost START covered', async () => {
+    const { ctx, events } = makeFeatureCtx();
+    const phases: string[] = [];
+    ctx.contactsSync = (sig) => phases.push(sig.phase);
+    const synced: unknown[] = [];
+    events.on('contactsSynced', (summary) => synced.push(summary));
+
+    await requestContacts(ctx); // walk 1 (e.g. a background resync)
+    await requestContacts(ctx); // walk 2, written before walk 1's START arrived
+    contactsFeature.handle(0x02, contactsStart(0), ctx);
+    contactsFeature.handle(0x04, endOfContacts(0), ctx); // walk 1 ends
+    // Walk 2's START is lost; its END must still end it.
+    contactsFeature.handle(0x04, endOfContacts(0), ctx);
+
+    expect(phases).toEqual(['start', 'done', 'done']);
+    expect(synced).toHaveLength(1);
+
+    // Both owed STARTs are settled: a further END is an orphan.
+    contactsFeature.handle(0x04, endOfContacts(0), ctx);
+    expect(phases).toHaveLength(3);
   });
 });

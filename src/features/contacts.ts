@@ -270,14 +270,16 @@ const GET_CONTACT_BY_KEY_TIMEOUT_MS = 5_000;
  *  CONTACTS_DONE_WAIT_MS so the watchdog never pre-empts a healthy sync. */
 const CONTACTS_BULK_IDLE_MS = 10_000;
 
-/** How long a RESP_END_OF_CONTACTS that arrives before the walk's declared
- *  count is held before it ends the walk. START/END carry no iteration id, so
- *  a short END is either this walk's own (a RESP_CONTACT was lost) or a stale
- *  END from an earlier walk with this walk's records still to come. A stream
- *  record arriving within the grace proves the latter and discards it; only
- *  silence lets it end the walk, unpruned. The radio streams the next record
- *  as soon as its write queue drains, so this is far longer than any real gap
- *  between frames and far shorter than the 10 s done wait. */
+/** How long a RESP_END_OF_CONTACTS that can't be shown to be the open walk's
+ *  own is held before it ends the walk. START/END carry no iteration id, so an
+ *  END that arrives short of the declared count, or whose most_recent_lastmod
+ *  isn't the max this walk streamed, is either this walk's own (a RESP_CONTACT
+ *  was lost) or a stale END from an earlier walk with this walk's records or
+ *  END still to come. A new stream record within the grace proves it stale and
+ *  discards it, and a later END replaces it; only silence lets it end the walk
+ *  (unpruned when short). The radio streams the next record as soon as its
+ *  write queue drains, so this is far longer than any real gap between frames
+ *  and far shorter than the 10 s done wait. */
 const CONTACTS_SHORT_END_GRACE_MS = 1_000;
 
 export interface PendingContactByKey {
@@ -342,17 +344,24 @@ export interface ContactsIterRuntime {
    *  not one of the records the walk's START count declared, and so cannot
    *  stand in for a stream frame that was lost. */
   streamKeys: Set<string>;
-  /** Highest `lastmod` among the records the open walk streamed. Firmware's
-   *  END carries exactly this (`_most_recent_lastmod`), so the cursor reported
-   *  in `contactsSynced` is never lower than it, even when the END that closed
-   *  the walk was a stale one from an earlier walk. */
+  /** Keys a getContactByKey reply answered during the open walk before the
+   *  stream delivered them. A later RESP_CONTACT for such a key is either the
+   *  walk reaching it or a replay of the lookup reply, and the two are
+   *  byte-identical, so it is ingested and spared from pruning but never
+   *  counted in `streamKeys`. A walk that needed it to reach its declared
+   *  count is reported incomplete rather than risk pruning a lost record. */
+  lookupKeys: Set<string>;
+  /** Highest `lastmod` among the records the open walk counted in
+   *  `streamKeys`. Firmware's END carries exactly this
+   *  (`_most_recent_lastmod`), which is how an END from an earlier walk is
+   *  told apart from this walk's own. */
   streamMaxLastmod: number;
-  /** CMD_GET_CONTACTS writes whose RESP_CONTACTS_START has not arrived (or
-   *  been refused). While non-zero, an END with no open walk is the end of a
-   *  walk whose START was lost, not an orphan. Cleared by START, END and a
-   *  disconnect. */
+  /** CMD_GET_CONTACTS writes still owed a RESP_CONTACTS_START. The radio
+   *  answers in order, so each START, RESP_ERR, or END standing in for a lost
+   *  START settles one. While non-zero, an END with no open walk is the end of
+   *  a walk whose START was lost, not an orphan. Zeroed by a disconnect. */
   startsPending: number;
-  /** A short END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
+  /** An END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
   shortEndTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -371,6 +380,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     pendingDiscovered: false,
     bulkWatchdog: null,
     streamKeys: new Set(),
+    lookupKeys: new Set(),
     streamMaxLastmod: 0,
     startsPending: 0,
     shortEndTimer: null,
@@ -786,6 +796,7 @@ function resetWalkRecords(ctx: FeatureContext): void {
   const it = ctx.rt.contactsIter;
   it.syncSeen = [];
   it.streamKeys = new Set();
+  it.lookupKeys = new Set();
   it.streamMaxLastmod = 0;
 }
 
@@ -926,13 +937,13 @@ function finishContactsIter(ctx: FeatureContext, endLastmod: number | null, comp
   clearShortEnd(ctx);
   it.iterOpen = false;
   it.iterDeclared = null;
-  it.startsPending = 0;
-  // An END from an earlier walk can close a whole one (every declared record
-  // arrived before it), so its value may be that walk's cursor. Firmware's own
-  // END for this walk is the max lastmod streamed, so never report less: a
-  // cursor higher than every stored lastmod skips nothing. A truncated END
-  // (null) still reports no cursor.
-  const mostRecent = endLastmod === null ? null : Math.max(endLastmod, it.streamMaxLastmod);
+  // Firmware's own END for this walk carries the max lastmod streamed, so the
+  // END that reaches here either matches it or was held through the grace
+  // without a matching one arriving. Then report the lower of the two: a
+  // cursor above what this walk streamed could skip a contact stored with an
+  // older lastmod (CMD_ADD_UPDATE_CONTACT takes it from the app), while a
+  // lower one only re-reads a few. A truncated END (null) reports no cursor.
+  const mostRecent = endLastmod === null ? null : Math.min(endLastmod, it.streamMaxLastmod);
   ctx.log.debug(`contacts iterator done: ${it.iterCount}/${it.iterTotal} most_recent_lastmod=${mostRecent}`);
   if (complete) {
     const seen = it.syncSeen;
@@ -971,7 +982,7 @@ export const contactsFeature: Feature = {
       const total = decodeContactsStart(frame);
       // Any START begins a new walk on the radio, decodable or not.
       ctx.rt.contactsIter.iterCount = 0;
-      ctx.rt.contactsIter.startsPending = 0;
+      if (ctx.rt.contactsIter.startsPending > 0) ctx.rt.contactsIter.startsPending -= 1;
       clearShortEnd(ctx);
       resetWalkRecords(ctx);
       if (total !== null) {
@@ -999,19 +1010,26 @@ export const contactsFeature: Feature = {
         // slot). The radio answering for the key is itself proof it is stored,
         // so recording it here can never wrongly spare a stale row. It does not
         // count toward the walk's completeness, though: see `streamKeys`.
-        if (ctx.rt.contactsIter.bulk) ctx.rt.contactsIter.syncSeen.push(record.publicKeyHex);
+        const it = ctx.rt.contactsIter;
+        if (it.bulk) it.syncSeen.push(record.publicKeyHex);
+        if (it.iterOpen && !it.streamKeys.has(record.publicKeyHex)) it.lookupKeys.add(record.publicKeyHex);
         return;
       }
       if (record) {
         const it = ctx.rt.contactsIter;
-        it.syncSeen.push(record.publicKeyHex);
-        it.streamKeys.add(record.publicKeyHex);
-        if (record.lastmod > it.streamMaxLastmod) it.streamMaxLastmod = record.lastmod;
-        // The walk is still streaming, so a short END held before this record
-        // was a stale one from an earlier walk: this walk's own END is to come.
-        if (it.shortEndTimer) {
-          ctx.log.warn('contacts walk continued after a short RESP_END_OF_CONTACTS — treating that END as stale');
-          clearShortEnd(ctx);
+        const key = record.publicKeyHex;
+        it.syncSeen.push(key);
+        // Only a key new to this walk, and not one a lookup already answered,
+        // is evidence the stream itself moved on; see `lookupKeys`.
+        if (!it.streamKeys.has(key) && !it.lookupKeys.has(key)) {
+          it.streamKeys.add(key);
+          if (record.lastmod > it.streamMaxLastmod) it.streamMaxLastmod = record.lastmod;
+          // The walk is still streaming, so an END held before this record was
+          // a stale one from an earlier walk: this walk's own END is to come.
+          if (it.shortEndTimer) {
+            ctx.log.warn('contacts walk continued after a held RESP_END_OF_CONTACTS — treating that END as stale');
+            clearShortEnd(ctx);
+          }
         }
         ingestContact(ctx, record, 'sync');
         ctx.rt.contactsIter.iterCount += 1;
@@ -1046,29 +1064,47 @@ export const contactsFeature: Feature = {
         ctx.log.warn(`ignoring RESP_END_OF_CONTACTS with no open iteration (most_recent_lastmod=${mostRecent})`);
         return;
       }
-      // Only a walk that is provably whole may reconcile: a decoded START, and
-      // at least as many distinct streamed keys as it declared. Distinct keys,
-      // not frames: a duplicated RESP_CONTACT must not stand in for a dropped
-      // one. Streamed, not looked up: see `streamKeys`.
-      const declared = it.iterOpen ? it.iterDeclared : null;
-      if (declared !== null && it.streamKeys.size < declared) {
-        // Short of the declared count: a lost record, or a stale END landing
-        // mid-walk. Hold it briefly rather than end the walk under a waiter
-        // with records still to come; see CONTACTS_SHORT_END_GRACE_MS.
-        clearShortEnd(ctx);
-        it.shortEndTimer = setTimeout(() => {
-          it.shortEndTimer = null;
-          try {
-            finishContactsIter(ctx, mostRecent, false);
-          } catch (err) {
-            ctx.log.warn(`contacts walk close failed: ${(err as Error).message}`);
-          }
-        }, CONTACTS_SHORT_END_GRACE_MS);
+      // No walk open, but a request is owed its START: the START was lost and
+      // this END stands in for it. Ends the walk so waiters and the progress
+      // bar settle, but without a declared count it can never reconcile.
+      if (!it.iterOpen) {
+        it.startsPending -= 1;
+        finishContactsIter(ctx, mostRecent, false);
         return;
       }
-      // Ends the walk (even one whose START was lost), so waiters and the
-      // progress bar settle; reconciles only when it is provably whole.
-      finishContactsIter(ctx, mostRecent, declared !== null);
+      // A truncated START declared nothing, so nothing can prove the walk
+      // whole either: end it now, unpruned.
+      const declared = it.iterDeclared;
+      if (declared === null) {
+        finishContactsIter(ctx, mostRecent, false);
+        return;
+      }
+      // Only a walk that is provably whole may reconcile: at least as many
+      // distinct streamed keys as START declared. Distinct keys, not frames: a
+      // duplicated RESP_CONTACT must not stand in for a dropped one. Streamed,
+      // not looked up: see `streamKeys`.
+      const whole = it.streamKeys.size >= declared;
+      // Firmware's END for this walk carries the max lastmod it streamed; one
+      // that doesn't is (or may be) a stale END from an earlier walk.
+      const ownEnd = mostRecent === null || mostRecent === it.streamMaxLastmod;
+      if (whole && ownEnd) {
+        finishContactsIter(ctx, mostRecent, true);
+        return;
+      }
+      // Short of the declared count (a lost record, or a stale END landing
+      // mid-walk) or carrying another walk's cursor: hold it briefly rather
+      // than end the walk under a waiter with records, or its own END, still
+      // to come. A later END is judged afresh and replaces this one; see
+      // CONTACTS_SHORT_END_GRACE_MS.
+      clearShortEnd(ctx);
+      it.shortEndTimer = setTimeout(() => {
+        it.shortEndTimer = null;
+        try {
+          finishContactsIter(ctx, mostRecent, whole);
+        } catch (err) {
+          ctx.log.warn(`contacts walk close failed: ${(err as Error).message}`);
+        }
+      }, CONTACTS_SHORT_END_GRACE_MS);
       return;
     }
     if (code === PUSH.NEW_ADVERT) {

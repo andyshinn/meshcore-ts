@@ -213,14 +213,15 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **Contact sync survives more lost and stray frames.** A follow-up to #89
   ([#7](https://github.com/andyshinn/meshcore-ts/issues/7)), which stopped a
   duplicate `RESP_END_OF_CONTACTS` from wiping the contact store:
-  - a `getContactByKey` reply that lands mid-walk no longer counts toward the
-    walk's declared total, so it can't make a walk with a lost record look
-    complete and prune that contact;
-  - an END that arrives before the declared count is held for 1 s. If more
-    records follow, it was a stale END from an earlier walk: `getContacts()`
-    waits for the real END and returns the full list instead of a partial one;
-  - `contactsSynced` never reports a cursor below the newest `lastmod` the walk
-    delivered, even when a stale END from an earlier walk closed it;
+  - a `getContactByKey` reply that lands mid-walk, or a replay of one, no
+    longer counts toward the walk's declared total, so it can't make a walk
+    with a lost record look complete and prune that contact;
+  - an END that arrives before the declared count, or whose
+    `most_recent_lastmod` isn't the newest `lastmod` the walk delivered, is
+    held for 1 s. If more records or another END follow, it was a stale END
+    from an earlier walk: `getContacts()` waits for the real END and returns
+    the full list instead of a partial one, and `contactsSynced` reports this
+    walk's cursor rather than the earlier walk's;
   - a lost `RESP_CONTACTS_START` on a radio with no contacts no longer stalls
     `getContacts()` for 10 s;
   - an END arriving after a disconnect no longer moves the sync progress or
