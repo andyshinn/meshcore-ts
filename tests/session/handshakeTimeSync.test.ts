@@ -6,6 +6,8 @@ const CMD_GET_DEVICE_TIME = 0x05;
 const CMD_SET_DEVICE_TIME = 0x06;
 const CMD_GET_NEXT_MSG = 0x0a; // the handshake's last step, the inbox drain
 const CMD_GET_CHANNEL = 0x1f;
+const CMD_GET_CUSTOM_VARS = 0x28;
+const RESP_CUSTOM_VARS = 0x15;
 const RESP_CONTACTS_START = 0x02;
 const RESP_AUTOADD_CONFIG = 0x19;
 const RESP_END_OF_CONTACTS = 0x04;
@@ -27,7 +29,7 @@ async function connectThroughContacts(opts?: { syncTimeOnConnect?: boolean }) {
   await vi.advanceTimersByTimeAsync(100);
   deliver(transport, Buffer.from([RESP_CONTACTS_START, ...u32le(0)]));
   deliver(transport, Buffer.from([RESP_END_OF_CONTACTS, ...u32le(0)]));
-  // 40 channel slots × 50 ms write gap, plus the batt/storage write.
+  // 40 channel slots × 50 ms write gap, plus the batt/storage and custom-vars writes.
   await vi.advanceTimersByTimeAsync(40 * 50 + 500);
   // Answer every GET_CHANNEL as an empty slot, as the firmware does. Left
   // unanswered, each would time out into an ack-FIFO tombstone that takes a
@@ -35,6 +37,10 @@ async function connectThroughContacts(opts?: { syncTimeOnConnect?: boolean }) {
   for (const f of transport.sent) {
     if (f[0] === CMD_GET_CHANNEL) deliver(transport, Buffer.from([0x01, 0x02])); // RESP_ERR NOT_FOUND
   }
+  // The handshake reads the sensor settings before the clock step.
+  expect(opcodes(transport.sent)).toContain(CMD_GET_CUSTOM_VARS);
+  deliver(transport, Buffer.from([RESP_CUSTOM_VARS])); // no settings
+  await vi.advanceTimersByTimeAsync(100);
   return { session, transport };
 }
 

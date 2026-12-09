@@ -278,6 +278,24 @@ own telemetry (`requestSelfTelemetry`) and CLI (`runCli`).
 See the [API reference](../../api/readme/) for the complete, typed surface.
 
 
+## GPS availability
+
+`state.getDeviceCapabilities().gps` (and the `deviceCapabilities` event) says
+whether the radio can drive a GPS module, so a GPS toggle can be disabled up
+front instead of failing with a refusal:
+
+- `true`: the radio lists the `gps` setting. `setGpsConfig` can turn it on
+  and off.
+- `false`: it doesn't. The board has no GPS support, or no module was detected
+  at boot, and the radio refuses `setGpsConfig`.
+- `undefined`: not known yet, the firmware doesn't support
+  `CMD_GET_CUSTOM_VARS`, or no radio is connected. Treat it as "allow".
+
+The handshake reads the sensor settings once per connect, which also syncs
+`GpsConfig.enabled`; `requestCustomVars()` and `watchRadioSettings` polls
+update it too. The firmware detects a GPS module at boot only: one attached
+after boot reads as `false` until the radio reboots.
+
 ## Settings changed on the radio itself
 
 The firmware never pushes setting changes: pressing the GPS button on a

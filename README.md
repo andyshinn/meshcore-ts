@@ -126,6 +126,8 @@ class BleTransport implements Transport {
 
 All payloads are exported types (see `MeshCoreEventMap`).
 
+`deviceCapabilities.gps` says whether the radio can drive a GPS module (`true` / `false`), or `undefined` until the handshake's `CMD_GET_CUSTOM_VARS` read answers (or on firmware without that command); treat `undefined` as "allow". Firmware detects the module at boot only, so one attached later reads `false` until the radio reboots.
+
 ## What the session can do
 
 Messaging (`sendChannelText`, `sendDmText`, `sendDmTextWithRetry`), contacts & paths (`getContactByKey`, `setContactPath`, `resetContactPath`, `addContactToRadio`, `removeContactFromRadio`, `setContactFavourite`, `setContactTelemetryPerms`, `setPathHashMode`), channels (`setChannel`, `pickFreeSlot`, `deriveSecret`, …), radio/device settings (`setRadioParams`, `setAdvertName`, `setAdvertLatLon`, `setOtherParams`, `setAutoAddConfig`, `setGpsConfig`, `requestCustomVars`, `watchRadioSettings` (opt-in poll for settings changed on the radio itself), `setCustomVar`, `reboot`, …), time (`getDeviceTime`/`setDeviceTime`/`syncDeviceTime`), device admin & signing (`exportPrivateKey`, `importPrivateKey`, `setDevicePin`, `factoryReset`, `signData`), path diagnostics & raw frames (`sendPathDiscoveryReq`, `getAdvertPath`, `sendRawData`, …), and repeater administration (`repeaterLogin`, `repeaterSendCli` (with `expectReply` / `timeoutMs` / `signal` / `staleReplyGuardMs`), `repeaterRequestAcl`, `repeaterRequestNeighbours`, `repeaterRequestOwnerInfo`, `repeaterTracePath`, `repeaterGetLocalStats`, `sendStatusReq`, `sendTelemetryReq`, `sendBinaryRequest` (with `onSent` / `signal`)), and telemetry (`requestSelfTelemetry`, `Protocol.parseTelemetryLpp`).

@@ -115,8 +115,11 @@ export const deviceInfoFeature: Feature = {
     // still compile either out (ENABLE_PRIVATE_KEY_EXPORT / _IMPORT, on in
     // upstream's default build flags) and answer RESP_DISABLED; DEVICE_INFO
     // does not say, so identityKeyIO means "this firmware version knows the
-    // commands", not "this build allows them".
+    // commands", not "this build allows them". Merged into the existing
+    // capabilities so flags learned another way (`gps`) survive a later
+    // RESP_DEVICE_INFO.
     const caps = {
+      ...ctx.state.getDeviceCapabilities(),
       repeatMode: parsed.firmwareVerCode >= 9,
       identityKeyIO: parsed.firmwareVerCode >= 2,
     };

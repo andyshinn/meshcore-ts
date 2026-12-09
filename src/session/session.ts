@@ -35,6 +35,7 @@ import {
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
+  setGpsCapability,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
 import { deviceInfoFeature, encodeDeviceQuery } from '../features/deviceInfo';
@@ -878,6 +879,7 @@ export class MeshCoreSession {
     this.connectionGen += 1;
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
+    setGpsCapability(this.ctx, undefined);
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -1260,6 +1262,12 @@ export class MeshCoreSession {
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
       live();
+      // Read the sensor settings once per connect: whether `gps` is listed
+      // sets DeviceCapabilities.gps, and its value syncs GpsConfig.enabled.
+      // Firmware without the command answers RESP_ERR; that (or a timeout)
+      // leaves `gps` undefined and the handshake goes on.
+      await this.readCustomVarsOnConnect();
+      live();
       // Set the radio's RTC from the host clock if it is behind (boards
       // without an RTC battery boot with a stale clock, so their adverts are
       // signed with old timestamps peers discard as replays). Awaited inside
@@ -1279,6 +1287,16 @@ export class MeshCoreSession {
       }
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
+    }
+  }
+
+  /** Handshake step: CMD_GET_CUSTOM_VARS. Never throws. */
+  private async readCustomVarsOnConnect(): Promise<void> {
+    try {
+      const frame = await this.requestOrError(encodeGetCustomVar(), RESP.CUSTOM_VARS);
+      applyCustomVars(this.ctx, frame);
+    } catch (err) {
+      this.log.debug(`handshake GET_CUSTOM_VARS failed: ${(err as Error).message}`);
     }
   }
 
