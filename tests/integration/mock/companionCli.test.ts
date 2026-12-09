@@ -152,6 +152,9 @@ describe('typed companion CLI helpers on fw-1.19', () => {
     // Stored as 5.125, printed "%.1f" (fw-1.19: MyMesh.cpp:2258-2262).
     await drive(session.setCompanionTzOffset(5.125));
     await expect(drive(session.getCompanionTzOffset())).resolves.toBe(5.1);
+    // float32 5.150000095…, printed "5.2": accepted (read-back at float32 and printed precision).
+    await drive(session.setCompanionTzOffset(5.14999999));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(5.2);
     await drive(session.setCompanionTzOffset(-5));
     await expect(drive(session.getCompanionTzOffset())).resolves.toBe(-5);
   });

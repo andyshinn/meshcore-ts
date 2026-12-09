@@ -128,10 +128,14 @@ export interface CompanionCliRuntime {
    *  (Infinity) or quarantined until a `performance.now()` time (monotonic, so a
    *  wall-clock change can't end the hold-back early). */
   busy: Map<number, number>;
+  /** Tail of the session's `setTzOffset` calls: each writes and reads back
+   *  before the next one writes, so one call's read-back never sees another's
+   *  value. */
+  tzWrites: Promise<void>;
 }
 
 export function createCompanionCliRuntime(): CompanionCliRuntime {
-  return { nextTag: Math.floor(Math.random() * TAG_COUNT), busy: new Map() };
+  return { nextTag: Math.floor(Math.random() * TAG_COUNT), busy: new Map(), tzWrites: Promise.resolve() };
 }
 
 const tagKey = (bytes: Uint8Array): number => (bytes[0] << 8) | bytes[1];
@@ -346,16 +350,42 @@ export async function getTzOffset(ctx: FeatureContext): Promise<number> {
   return getNumber(ctx, 'get tz.offset');
 }
 
+/** How firmware 1.19 prints a stored tz.offset (`get tz.offset`,
+ *  companion_radio/MyMesh.cpp:2258-2262): the float32 value with `%.2f` when it
+ *  is an odd number of quarter hours, else `%.1f`. */
+export function formatTzOffset119(hours: number): string {
+  const f = Math.fround(hours); // `float tz = atof(...)`
+  const q = f * 4; // exact in float32
+  const oddQuarter = q === Math.trunc(q) && (Math.trunc(q) & 1) !== 0;
+  // An exact tie would need x.x5 (one decimal) or x.xx5 (two), and every such
+  // float32 is an odd quarter or not a quarter at all, so toFixed's tie rule
+  // never differs from printf's here.
+  return f.toFixed(oddQuarter ? 2 : 1);
+}
+
 /** `set tz.offset <hours>`, -12..14. 1.18 stores an int8: it truncates a
  *  fraction yet answers OK. So after a fractional write the offset is read
- *  back, and a reply printed without a decimal point (1.18's `%d`) rejects
- *  CompanionCliError (the radio then holds the truncated whole hours). 1.19
- *  prints the stored float to one decimal (two for odd quarter hours), so the
- *  read-back is compared only to that precision. */
-export async function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
+ *  back. A reply printed without a decimal point (1.18's `%d`) rejects
+ *  CompanionCliError saying the firmware keeps whole hours (the radio then
+ *  holds the truncated value). 1.19 stores a float32 and prints it to one
+ *  decimal (two for odd quarter hours), so the read-back must equal that
+ *  print of `hours` (5.14999999 reads back as `5.2`); any other value rejects
+ *  as changed by another write. The session's own calls run one at a time, so
+ *  only a write from elsewhere (`runCli`, another app) can do that. */
+export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
-    throw new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`);
+    return Promise.reject(new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`));
   }
+  const rt = ctx.rt.companionCli;
+  const run = rt.tzWrites.then(() => writeTzOffset(ctx, hours));
+  rt.tzWrites = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+async function writeTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   const setCommand = `set tz.offset ${hours}`;
   await runChecked(ctx, setCommand);
   if (Number.isInteger(hours)) return;
@@ -363,11 +393,19 @@ export async function setTzOffset(ctx: FeatureContext, hours: number): Promise<v
   const reply = await runChecked(ctx, command);
   const printed = replyValue(command, reply);
   const stored = numberOf(command, reply, printed);
-  if (!printed.includes('.') || Math.abs(stored - hours) > 0.05 + 1e-9) {
+  if (!printed.includes('.')) {
     throw new CompanionCliError(
       setCommand,
       reply,
       `radio stored ${stored}: this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)`,
+    );
+  }
+  const expected = formatTzOffset119(hours);
+  if (printed !== expected) {
+    throw new CompanionCliError(
+      setCommand,
+      reply,
+      `radio reads back ${printed}, expected ${expected}: another write may have changed tz.offset`,
     );
   }
 }
