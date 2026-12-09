@@ -386,8 +386,8 @@ describe('directMessages: DM send slot tombstones', () => {
     const { ctx } = setup();
     enqueueDmSend(ctx, 'm1');
     await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
-    enqueueDmSend(ctx, 'm1'); // the retry, reusing the message id
-    dequeueDmSend(ctx, 'm1');
+    const retry = enqueueDmSend(ctx, 'm1'); // the retry, reusing the message id
+    dequeueDmSend(ctx, retry);
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
     expect(ctx.rt.dm.dmSendQueue[0].tombstone).toBe(true);
     resetDmState(ctx, 'cleanup');
@@ -1000,10 +1000,35 @@ describe('directMessages: CLI sends report on cliSendState, not messageState', (
   it('dequeueDmSend drops the CLI tag alongside the FIFO entry', () => {
     const { ctx, state } = makeCtx();
     addContact(state);
-    enqueueCliSend(ctx, 'cli-1', { contactKey: `c:${PK}` });
-    dequeueDmSend(ctx, 'cli-1');
+    const slot = enqueueCliSend(ctx, 'cli-1', { contactKey: `c:${PK}` });
+    dequeueDmSend(ctx, slot);
     expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
     expect(ctx.rt.dm.cliSends.size).toBe(0);
+  });
+
+  it('dequeueDmSend of a drained slot leaves a newer send with the same id queued', () => {
+    const { ctx } = makeCtx();
+    const stale = enqueueDmSend(ctx, 'm1');
+    resetDmState(ctx, 'session stopped');
+    enqueueDmSend(ctx, 'm1');
+    dequeueDmSend(ctx, stale);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+    resetDmState(ctx, 'cleanup');
+  });
+
+  it('resetDmState does not drain a send queued by a listener on its failed event', () => {
+    const { ctx } = makeCtx();
+    enqueueDmSend(ctx, 'm1');
+    let failures = 0;
+    ctx.events.on('messageState', (id, state) => {
+      if (state !== 'failed' || failures >= 50) return;
+      failures += 1;
+      enqueueDmSend(ctx, id);
+    });
+    resetDmState(ctx, 'session stopped');
+    expect(failures).toBe(1);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+    resetDmState(ctx, 'cleanup');
   });
 
   it('resetDmState clears the CLI tags after failing the queue', () => {

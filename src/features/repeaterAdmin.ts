@@ -1131,7 +1131,7 @@ export async function repeaterSendCli(
   // the RESP_SENT FIFO advances correctly. The id is synthetic and tagged as a
   // CLI send, so its progress reports on `cliSendState`, not `messageState`.
   const syntheticId = `cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  directMessages.enqueueCliSend(ctx, syntheticId, {
+  const cliSlot = directMessages.enqueueCliSend(ctx, syntheticId, {
     contactKey,
     onState: onSendState,
     isAnswered: () => answered,
@@ -1146,7 +1146,7 @@ export async function repeaterSendCli(
   ctx.writeFrame(frame).catch((err) => {
     // The radio won't reply with RESP_SENT, so pop the entry to keep the FIFO
     // aligned, and settle `wait` with the write error.
-    directMessages.dequeueDmSend(ctx, syntheticId);
+    directMessages.dequeueDmSend(ctx, cliSlot);
     failWait(err as Error);
   });
   return wait;
@@ -1185,7 +1185,9 @@ export async function repeaterTracePath(
   const tagHex = Buffer.alloc(4);
   tagHex.writeUInt32LE(opts.tag >>> 0, 0);
   const tag = tagHex.toString('hex');
-  const wait = ctx.admin.awaitTrace<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
+  // Failures below reject only this call's waiter: a newer trace may reuse the
+  // tag before an asynchronous write failure lands.
+  const { promise: wait, reject: rejectMine } = ctx.admin.awaitTraceHandle<TraceData>(tag, ADMIN_REPLY_TIMEOUT_MS);
   // As in repeaterLogin: a RESP_ERR may reject `wait` mid-write.
   wait.catch(() => {});
   // CMD_SEND_TRACE_PATH answers with RESP_SENT (or RESP_ERR ILLEGAL_ARG /
@@ -1193,14 +1195,14 @@ export async function repeaterTracePath(
   const slot = parkAdminSent(ctx, 'trace', {
     onSent: () => {},
     fail: (err) => {
-      if (err instanceof ProtocolError) ctx.admin.rejectTrace(tag, err);
+      if (err instanceof ProtocolError) rejectMine(err);
     },
   });
   try {
     await ctx.writeFrame(buildSendTracePath({ tag: opts.tag, authCode: opts.authCode, flags: opts.flags, path }));
   } catch (err) {
     unparkAdminSent(ctx, slot);
-    ctx.admin.rejectTrace(tag, err as Error);
+    rejectMine(err as Error);
   }
   return wait;
 }
@@ -1231,12 +1233,27 @@ export async function repeaterGetLocalStats(ctx: FeatureContext, subtype: keyof 
   const mine = corr.pendingLocalStats as AdminCorrRuntime['pendingLocalStats'];
   // Firmware without CMD_GET_STATS answers RESP_ERR UNSUPPORTED_CMD; the
   // reply slot takes it so it fails this call, not another command.
-  await ctx.writeExpectingReply(buildGetStats(STATS_TYPE[subtype]), RESP.STATS, (ack) => {
-    if (!mine || corr.pendingLocalStats !== mine) return;
-    clearTimeout(mine.timer);
-    corr.pendingLocalStats = null;
-    mine.reject(new ProtocolError(ack.errorCode, `GET_STATS rejected by radio: ${describeErrCode(ack.errorCode)}`));
-  });
+  // Nobody awaits `wait` until the write below succeeds, so a rejection that
+  // lands before then (a teardown failing this call, a newer GET_STATS
+  // superseding it) must not surface as unhandled. The caller still sees it.
+  wait.catch(() => {});
+  try {
+    await ctx.writeExpectingReply(buildGetStats(STATS_TYPE[subtype]), RESP.STATS, (ack) => {
+      if (!mine || corr.pendingLocalStats !== mine) return;
+      clearTimeout(mine.timer);
+      corr.pendingLocalStats = null;
+      mine.reject(new ProtocolError(ack.errorCode, `GET_STATS rejected by radio: ${describeErrCode(ack.errorCode)}`));
+    });
+  } catch (err) {
+    // Never sent: free this call's slot (not a newer one's) and its timer.
+    // TS narrows the slot to null from the supersede block above.
+    const current = corr.pendingLocalStats as AdminCorrRuntime['pendingLocalStats'];
+    if (mine && current === mine) {
+      clearTimeout(mine.timer);
+      corr.pendingLocalStats = null;
+    }
+    throw err;
+  }
   return wait;
 }
 

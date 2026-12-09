@@ -125,6 +125,10 @@ const LIVENESS_POLL_MS = 60_000;
 // Floor for watchRadioSettings(): shorter requested intervals are raised to it.
 const MIN_SETTINGS_POLL_MS = 10_000;
 
+/** What a command issued on a session that is not started (never started, or
+ *  stopped, including from a listener during stop()'s teardown) rejects with. */
+const SESSION_NOT_STARTED = 'session not started';
+
 // Default wait for a typed RESP_* reply to a feature ctx.request({ expect }).
 const REQUEST_TIMEOUT_MS = 5_000;
 
@@ -241,6 +245,12 @@ export class MeshCoreSession {
   private connectDeferred = false;
   /** True between start() and stop(). */
   private started = false;
+  /** True while stop() runs its teardown, whose events reach listeners
+   *  synchronously; start() is refused meanwhile (see stop()). */
+  private stopping = false;
+  /** Bumped by every start(), so work queued under one start() can tell it
+   *  has been overtaken by a stop() and a later start(). */
+  private startGen = 0;
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
    *  pending awaiter. A waiter that times out stays queued for a while as a
@@ -347,6 +357,18 @@ export class MeshCoreSession {
   }
 
   start(): void {
+    // A listener on one of stop()'s teardown events restarting the session
+    // would reopen command admission mid-teardown, the very race stop()
+    // closes, and the rest of the teardown would then run on the new start.
+    // Ignored rather than thrown: a throw would unwind through the event
+    // emit and abort stop() before it fails the in-flight awaiters.
+    if (this.stopping) {
+      this.log.warn('start() called from within stop() ignored');
+      return;
+    }
+    // Only a stopped -> started transition opens a new generation; a repeated
+    // start() must not strand work queued under the current one.
+    if (!this.started) this.startGen += 1;
     this.started = true;
     this.transport.onData((chunk) => this.ingest(chunk));
     this.transport.onStateChange((s) => this.onTransportState(s));
@@ -420,6 +442,26 @@ export class MeshCoreSession {
   }
 
   stop(): void {
+    // Stopped first, before any teardown below emits an event: a listener
+    // that issues a command from one of those events (re-subscribing from
+    // `telemetrySubscriptionEnded`, say) must be refused, not race the rest
+    // of the shutdown. Every write goes through writeFrame(), which refuses
+    // once `started` is false, so this covers commands that skip
+    // isCommandable() too.
+    // A stop() from a listener on one of this stop()'s own teardown events:
+    // the outer call is already tearing down, and clearing `stopping` on the
+    // way out here would let a following start() through mid-teardown.
+    if (this.stopping) return;
+    this.started = false;
+    this.stopping = true;
+    try {
+      this.teardownForStop();
+    } finally {
+      this.stopping = false;
+    }
+  }
+
+  private teardownForStop(): void {
     resetContactsIter(this.ctx);
     resetDrain(this.ctx);
     directMessages.resetDmState(this.ctx, 'session stopped');
@@ -435,7 +477,6 @@ export class MeshCoreSession {
     this.rt.meshObs.clear();
     this.rt.dmObs.clear();
     this.stopLivenessPoll();
-    this.started = false;
     // Tear the live connection down before forgetting the edge. Clearing
     // `connected` alone would leave the session holding everything the connect
     // branch set up — in-flight acks and typed awaiters, sync progress, the
@@ -488,7 +529,21 @@ export class MeshCoreSession {
     return () => gen === this.connectionGen && this.isCommandable();
   }
 
+  /** Refuse a command up front, before it touches any shared state (a path
+   *  shim, a reply tag, a FIFO slot), on a session that is not started. The
+   *  write itself would be refused too, but only after the command had set
+   *  that state up, and its cleanup could then land after a following
+   *  start() and undo a newer command's. */
+  private assertStarted(): void {
+    if (!this.started) throw new Error(SESSION_NOT_STARTED);
+  }
+
+  /** The one path every command frame takes to the radio. Refuses while the
+   *  session is not started, so a command issued from an event a stop()
+   *  teardown emits (or any time after stop()) never reaches the transport,
+   *  including from methods that skip isCommandable(). */
   private async writeFrame(frame: Buffer): Promise<void> {
+    if (!this.started) throw new Error(SESSION_NOT_STARTED);
     await this.transport.send(frame);
   }
 
@@ -1295,8 +1350,17 @@ export class MeshCoreSession {
    *  handshake/getContacts/getChannels/getSelfInfo calls don't interleave. Errors propagate to the caller but never poison the
    *  lock for the next operation. */
   private withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+    // Refused up front on a stopped session (including from a listener on
+    // stop()'s teardown events): queued behind the lock, it could otherwise
+    // reach writeFrame() only after a later start() and write on that session.
+    if (!this.started) return Promise.reject(new Error(SESSION_NOT_STARTED));
+    // Likewise an operation queued before a stop() that is followed by a
+    // start() before the lock frees: it belongs to the stopped session.
+    const startGen = this.startGen;
+    const guarded = (): Promise<T> =>
+      this.started && startGen === this.startGen ? fn() : Promise.reject(new Error(SESSION_NOT_STARTED));
     this.syncOps++;
-    const run = this.syncLock.then(fn, fn);
+    const run = this.syncLock.then(guarded, guarded);
     this.syncLock = run.then(
       () => undefined,
       () => undefined,
@@ -1577,12 +1641,16 @@ export class MeshCoreSession {
     messageId: string,
     opts: { attempt?: number } = {},
   ): Promise<{ ok: boolean; error?: string }> {
+    // Refused before the send takes a FIFO slot: from a `messageState`
+    // listener during stop() it would otherwise be drained, failed and resent.
+    if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
     return directMessages.sendDmText(this.ctx, contactKey, text, messageId, opts);
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
    *  behavior. Text sendDmText would refuse is refused up front. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
+    if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
     return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
   }
 
@@ -2684,6 +2752,7 @@ export class MeshCoreSession {
   /** Fetch a repeater's owner info via the PUBLIC anon OWNER request (works
    *  without a login). Returns null if the response can't be parsed. */
   async repeaterRequestOwnerInfo(contactKey: string): Promise<OwnerInfo | null> {
+    this.assertStarted();
     return repeaterAdmin.repeaterRequestOwnerInfo(this.ctx, contactKey);
   }
 
@@ -2691,16 +2760,19 @@ export class MeshCoreSession {
    *  Protocol.ANON_REQ_TYPE (REGIONS=1, OWNER=2, BASIC/CLOCK=3). Resolves the
    *  tagged response body. Prefer the typed wrappers below where they exist. */
   async sendAnonReq(contactKey: string, anonType: number): Promise<Buffer> {
+    this.assertStarted();
     return repeaterAdmin.sendAnonReq(this.ctx, contactKey, anonType);
   }
 
   /** Public anon REGIONS request — the repeater's region-name listing. */
   async repeaterRequestRegions(contactKey: string): Promise<string> {
+    this.assertStarted();
     return repeaterAdmin.requestRegions(this.ctx, contactKey);
   }
 
   /** Public anon CLOCK request — the repeater's RTC clock (unix seconds). */
   async repeaterRequestClock(contactKey: string): Promise<number> {
+    this.assertStarted();
     return repeaterAdmin.requestClock(this.ctx, contactKey);
   }
 
@@ -2739,11 +2811,13 @@ export class MeshCoreSession {
    *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command with a control character other
    *  than tab, LF or CR rejects up front: firmware ≥ v1.19 drops it unanswered. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
+    this.assertStarted();
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);
   }
 
   /** CMD_SEND_TRACE_PATH — diagnostic trace along a known path. */
   async repeaterTracePath(opts: { tag: number; authCode: number; flags?: number; pathHex: string }): Promise<TraceData> {
+    this.assertStarted();
     return repeaterAdmin.repeaterTracePath(this.ctx, opts);
   }
 

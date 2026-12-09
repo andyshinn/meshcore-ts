@@ -306,8 +306,36 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   START was lost, and the END ends it unpruned, as before.
   ([#107](https://github.com/andyshinn/meshcore-ts/issues/107))
 
+- **Radio writes are blocked during `stop()`.** `session.stop()` emitted its teardown events
+  (`telemetrySubscriptionEnded`, `syncProgress`, ...) while the session still
+  accepted commands, so one sent from a listener, a re-subscribe say, raced
+  the rest of the shutdown onto the wire. The session now counts as stopped
+  before the first of those events, and the session blocks every write to the
+  radio while it is stopped, including from commands that had no check of
+  their own (`setChannel`, `sendStatusReq`, the feature getters, ...). A
+  blocked write rejects with `session not started`; depending on the command,
+  the caller sees that rejection, `no radio attached` (commands that check
+  first), or the command's usual failure value. The block
+  applies to each write when it is attempted: a command that writes again
+  later, such as a `sendDmTextWithRetry` retry, can still write once the
+  session is started again. A getter queued behind the sync lock is the
+  exception: one queued before a `stop()`, or called during it, does not run
+  after a following `start()`. A `start()` from a teardown listener is
+  ignored with a warning, and a nested `stop()` returns at once. A refused
+  `repeaterGetLocalStats` no longer leaves an unhandled rejection behind.
+  DM sends, anonymous requests (`repeaterRequestOwnerInfo`, ...), CLI
+  commands and traces are refused before they set anything up, so a refused
+  one can't reset a contact's path or fail a newer send or trace reusing its
+  id or tag after a following `start()`; and a `messageState` listener that
+  resends every failed DM can no longer keep `stop()` from returning.
+  ([#99](https://github.com/andyshinn/meshcore-ts/issues/99))
+
 ### For consumers
 
+- **Call `start()` before sending commands.** A session that was never
+  started now blocks every write to the radio, even when its transport is
+  already connected; some commands used to write regardless. Writes from a
+  listener during `stop()` are blocked too.
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
   means the radio can't drive GPS. Detection happens at boot only, so a module
   attached later reads `false` until the radio reboots.

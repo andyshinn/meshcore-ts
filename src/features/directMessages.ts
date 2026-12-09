@@ -296,20 +296,21 @@ export function setAdminHooks(ctx: FeatureContext, hooks: DmAdminHooks): void {
  *  level, so they must hold a FIFO slot for the RESP_SENT/ACK bookkeeping to
  *  stay aligned — but they are tagged here so their progress reports on
  *  `cliSendState` instead of `messageState`. */
-export function enqueueCliSend(ctx: FeatureContext, id: string, meta: CliSendMeta): void {
+export function enqueueCliSend(ctx: FeatureContext, id: string, meta: CliSendMeta): DmSendSlot {
   ctx.rt.dm.cliSends.set(id, meta);
-  enqueueDmSend(ctx, id);
+  return enqueueDmSend(ctx, id);
 }
 
 /** Push a send onto the DM send FIFO, stamped with its write order. Call it in
  *  the same synchronous turn as the writeFrame() it stands for. */
-export function enqueueDmSend(ctx: FeatureContext, id: string): void {
+export function enqueueDmSend(ctx: FeatureContext, id: string): DmSendSlot {
   const slot: DmSendSlot = {
     id,
     seq: nextReplySeq(ctx),
     timer: setTimeout(() => retireDmSend(ctx, slot), DM_SENT_TIMEOUT_MS),
   };
   ctx.rt.dm.dmSendQueue.push(slot);
+  return slot;
 }
 
 /** A DM slot's RESP_SENT wait timed out. As for an admin send (see
@@ -365,19 +366,14 @@ export function dmSendHeadSeq(ctx: FeatureContext): number | undefined {
   return ctx.rt.dm.dmSendQueue[0]?.seq;
 }
 
-/** Remove an id from the DM send FIFO (on write failure), dropping its CLI tag
- *  if it had one. */
-export function dequeueDmSend(ctx: FeatureContext, id: string): void {
-  // The newest slot with this id is the write that failed: a retry reuses the
-  // message id, and an earlier attempt's tombstone may still be queued.
-  const queue = ctx.rt.dm.dmSendQueue;
-  for (let i = queue.length - 1; i >= 0; i -= 1) {
-    if (queue[i].id === id && !queue[i].tombstone) {
-      removeDmSlot(ctx, queue[i]);
-      break;
-    }
-  }
-  ctx.rt.dm.cliSends.delete(id);
+/** Remove the slot a failed write stood for from the DM send FIFO, and its
+ *  CLI tag if it had one. Bound to the slot, not the id: a retry reuses the
+ *  message id, so by the time an asynchronous write failure lands a newer
+ *  send with the same id may hold a slot of its own. A slot already gone (a
+ *  teardown drained it) leaves the FIFO alone. */
+export function dequeueDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
+  removeDmSlot(ctx, slot);
+  if (!ctx.rt.dm.dmSendQueue.some((s) => s.id === slot.id)) ctx.rt.dm.cliSends.delete(slot.id);
 }
 
 /** Send a DM to a contact. Returns ok on transport-level write success; the
@@ -410,14 +406,14 @@ export async function sendDmText(
     text,
     attempt: opts.attempt,
   });
-  enqueueDmSend(ctx, messageId);
+  const slot = enqueueDmSend(ctx, messageId);
   try {
     await ctx.writeFrame(frame);
     return { ok: true };
   } catch (err) {
     // The radio won't reply with RESP_SENT, so pop the entry to keep the
     // FIFO aligned with the next successful write.
-    dequeueDmSend(ctx, messageId);
+    dequeueDmSend(ctx, slot);
     return { ok: false, error: (err as Error).message };
   }
 }
@@ -621,9 +617,11 @@ export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, on
 
 /** Tear down the DM send/ack state on disconnect so callers don't hang. */
 export function resetDmState(ctx: FeatureContext, reason: string): void {
-  const queue = ctx.rt.dm.dmSendQueue;
-  while (queue.length > 0) {
-    const slot = queue.shift() as DmSendSlot;
+  // Drain a snapshot: a `messageState` / `cliSendState` listener may send
+  // again from the 'failed' event below, and a send queued then must not be
+  // drained (and failed, and resent) by this same loop forever.
+  const slots = ctx.rt.dm.dmSendQueue.splice(0);
+  for (const slot of slots) {
     clearTimeout(slot.timer);
     if (slot.tombstone) continue;
     emitSendState(ctx, slot.id, 'failed', reason);
@@ -631,7 +629,11 @@ export function resetDmState(ctx: FeatureContext, reason: string): void {
   }
   for (const entry of ctx.rt.dm.pendingDmAcks.values()) clearTimeout(entry.timer);
   ctx.rt.dm.pendingDmAcks.clear();
-  ctx.rt.dm.cliSends.clear();
+  // Keep the CLI tags of sends a listener queued above: their replies still
+  // need routing to `cliSendState`. Every other tag belonged to the torn-down
+  // link.
+  const live = new Set(ctx.rt.dm.dmSendQueue.map((slot) => slot.id));
+  for (const id of ctx.rt.dm.cliSends.keys()) if (!live.has(id)) ctx.rt.dm.cliSends.delete(id);
 }
 
 // ---- Inbound handlers --------------------------------------------------

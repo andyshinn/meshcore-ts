@@ -215,6 +215,315 @@ describe('stop() tears the connection down', () => {
     }
   });
 
+  // #99: the teardown's events used to fire while the session still took
+  // commands, so one sent from a listener raced the rest of the shutdown.
+  it('refuses commands sent from a listener on its teardown events', async () => {
+    const transport = new Transports.Loopback();
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    transport.setState('connected');
+    await Promise.resolve();
+    const sentBefore = transport.sent.length;
+    const fromListener: Promise<boolean>[] = [];
+    session.events.on('syncProgress', () => {
+      fromListener.push(session.setAdvertName('node-1'));
+      // setChannel has no isCommandable() check of its own.
+      fromListener.push(session.setChannel(1, 'ops', '00'.repeat(16)));
+    });
+
+    session.stop();
+
+    expect(fromListener.length).toBeGreaterThan(0);
+    expect(await Promise.all(fromListener)).toEqual(fromListener.map(() => false));
+    expect(transport.sent.length).toBe(sentBefore);
+  });
+
+  // Each command refused from a teardown listener must settle cleanly: an
+  // awaiter it parked before the refused write must neither leak an unhandled
+  // rejection (vitest fails the run on one) nor reach the wire later.
+  it('refuses every kind of command from a teardown listener without stray rejections', async () => {
+    const PK = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
+    const K = `c:${PK}`;
+    const transport = new Transports.Loopback();
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    transport.setState('connected');
+    await Promise.resolve();
+    session.state.upsertContact({ key: K, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+    const sentBefore = transport.sent.length;
+    const calls: Array<() => Promise<unknown>> = [
+      () => session.getSelfInfo(),
+      () => session.getContacts(),
+      () => session.getChannels(),
+      () => session.getChannel(1),
+      () => session.setChannel(1, 'ops', '00'.repeat(16)),
+      () => session.getContactByKey(PK),
+      () => session.addContactToRadio(PK),
+      () => session.removeContactFromRadio(PK),
+      () => session.sendChannelText('ch:0', 'hi'),
+      () => session.sendDmText(K, 'hi', 'm1'),
+      () => session.sendSelfAdvert(),
+      () => session.getDeviceTime(),
+      () => session.syncDeviceTime(),
+      () => session.getTuningParams(),
+      () => session.hasConnection(PK),
+      () => session.getAllowedRepeatFreq(),
+      () => session.exportPrivateKey(),
+      () => session.signData(Buffer.from('x')),
+      () => session.sendPathDiscoveryReq(K),
+      () => session.getAdvertPath(K),
+      () => session.sendControlData(Buffer.from([0x80])),
+      () => session.exportContact(PK),
+      () => session.sendStatusReq(K),
+      () => session.sendTelemetryReq(K),
+      () => session.repeaterLogin(K, 'pw'),
+      () => session.repeaterLogout(K),
+      () => session.repeaterRequestAcl(K),
+      () => session.repeaterRequestOwnerInfo(K),
+      () => session.repeaterRequestNeighbours(K),
+      () => session.repeaterRequestClock(K),
+      () => session.repeaterSendCli(K, 'ver'),
+      () => session.repeaterTracePath({ tag: 1, authCode: 2, pathHex: 'aa' }),
+      () => session.repeaterGetLocalStats('CORE'),
+      () => session.sendBinaryRequest(K, Buffer.from([0x01])),
+      () => session.subscribeTelemetry(K, { minDeltas: [{ channel: 1, type: 116, delta: 0.05 }] }),
+    ];
+    const fromListener: Promise<unknown>[] = [];
+    let fired = false;
+    session.events.on('syncProgress', () => {
+      if (fired) return;
+      fired = true;
+      for (const call of calls) fromListener.push(call().catch((e: unknown) => e));
+    });
+
+    session.stop();
+    expect(fired).toBe(true);
+    await Promise.all(fromListener);
+    // Let anything parked behind a refused write settle or time out.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(transport.sent.length).toBe(sentBefore);
+  });
+
+  it('ignores a restart from a teardown listener, and still fails in-flight awaiters', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      transport.setState('connected');
+      const pending = session.setAdvertName('node-1');
+      await vi.advanceTimersByTimeAsync(0);
+      const sentBefore = transport.sent.length;
+      let armed = true;
+      const fromListener: Promise<unknown>[] = [];
+      session.events.on('syncProgress', () => {
+        if (!armed) return;
+        armed = false;
+        // A nested stop() too: it must not end the outer stop()'s teardown
+        // early and let the start() after it through.
+        session.stop();
+        session.start();
+        fromListener.push(session.reboot());
+      });
+
+      expect(() => session.stop()).not.toThrow();
+
+      // The ack never arrives: the teardown failed it.
+      transport.receiveHex(RESP_OK);
+      expect(await pending).toBe(false);
+      expect(await Promise.all(fromListener)).toEqual([{ ok: false, error: 'no radio attached' }]);
+      expect(transport.sent.length).toBe(sentBefore);
+      // The stop completed: a later start() works as usual.
+      session.start();
+      void session.setAdvertName('node-2');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(opcodes(transport)).toContain(CMD_SET_ADVERT_NAME);
+      session.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a locked getter queued across a repeated start()', async () => {
+    const transport = new Transports.Loopback();
+    const session = new MeshCoreSession({ transport });
+    vi.useFakeTimers();
+    try {
+      session.start();
+      onTestFinished(() => session.stop());
+      const queued = session.getChannel(1).catch((e: unknown) => e);
+      session.start();
+
+      await vi.advanceTimersByTimeAsync(0);
+      // Ran (wrote its GET_CHANNEL) rather than being refused as stale; with
+      // nothing answering it then times out.
+      expect(opcodes(transport)).toContain(0x1f);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(String(await queued)).not.toMatch(/session not started/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not run a locked getter queued before stop() on a later start()', async () => {
+    const transport = new Transports.Loopback();
+    const session = new MeshCoreSession({ transport });
+    session.start();
+    transport.setState('connected');
+    // Queued behind the handshake, which holds the sync lock.
+    const queued = session.getChannel(1).catch((e: unknown) => e);
+    session.stop();
+    session.start();
+    onTestFinished(() => session.stop());
+    transport.sent.length = 0;
+
+    expect(await queued).toBeInstanceOf(Error);
+    expect(opcodes(transport)).not.toContain(0x1f);
+  });
+
+  it('refuses commands without an isCommandable() check of their own after stop()', async () => {
+    const { session, transport } = startAlreadyConnected();
+    await Promise.resolve();
+    const sentBefore = transport.sent.length;
+    session.stop();
+
+    expect(await session.setChannel(1, 'ops', '00'.repeat(16))).toBe(false);
+    await expect(session.getAllowedRepeatFreq()).rejects.toThrow(/session not started/);
+    expect(transport.sent.length).toBe(sentBefore);
+  });
+
+  // Review follow-ups to #99: a command refused from a teardown listener must
+  // not leave state behind that a following start() trips over.
+  describe('commands from a teardown listener leave nothing behind for a restart', () => {
+    const PK = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
+    const K = `c:${PK}`;
+    const CMD_RESET_PATH = 0x0d;
+    const CMD_SEND_TRACE_PATH = 0x24;
+
+    async function connected(): Promise<{ session: MeshCoreSession; transport: Transports.Loopback }> {
+      const transport = new Transports.Loopback();
+      const session = new MeshCoreSession({ transport });
+      session.start();
+      transport.setState('connected');
+      await Promise.resolve();
+      session.state.upsertContact({ key: K, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+      return { session, transport };
+    }
+
+    it('does not loop a DM resent from every failed messageState', async () => {
+      const { session } = await connected();
+      expect((await session.sendDmText(K, 'hi', 'm1')).ok).toBe(true);
+      let failures = 0;
+      session.events.on('messageState', (id, state) => {
+        if (state !== 'failed' || failures >= 20) return;
+        failures += 1;
+        void session.sendDmText(K, 'hi', id);
+      });
+
+      session.stop();
+
+      expect(failures).toBe(1);
+    });
+
+    it('does not reset a flood contact path after a restart', async () => {
+      const { session, transport } = await connected();
+      const fromListener: Promise<unknown>[] = [];
+      let fired = false;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        fromListener.push(session.repeaterRequestOwnerInfo(K).catch((e: unknown) => e));
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      transport.sent.length = 0;
+
+      expect(await Promise.all(fromListener)).toEqual([expect.objectContaining({ message: 'session not started' })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(opcodes(transport)).not.toContain(CMD_RESET_PATH);
+    });
+
+    it('does not fail a newer trace that reuses the tag after a restart', async () => {
+      const { session, transport } = await connected();
+      const opts = { tag: 7, authCode: 2, pathHex: 'aa' };
+      let fired = false;
+      let refused: Promise<unknown> | undefined;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        refused = session.repeaterTracePath(opts).catch((e: unknown) => e);
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      let settled = false;
+      const newer = session.repeaterTracePath(opts);
+      newer.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+
+      expect(await refused).toBeInstanceOf(Error);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(opcodes(transport)).toContain(CMD_SEND_TRACE_PATH);
+      expect(settled).toBe(false);
+    });
+
+    it('keeps routing a CLI send retried from a disconnect teardown listener', async () => {
+      const { session, transport } = await connected();
+      onTestFinished(() => session.stop());
+      void session.repeaterSendCli(K, 'ver').catch(() => {});
+      await Promise.resolve();
+      let retried = false;
+      const cliStates: string[] = [];
+      const dmStates: string[] = [];
+      session.events.on('messageState', (_id, state) => dmStates.push(state));
+      session.events.on('cliSendState', ({ state }) => {
+        cliStates.push(state);
+        if (state !== 'failed' || retried) return;
+        retried = true;
+        void session.repeaterSendCli(K, 'ver').catch(() => {});
+      });
+
+      transport.setState('idle');
+      await Promise.resolve();
+      transport.receiveHex(`06${'00'.repeat(9)}`);
+
+      expect(retried).toBe(true);
+      expect(cliStates).toContain('sent');
+      expect(dmStates).toEqual([]);
+    });
+
+    it('does not drop the reply slot of a newer DM that reuses the id after a restart', async () => {
+      const { session, transport } = await connected();
+      let fired = false;
+      let refused: Promise<{ ok: boolean; error?: string }> | undefined;
+      session.events.on('syncProgress', () => {
+        if (fired) return;
+        fired = true;
+        refused = session.sendDmText(K, 'hi', 'm1');
+      });
+
+      session.stop();
+      session.start();
+      onTestFinished(() => session.stop());
+      const states: string[] = [];
+      session.events.on('messageState', (id, state) => {
+        if (id === 'm1') states.push(state);
+      });
+      expect((await session.sendDmText(K, 'hi', 'm1')).ok).toBe(true);
+
+      expect(await refused).toEqual({ ok: false, error: 'session not started' });
+      await new Promise((r) => setTimeout(r, 0));
+      // The newer send still holds its slot, so RESP_SENT (0x06) settles it.
+      transport.receiveHex(`06${'00'.repeat(9)}`);
+      expect(states).toContain('sent');
+    });
+  });
+
   it('does not tear down a session that was never connected', () => {
     const transport = new Transports.Loopback();
     const session = new MeshCoreSession({ transport });
