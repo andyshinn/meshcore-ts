@@ -103,8 +103,10 @@ one's reply. Requests to different nodes don't wait for each other.
 - **`Errors.TelemetrySubscribeRefusedError`**: the node answered with a
   lifetime of 0. Pushes go out under a flood-scope region, so the node needs a
   default region (`region default <name>`) unless your request arrived with a
-  scope. A 1.19 sensor also refuses GPS movement alerts to a shared read-only
-  login.
+  scope. A 1.19 sensor also refuses GPS movement alerts to a login with its
+  shared read-only password, and leaves location out of that login's pushes.
+  A client saved in the sensor's ACL as read-only is not restricted this way
+  (see [login roles](../events-and-state/#repeater-and-sensor-login-roles)).
 - **A push or subscription reply lands as a login or status reply.** The
   companion matches a pending login or `GET_STATUS` reply by the node's
   4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by

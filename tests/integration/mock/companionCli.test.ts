@@ -138,3 +138,68 @@ describe('runCli on a ver code 14 build without the command', () => {
     expect((err as Error).message).toContain('unsupported');
   });
 });
+
+// Typed helpers over runCli. The mock's board has no adjustable ADC, no buzzer
+// (PIN_BUZZER) and no location provider, so those answer as such a board does.
+describe('typed companion CLI helpers on fw-1.19', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('tz.offset: fractional offsets, read back at the printed precision', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(0);
+    await drive(session.setCompanionTzOffset(5.75));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(5.75);
+    // Stored as 5.125, printed "%.1f" (fw-1.19: MyMesh.cpp:2258-2262).
+    await drive(session.setCompanionTzOffset(5.125));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(5.1);
+    await drive(session.setCompanionTzOffset(-5));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(-5);
+  });
+
+  test('ble.name: get, set and reset', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const fallback = `MeshCore-${radio.state.prefs.nodeName}`;
+    await expect(drive(session.getCompanionBleName())).resolves.toBe(fallback);
+    await expect(drive(session.setCompanionBleName('Field Unit'))).resolves.toEqual({
+      name: 'Field Unit',
+      rebootRequired: true,
+    });
+    await expect(drive(session.getCompanionBleName())).resolves.toBe('Field Unit');
+    await expect(drive(session.setCompanionBleName(null))).resolves.toEqual({ name: fallback, rebootRequired: true });
+    await expect(session.setCompanionBleName('A\nB')).rejects.toBeInstanceOf(RangeError);
+    expect(radio).not.toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringContaining('A\nB') });
+  });
+
+  test('adc.multiplier, buzzer and gps answer as a board without them', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({
+      name: 'CompanionCliError',
+      reply: 'Error: unsupported',
+      unknownCommand: false,
+    });
+    await expect(drive(session.getCompanionBuzzer())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.getCompanionGpsStatus())).rejects.toMatchObject({
+      reply: 'Error, gps provider not found',
+    });
+    await expect(drive(session.getCompanionGpsPeriod())).resolves.toBe(0);
+  });
+});
+
+describe('typed companion CLI helpers on fw-1.18', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
+
+  test('a fractional tz.offset is detected as truncated', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.CompanionCliError);
+    expect((err as Error).message).toMatch(/stored 5: this firmware keeps whole hours only/);
+    await drive(session.setCompanionTzOffset(-3));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(-3);
+  });
+
+  test('the 1.19-only keys reject with unknownCommand', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await expect(drive(session.getCompanionBleName())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({ unknownCommand: true });
+  });
+});

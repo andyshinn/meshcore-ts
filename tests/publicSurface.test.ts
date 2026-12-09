@@ -56,6 +56,19 @@ describe('public surface — top-level', () => {
     expect(pkg.MeshCoreSession.prototype.subscribeTelemetry).toBeTypeOf('function');
   });
 
+  it('exposes the companion CLI helpers, CLI tag quarantine and ERR_EVENT', () => {
+    expect(pkg.Errors.CompanionCliError).toBeTypeOf('function');
+    expect(pkg.Features.MAX_COMPANION_BLE_NAME_BYTES).toBe(31);
+    expect(pkg.Features.LOCAL_CLI_TAG_QUARANTINE_MS).toBe(300_000);
+    expect(pkg.Protocol.ERR_EVENT.DIAG1).toBe(0x100);
+    expect(pkg.MeshCoreSession.prototype.getCompanionTzOffset).toBeTypeOf('function');
+    const status: import('../src/index').Features.CompanionGpsStatus = { enabled: false, periodSec: 0 };
+    const fix: import('../src/index').Features.CompanionGpsFix = { current: false };
+    const stats: import('../src/index').Features.CompanionGpsFixStats = { consecutiveFixes: 0, consecutiveMisses: 0 };
+    const ble: import('../src/index').Features.SetBleNameResult = { name: 'x', rebootRequired: true };
+    expect([status, fix, stats, ble]).toHaveLength(4);
+  });
+
   it('registers the CLI event names', () => {
     expect(pkg.Ports.EventName.CLI_SEND_STATE).toBe('cliSendState');
     expect(pkg.Ports.EventName.CLI_UNMATCHED).toBe('cliUnmatched');

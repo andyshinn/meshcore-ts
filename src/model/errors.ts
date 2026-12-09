@@ -92,3 +92,22 @@ export class TelemetryPushAsLoginError extends Error {
     this.name = 'TelemetryPushAsLoginError';
   }
 }
+
+/** A typed companion CLI helper (`session.getCompanionTzOffset()` and the
+ *  like, over `session.runCli`) got an error reply from the radio's own CLI
+ *  ("Error, …", "Error: …" or "Unknown command"), or a reply it could not
+ *  parse. `reply` is the firmware's text. `unknownCommand` is true when the
+ *  firmware or board lacks the setting: a 1.19 key on 1.18, or `buzzer` on a
+ *  board built without one. */
+export class CompanionCliError extends Error {
+  readonly unknownCommand: boolean;
+  constructor(
+    public readonly command: string,
+    public readonly reply: string,
+    message?: string,
+  ) {
+    super(`companion CLI "${command}": ${message ? `${message} (reply: ${JSON.stringify(reply)})` : reply}`);
+    this.name = 'CompanionCliError';
+    this.unknownCommand = reply === 'Unknown command';
+  }
+}
