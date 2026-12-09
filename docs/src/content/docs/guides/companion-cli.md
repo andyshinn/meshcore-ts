@@ -24,15 +24,22 @@ const reply = await session.runCompanionCli('get radio');
 including error replies such as `Error, bad chars` or `Unknown command`. It
 rejects before writing anything when:
 
-- the command holds a control character other than tab, LF or CR, is empty, or
-  is longer than 175 UTF-8 bytes;
-- the command is `reboot`, `poweroff` or `shutdown`, which never answer (use
-  `session.reboot()`);
+- the command holds a control character other than tab, LF or CR, is empty or
+  a single byte, or is longer than 172 UTF-8 bytes;
+- the command is `reboot`, `poweroff` or `shutdown` (with or without an `XX|`
+  prefix), which never answer (use `session.reboot()`);
 - the radio's firmware is older than 1.18 (ver code below 14). That is a
   `ProtocolError` with `errorCode` `ERR_CODE.UNSUPPORTED_CMD`, which is also
   what you get if an older radio answers `RESP_ERR`.
 
 No reply within `timeoutMs` (default 5 s) rejects `ProtocolTimeoutError`.
+
+The reply carries no request id, so the session sends every command behind a
+two-character tag (`00|get radio`), which the firmware copies onto its reply.
+Only the reply with the right tag answers a call, so a reply that turns up
+after its command timed out can't answer the next one. If you pass your own
+`XX|` prefix, the session swaps it for its tag and puts yours back on the
+reply, so `runCompanionCli('AB|get name')` still resolves `'AB|> Base'`.
 
 ## Typed helpers
 
@@ -57,7 +64,7 @@ try {
 | Method | Command | Notes |
 | --- | --- | --- |
 | `getCompanionTzOffset()` / `setCompanionTzOffset(hours)` | `get/set tz.offset` | -12 to +14. 1.19 keeps fractions; see below. |
-| `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. Max 31 bytes, none of `[ ] \ : , ? *`. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. |
+| `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. Max 31 bytes, none of `[ ] \ : , ? *` and no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. |
 | `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on boards without an adjustable ADC. |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
@@ -82,3 +89,7 @@ answers `OK` but stores 5. `setCompanionTzOffset` reads a fractional value
 back and rejects `CompanionCliError` when the radio did not keep it, so you
 find out instead of silently running half an hour off. Whole-hour offsets
 work on both versions.
+
+On 1.19 the radio stores the exact value but prints it to one decimal place,
+or two for odd quarter hours like 5.75. So `getCompanionTzOffset()` reads
+5.125 back as 5.1, and the read-back check compares to that precision.

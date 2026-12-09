@@ -1977,10 +1977,13 @@ export class MeshCoreSession {
   /** Run one line of the companion radio's own CLI (CMD_RUN_CLI_COMMAND,
    *  firmware 1.18+) and resolve the reply text exactly as the firmware wrote
    *  it, error replies ("Error, …", "Unknown command") included. Rejects before
-   *  writing on a control character other than tab / LF / CR, an empty or
-   *  over-175-byte command, `reboot` / `poweroff` / `shutdown` (which never
-   *  answer: use reboot()), or firmware older than 1.18 (ProtocolError
-   *  UNSUPPORTED_CMD, also when the radio answers RESP_ERR).
+   *  writing on a control character other than tab / LF / CR, an empty,
+   *  one-byte or over-172-byte command, `reboot` / `poweroff` / `shutdown`
+   *  (with or without an `XX|` prefix; they never answer: use reboot()), or
+   *  firmware older than 1.18 (ProtocolError UNSUPPORTED_CMD, also when the
+   *  radio answers RESP_ERR). Each command goes out behind a fresh `XX|` tag
+   *  the firmware reflects, so only its own reply answers it; a caller's own
+   *  prefix is swapped for the tag and restored on the reply.
    *  ProtocolTimeoutError when no reply arrives within `timeoutMs` (5 s). The
    *  typed helpers below reject CompanionCliError on an error reply. */
   async runCompanionCli(command: string, opts: { timeoutMs?: number } = {}): Promise<string> {
@@ -2007,7 +2010,7 @@ export class MeshCoreSession {
 
   /** `set ble.name` (1.19+). `null` or `''` resets to "MeshCore-<node name>".
    *  Applies after the radio reboots. RangeError before writing for more than
-   *  31 bytes or a character from `[ ] \ : , ? *`. */
+   *  31 bytes, a character from `[ ] \ : , ? *`, or a control character. */
   async setCompanionBleName(name: string | null): Promise<companionCli.SetBleNameResult> {
     return companionCli.setBleName(this.ctx, name);
   }

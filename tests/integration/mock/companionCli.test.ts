@@ -1,6 +1,7 @@
 import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
-import { connect, test } from './support/mockRadio';
+import { faultReplyTo } from './support/faults';
+import { connect, settle, test } from './support/mockRadio';
 import { untilSettled } from './support/remoteAdmin';
 
 // The companion radio's own CLI over CMD_RUN_CLI_COMMAND / RESP_CODE_CLI_REPLY
@@ -39,6 +40,34 @@ describe('companion CLI, fw-1.19', () => {
     await untilSettled(session.setCompanionTzOffset(9));
     await expect(untilSettled(session.getCompanionTzOffset())).resolves.toBe(9);
     await expect(session.setCompanionTzOffset(15)).rejects.toBeInstanceOf(RangeError);
+  });
+
+  test("a timed-out command's late reply does not answer the next command", async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await untilSettled(session.setCompanionTzOffset(5.5));
+
+    // A's reply ("> 5.5") is held past A's timeout and reaches the session
+    // just before B's ("Error: unsupported").
+    faultReplyTo(radio, transport.faults, 'RUN_CLI_COMMAND', { delayMs: 3_000 });
+    const a = session.runCompanionCli('get tz.offset', { timeoutMs: 1_000 }).catch((e: unknown) => e);
+    await settle(1_500);
+    expect(await a).toBeInstanceOf(Errors.ProtocolTimeoutError);
+
+    const b = await untilSettled(session.getCompanionAdcMultiplier()).catch((e: unknown) => e);
+    expect(b).toMatchObject({ name: 'CompanionCliError', reply: 'Error: unsupported' });
+  });
+
+  test("a caller's own XX| prefix comes back on the reply; a prefixed reboot is refused", async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await expect(untilSettled(session.runCompanionCli('AB|get name'))).resolves.toBe('AB|> Base');
+    await expect(session.runCompanionCli('AB|reboot')).rejects.toThrow(/never answers/);
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in')).toHaveLength(1);
+  });
+
+  test('tz.offset: a non-quarter fraction is stored and read back at print precision', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    await untilSettled(session.setCompanionTzOffset(5.125));
+    await expect(untilSettled(session.getCompanionTzOffset())).resolves.toBe(5.1);
   });
 
   test('ble.name: default, set, reset', async ({ radio, transport }) => {

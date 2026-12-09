@@ -18,14 +18,48 @@ import type { FeatureContext } from './feature';
 // "Unknown command", which surfaces as CompanionCliError with
 // `unknownCommand: true`.
 
-/** Firmware MAX_FRAME_SIZE (176) less the opcode byte. */
-export const MAX_COMPANION_CLI_COMMAND_BYTES = 175;
+/** Longest command, in UTF-8 bytes and not counting an optional `XX|`
+ *  prefix: firmware MAX_FRAME_SIZE (176) less the opcode byte and the 3-byte
+ *  correlation prefix the session adds. */
+export const MAX_COMPANION_CLI_COMMAND_BYTES = 172;
 
 /** Longest ble.name the firmware keeps (`char ble_name[32]`, NUL included). */
 export const MAX_COMPANION_BLE_NAME_BYTES = 31;
 
 /** Commands that reboot or power off the radio before it can answer. */
 const NO_REPLY_COMMANDS = new Set(['reboot', 'poweroff', 'shutdown']);
+
+/** Per-session companion CLI state: the next correlation tag. */
+export interface CompanionCliRuntime {
+  nextTag: number;
+}
+
+export function createCompanionCliRuntime(): CompanionCliRuntime {
+  return { nextTag: 0 };
+}
+
+const TAG_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
+const TAG_COUNT = TAG_CHARS.length * TAG_CHARS.length;
+
+/** The next two-character correlation tag ("00", "01", … "zz", then round). */
+function nextTag(ctx: FeatureContext): string {
+  const rt = ctx.rt.companionCli;
+  const n = rt.nextTag;
+  rt.nextTag = (n + 1) % TAG_COUNT;
+  return TAG_CHARS[Math.floor(n / TAG_CHARS.length)] + TAG_CHARS[n % TAG_CHARS.length];
+}
+
+/** Split a command the way MyMesh::handleCommand reads it: leading spaces
+ *  skipped, then an optional 3-byte `XX|` prefix when more than 4 bytes
+ *  remain. The firmware strips one prefix and reflects it onto the reply. */
+export function splitCliPrefix(command: string): { prefix: string; body: string } {
+  const trimmed = command.replace(/^ +/, '');
+  const b = Buffer.from(trimmed, 'utf8');
+  if (b.length > 4 && b[2] === 0x7c) {
+    return { prefix: b.subarray(0, 3).toString('utf8'), body: b.subarray(3).toString('utf8') };
+  }
+  return { prefix: '', body: trimmed };
+}
 
 /** CMD_RUN_CLI_COMMAND frame for `command`. */
 export function encodeRunCliCommand(command: string): Buffer {
@@ -52,24 +86,35 @@ export async function runCompanionCli(
 ): Promise<string> {
   const invalid = textHasDisallowedChar(command, 'CLI command');
   if (invalid) throw new Error(invalid);
-  const bytes = Buffer.byteLength(command, 'utf8');
+  // The reply carries no request id, so each command goes out behind a fresh
+  // `XX|` tag that the firmware reflects onto its reply (MyMesh::
+  // handleCommand, 1.18 and 1.19 alike); only the reply with our tag answers
+  // this call, so a late reply to a command that timed out cannot. A
+  // caller's own prefix is replaced by ours and put back on the reply.
+  const { prefix, body } = splitCliPrefix(command);
+  const bytes = Buffer.byteLength(body, 'utf8');
   if (bytes === 0) throw new Error('CLI command is empty');
+  // "XX|" plus fewer than 2 bytes is not long enough for the firmware to strip
+  // the tag; no companion command is that short anyway.
+  if (bytes < 2) throw new Error(`CLI command ${JSON.stringify(body)} is too short`);
   if (bytes > MAX_COMPANION_CLI_COMMAND_BYTES) {
     throw new Error(`CLI command is ${bytes} bytes, max ${MAX_COMPANION_CLI_COMMAND_BYTES}`);
   }
-  if (NO_REPLY_COMMANDS.has(command.trim())) {
-    throw new Error(`"${command.trim()}" never answers; use session.reboot() to restart the radio`);
+  if (NO_REPLY_COMMANDS.has(body.trim())) {
+    throw new Error(`"${body.trim()}" never answers; use session.reboot() to restart the radio`);
   }
   // 0 = not known yet (no DEVICE_INFO): let the radio answer.
   const verCode = ctx.state.getDeviceInfo().firmwareVerCode;
   if (verCode > 0 && verCode < 14) {
     throw new ProtocolError(ERR_CODE.UNSUPPORTED_CMD, unsupportedMessage(verCode));
   }
+  const tag = Buffer.from(`${nextTag(ctx)}|`, 'ascii');
   try {
-    const frame = await ctx.requestOrError(encodeRunCliCommand(command), RESP.CLI_REPLY, {
+    const frame = await ctx.requestOrError(encodeRunCliCommand(`${tag.toString('ascii')}${body}`), RESP.CLI_REPLY, {
       timeoutMs: opts.timeoutMs,
+      match: (f) => f.length >= 4 && f.subarray(1, 4).equals(tag),
     });
-    return decodeCliReply(frame);
+    return prefix + frame.subarray(4).toString('utf8');
   } catch (err) {
     if (err instanceof ProtocolError && err.errorCode === ERR_CODE.UNSUPPORTED_CMD) {
       throw new ProtocolError(ERR_CODE.UNSUPPORTED_CMD, unsupportedMessage(verCode));
@@ -116,28 +161,36 @@ export function parseCliDuration(text: string): number | undefined {
 
 // ---- tz.offset -----------------------------------------------------------
 
-/** `get tz.offset`: hours east of UTC. 1.19 keeps fractions (quarter hours
- *  print "%.2f", others "%.1f"); 1.18 stores an int8 and prints "%d". */
+/** `get tz.offset`: hours east of UTC, at the precision the firmware prints.
+ *  1.19 keeps fractions but prints odd quarter hours with "%.2f" and anything
+ *  else with "%.1f" (5.125 reads back as 5.1); 1.18 stores an int8 and
+ *  prints "%d". */
 export async function getTzOffset(ctx: FeatureContext): Promise<number> {
   const command = 'get tz.offset';
   const reply = await runCliChecked(ctx, command);
   return parseNumber(command, reply, getValue(command, reply));
 }
 
-/** `set tz.offset <hours>`, -12..14. Firmware 1.18 truncates a fraction to
- *  whole hours yet answers OK, so a fractional offset is read back and a
- *  mismatch rejects CompanionCliError. */
+/** `set tz.offset <hours>`, -12..14. Firmware 1.18 stores an int8: it
+ *  truncates a fraction to whole hours yet answers OK. So a fractional
+ *  offset is read back, and a reply printed without a decimal point (the
+ *  1.18 "%d" format) rejects CompanionCliError. 1.19 stores the float and
+ *  prints it to one decimal (two for odd quarter hours), so the read-back
+ *  is compared only to that precision. */
 export async function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
     throw new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`);
   }
   await runCliChecked(ctx, `set tz.offset ${hours}`);
   if (Number.isInteger(hours)) return;
-  const stored = await getTzOffset(ctx);
-  if (Math.abs(stored - hours) > 0.005) {
+  const command = 'get tz.offset';
+  const reply = await runCliChecked(ctx, command);
+  const printed = getValue(command, reply);
+  const stored = parseNumber(command, reply, printed);
+  if (!printed.includes('.') || Math.abs(stored - hours) > 0.05 + 1e-6) {
     throw new CompanionCliError(
       `set tz.offset ${hours}`,
-      `> ${stored}`,
+      reply,
       `radio stored ${stored}: this firmware keeps whole hours only (fractional tz.offset needs 1.19+)`,
     );
   }
@@ -160,12 +213,19 @@ export interface SetBleNameResult {
 
 /** `set ble.name <name>`, or bare `set ble.name` (name null or '') to go
  *  back to "MeshCore-<node name>". The firmware refuses `[ ] \ : , ? *`
- *  ("Error, bad chars") and keeps 31 bytes; both are checked here first. */
+ *  ("Error, bad chars") and keeps 31 bytes; both are checked here first, and
+ *  so are control characters (tab, LF and CR included), which the firmware
+ *  would store but which have no place in a BLE name. */
 export async function setBleName(ctx: FeatureContext, name: string | null): Promise<SetBleNameResult> {
   const reset = name === null || name === '';
   if (!reset) {
-    if (/[[\]\\:,?*]/.test(name))
+    if (/[[\]\\:,?*]/.test(name)) {
       throw new RangeError(`BLE name ${JSON.stringify(name)} has a character from [ ] \\ : , ? *`);
+    }
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+    if (/[\u0000-\u001f\u007f]/.test(name)) {
+      throw new RangeError(`BLE name ${JSON.stringify(name)} has a control character`);
+    }
     const bytes = Buffer.byteLength(name, 'utf8');
     if (bytes > MAX_COMPANION_BLE_NAME_BYTES) {
       throw new RangeError(`BLE name is ${bytes} bytes, max ${MAX_COMPANION_BLE_NAME_BYTES}`);
@@ -174,8 +234,9 @@ export async function setBleName(ctx: FeatureContext, name: string | null): Prom
   const command = reset ? 'set ble.name' : `set ble.name ${name}`;
   const reply = await runCliChecked(ctx, command);
   // "> BLE name is now <name> (reboot to apply)" /
-  // "> BLE name reset to <prefix><node name> (reboot to apply)"
-  const m = /^> BLE name (?:is now|reset to) (.*) \(reboot to apply\)$/.exec(reply);
+  // "> BLE name reset to <prefix><node name> (reboot to apply)". `s`: the node
+  // name in a reset reply is whatever the radio holds.
+  const m = /^> BLE name (?:is now|reset to) (.*) \(reboot to apply\)$/s.exec(reply);
   if (!m) throw new CompanionCliError(command, reply, 'unexpected reply');
   return { name: m[1], rebootRequired: true };
 }

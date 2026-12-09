@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { AdminSessionStore } from '../../src/features/adminSessions';
 import { createChannelsRuntime } from '../../src/features/channels';
+import { createCompanionCliRuntime } from '../../src/features/companionCli';
 import { createContactsIterRuntime } from '../../src/features/contacts';
 import { createDeviceAdminRuntime } from '../../src/features/deviceAdmin';
 import { createDmRuntime } from '../../src/features/directMessages';
@@ -82,6 +83,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
       adminCorr: createAdminCorrRuntime(),
       replyOrder: createReplyOrderRuntime(),
       telemSubs: createTelemetrySubsRuntime(),
+      companionCli: createCompanionCliRuntime(),
     },
     getTransportState: () => 'connected',
     contactsSync: () => {},
