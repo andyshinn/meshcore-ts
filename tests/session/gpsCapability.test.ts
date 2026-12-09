@@ -5,6 +5,16 @@ import { deliver, makeSession } from '../support/harness.js';
 const RESP_CUSTOM_VARS = 0x15;
 const gpsOn = (): Buffer => Buffer.concat([Buffer.from([RESP_CUSTOM_VARS]), Buffer.from('gps:1', 'utf8')]);
 
+/** Answer the handshake's GET_CUSTOM_VARS probe with no settings. Left
+ *  unanswered, the probe holds custom-vars reads off (see requestCustomVars). */
+async function answerProbe(transport: ReturnType<typeof makeSession>['transport']): Promise<void> {
+  for (let i = 0; i < 300 && !transport.sent.some((f) => f[0] === 0x28); i++) {
+    await vi.advanceTimersByTimeAsync(50);
+  }
+  expect(transport.sent.some((f) => f[0] === 0x28)).toBe(true);
+  deliver(transport, Buffer.from([RESP_CUSTOM_VARS]));
+}
+
 // A RESP_CUSTOM_VARS that resolves a waiter just before the link drops must
 // not put back the `gps` capability the teardown cleared.
 describe('a custom-vars reply racing a disconnect', () => {
@@ -30,7 +40,8 @@ describe('a custom-vars reply racing a disconnect', () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession({ syncTimeOnConnect: false });
     transport.setState('connected');
-    // Let the handshake give up on its unanswered steps.
+    await answerProbe(transport);
+    // Let the handshake give up on its other unanswered steps.
     await vi.advanceTimersByTimeAsync(30_000);
     expect(session.getSyncProgress().phase).toBe('done');
     session.watchRadioSettings({ intervalMs: 10_000 });
@@ -46,6 +57,7 @@ describe('a custom-vars reply racing a disconnect', () => {
   });
 });
 
+const RESP_OK = 0x00;
 const RESP_ERR = 0x01;
 const CMD_GET_CUSTOM_VARS = 0x28;
 const CMD_GET_CONTACTS = 0x04;
@@ -162,6 +174,46 @@ describe('the handshake GPS probe', () => {
     expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
   });
 
+  it('after the probe is given up on, a retry is held off until the late probe reply arrives', async () => {
+    const { session, transport } = await untilProbeSent();
+    const first = session.requestCustomVars();
+    first.catch(() => {});
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(first).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+
+    // An immediate retry would take the probe's late reply as its own.
+    await expect(session.requestCustomVars()).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+
+    deliver(transport, gpsOff()); // the probe's reply, very late
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.state.getDeviceCapabilities().gps).toBe(true);
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+
+    const retry = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
+    deliver(transport, gpsOn());
+    await expect(retry).resolves.toEqual({ gps: '1' });
+  });
+
+  it("after the probe is given up on, a later command's RESP_OK ends the hold on reads", async () => {
+    const { session, transport } = await untilProbeSent();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(session.requestCustomVars()).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+
+    const set = session.setCustomVar('gps', '1');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, Buffer.from([RESP_OK]));
+    await expect(set).resolves.toBe(true);
+
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
+    deliver(transport, gpsOn());
+    await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
   it('a RESP_CONTACTS_START not answering a GET_CONTACTS written after the probe keeps the probe waiting', async () => {
     const { session, transport } = await untilProbeSent();
     expect(transport.sent.some((f) => f[0] === CMD_GET_CONTACTS)).toBe(false);
@@ -273,6 +325,7 @@ describe('requestCustomVars() racing a listener that disconnects', () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession({ syncTimeOnConnect: false });
     transport.setState('connected');
+    await answerProbe(transport);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(session.getSyncProgress().phase).toBe('done');
     session.events.on('customVars', () => transport.setState('idle'));

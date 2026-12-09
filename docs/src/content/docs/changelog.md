@@ -78,7 +78,10 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   disconnect. A reply that lands as the link drops, after a disconnect or
   after `stop()` is not applied, and a listener that drops the link part-way
   stops the rest of it. A `requestCustomVars()` made while the handshake's
-  read is pending waits for that read to settle, then gets its own reply. `deviceCapabilities` is emitted when it changes. See
+  read is pending waits for that read to settle, then gets its own reply.
+  If the radio leaves that read unanswered for 10 s, `requestCustomVars()`
+  rejects `ProtocolTimeoutError` until the late reply arrives, the radio
+  answers another command, or the link drops. `deviceCapabilities` is emitted when it changes. See
   [GPS availability](../guides/events-and-state/#gps-availability).
 - **Deleting a message from the session store now sticks.**
   `session.state.removeMessage(id, { suppress? })` drops a message and, by
