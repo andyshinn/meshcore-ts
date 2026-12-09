@@ -66,6 +66,31 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   gyrometer). `Features.SubscribeTelemetryOptions` and
   `Features.UnsubscribeTelemetryOptions` type the options.
 
+- **Typed helpers for the radio's own CLI.** Over `runCli`, the session can
+  now read and change the settings firmware 1.19 added to the companion CLI:
+  `getCompanionTzOffset` / `setCompanionTzOffset` (fractional offsets),
+  `getCompanionBleName` / `setCompanionBleName`, `getCompanionAdcMultiplier` /
+  `setCompanionAdcMultiplier`, `getCompanionBuzzer` / `setCompanionBuzzer`,
+  and the GPS family (`getCompanionGpsStatus`, `setCompanionGpsEnabled`,
+  `getCompanionGpsPeriod` / `setCompanionGpsPeriod`,
+  `getCompanionGpsFirstFixTimeout` / `setCompanionGpsFirstFixTimeout`,
+  `getCompanionGpsFix`, `companionGpsOnce`, `companionGpsSync`,
+  `getCompanionGpsFixStats`, `getCompanionGpsDiag`). An error reply, or one a
+  helper can't parse, rejects the new `Errors.CompanionCliError`, with
+  `command`, the firmware's `reply`, and `unknownCommand: true` when the
+  firmware or board lacks the key (a 1.19 key on 1.18, `buzzer` on a board
+  without one). `setCompanionTzOffset` reads a fractional offset back and
+  rejects on 1.18, which keeps whole hours; on 1.19 the value reads back at
+  the precision the radio prints (5.125 as 5.1). `setCompanionBleName`
+  refuses `[ ] \ : , ? *`, control characters and names over 31 UTF-8 bytes
+  (`Features.MAX_COMPANION_BLE_NAME_BYTES`) before sending. Types:
+  `Features.CompanionGpsStatus`, `CompanionGpsFix`, `CompanionGpsFixStats`,
+  `SetBleNameResult`. See
+  [Typed CLI helpers](../guides/events-and-state/#typed-cli-helpers).
+- **`Protocol.ERR_EVENT`** names the bits of the status `Error events` field:
+  `FULL`, `CAD_TIMEOUT`, `STARTRX_TIMEOUT` and `DIAG1`. They stay set until
+  the node reboots or an admin runs `clear stats`.
+
 ### Changed
 
 - **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
@@ -95,6 +120,35 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   still deferred a microtask; a `stop()` in the same tick as `start()` now
   fails in-flight requests as it does for any connection.
 
+- **`runCli` reply tags start at random and are held back after a timeout.**
+  Every session started at tag `00`, and a tag was free again as soon as its
+  command timed out, so a late reply could answer a newer command that reused
+  the tag: the first commands of the next session on the same radio, or a
+  command after the counter wrapped. Each session now starts at a random tag,
+  and a tag whose command got no reply (timeout, abort after the write,
+  dropped link) is held back for 5 minutes
+  (`Features.LOCAL_CLI_TAG_QUARANTINE_MS`). The reply carries only the tag, so
+  a stale reply from an earlier session can still match by chance (about 1 in
+  3844).
+- **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
+  and `encodeTelemetryMinDeltas` rounded each `delta` to the type's
+  resolution, so a switch `delta` of 0.6 went out as 1 and the node's strict
+  `>` check never pushed a 0 → 1 change. They now truncate, as the firmware's
+  `LPPData::putFloat` does, which pushes exactly when a reading moves by more
+  than `delta`.
+
+### Docs
+
+- Repeater and sensor login roles: what guest, read-only and admin logins may
+  request, and that a sensor withholds location from a login with its shared
+  read-only password, not from a client saved in its ACL as read-only, so
+  `role === 'readOnly'` alone doesn't say whether GPS comes back.
+- The 162-byte on-air limit on a 1.19 repeater's CLI reply (a longer one is
+  never sent, so `repeaterSendCli` times out), the `ERR_EVENT` flags, and
+  the dup counters saturating at 65535.
+- A subscription whose watched values stay within their thresholds of 0 gets
+  no initial push.
+
 ### For consumers
 
 - **`runCli` resolves `'Unknown command'` rather than rejecting** when the
@@ -116,7 +170,7 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
   `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
   count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
-  `Error events` (`ERR_EVENT_DIAG1`) means a v1.19 repeater dropped an inbound
+  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater dropped an inbound
   text that failed its UTF-8 check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
@@ -150,6 +204,9 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **`subscribeTelemetry` and `unsubscribeTelemetry` reject when no radio is
   attached**, including after `stop()` with the transport still open, and
   send nothing.
+- **The typed CLI helpers reject on error replies; `runCli` still doesn't.**
+  Catch `Errors.CompanionCliError` and check `unknownCommand` to tell
+  firmware without the key from a refused value.
 - **`timeoutSecs` must be at least 1.** A node handed 0 replaces its
   subscription with one that has already expired, then answers as if it had
   refused.
