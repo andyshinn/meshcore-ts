@@ -23,6 +23,8 @@ import type {
   RepeaterTelemetrySnapshot,
   SyncProgress,
   TelemetryPolicy,
+  TelemetryPushEvent,
+  TelemetrySubscriptionEndedEvent,
   TransportState,
 } from '../model/types';
 import type { MeshSource } from '../protocol/frame';
@@ -110,6 +112,12 @@ export interface MeshCoreEventMap {
   radioSettings: (settings: RadioSettings) => void;
   repeaterStatus: (snap: RepeaterStatusSnapshot) => void;
   repeaterTelemetry: (snap: RepeaterTelemetrySnapshot) => void;
+  /** A telemetry push from a subscribed repeater or sensor
+   *  (`session.subscribeTelemetry`), routed by its push tag. */
+  telemetryPush: (push: TelemetryPushEvent) => void;
+  /** A telemetry subscription stopped being tracked; pushes carrying its tag
+   *  are dropped from now on. Not emitted when a renewal replaces it. */
+  telemetrySubscriptionEnded: (e: TelemetrySubscriptionEndedEvent) => void;
   pathLearned: (event: PathLearnedEvent) => void;
   deviceIdentity: (identity: DeviceIdentity) => void;
   autoAddConfig: (cfg: AutoAddConfig) => void;
@@ -154,6 +162,8 @@ export const EventName = {
   RADIO_SETTINGS: 'radioSettings',
   REPEATER_STATUS: 'repeaterStatus',
   REPEATER_TELEMETRY: 'repeaterTelemetry',
+  TELEMETRY_PUSH: 'telemetryPush',
+  TELEMETRY_SUBSCRIPTION_ENDED: 'telemetrySubscriptionEnded',
   PATH_LEARNED: 'pathLearned',
   DEVICE_IDENTITY: 'deviceIdentity',
   AUTO_ADD_CONFIG: 'autoAddConfig',

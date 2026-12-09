@@ -432,6 +432,45 @@ export interface RepeaterTelemetrySnapshot {
   }>;
 }
 
+/** An active telemetry subscription (`session.subscribeTelemetry`): the node
+ *  pushes its telemetry whenever a monitored value moves past its min delta,
+ *  until `expiresAt`. */
+export interface TelemetrySubscription {
+  contactKey: string;
+  /** The u32 the node prefixes every push with (also on `telemetryPush`). */
+  pushTag: number;
+  /** Seconds the node granted (a 1.19 repeater clamps to 3600). */
+  expirySecs: number;
+  /** Local clock (ms since epoch) when the node stops pushing: when the grant
+   *  arrived + `expirySecs`. */
+  expiresAt: number;
+  /** Flood-scope region name the node pushes in. */
+  scope: string;
+}
+
+/** One unsolicited telemetry push from a subscribed repeater or sensor. */
+export interface TelemetryPushEvent {
+  contactKey: string;
+  /** The push tag it carried. */
+  pushTag: number;
+  /** The node's RTC time of the reading, unix seconds. */
+  timestamp: number;
+  /** Local clock (ms since epoch) when the push arrived. */
+  receivedAt: number;
+  payloadHex: string;
+  fields: RepeaterTelemetrySnapshot['fields'];
+}
+
+/** Why a telemetry subscription stopped being tracked: `'expired'` (its time
+ *  ran out), `'unsubscribed'` (`unsubscribeTelemetry`), `'stopped'`
+ *  (`session.stop()`). */
+export type TelemetrySubscriptionEndReason = 'expired' | 'unsubscribed' | 'stopped';
+
+export interface TelemetrySubscriptionEndedEvent {
+  contactKey: string;
+  reason: TelemetrySubscriptionEndReason;
+}
+
 /** Summary of a completed CMD_GET_CONTACTS iteration, carried by the
  *  `contactsSynced` event. */
 export interface ContactsSyncedSummary {

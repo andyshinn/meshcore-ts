@@ -9,7 +9,7 @@ import {
   CLI_STALE_REPLY_WINDOW_MS,
   SELF_TELEMETRY_TIMEOUT_MS,
 } from '../model/timeouts';
-import type { CliSendPhase, Contact, ContactKind } from '../model/types';
+import type { CliSendPhase, Contact, ContactKind, TelemetrySubscription } from '../model/types';
 import { ANON_REQ_TYPE, ERR_CODE, PUSH, REQ_TYPE, RESP, STATS_TYPE, TXT_TYPE } from '../protocol/codes';
 import {
   type AclEntry,
@@ -42,12 +42,21 @@ import {
   parseTraceData,
   type TraceData,
 } from '../protocol/repeater';
+import {
+  buildSubscribeReqData,
+  buildUnsubscribeReqData,
+  parseSubscribeReply,
+  type SubscribeReply,
+  TELEM_SUBSCRIBE_MAX_SECS,
+  type TelemetryMinDelta,
+} from '../protocol/telemetrySubscription';
 import type { AdminMode, AdminRole } from './adminSessions';
 import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite, encodeResetPath } from './contacts';
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import { markNextReplyMaybeTaken, nextReplySeq, type SentWaiter } from './replyOrder';
+import * as telemetrySubscriptions from './telemetrySubscriptions';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -907,6 +916,119 @@ export async function repeaterRequestAvgMinMax(
   return parsed;
 }
 
+/** Options for {@link subscribeTelemetry}. */
+export interface SubscribeTelemetryOptions {
+  /** Values to watch: the node pushes when any of them moves past its delta. */
+  minDeltas: readonly TelemetryMinDelta[];
+  /** Requested length, seconds (1..65535). Default 3600
+   *  (`Protocol.TELEM_SUBSCRIBE_MAX_SECS`, the most a 1.19 repeater grants). */
+  timeoutSecs?: number;
+  /** u32 to tag pushes with. Default: a random tag ≥ 0x80000000 that can't
+   *  collide with the radio's request tags. Must not belong to another
+   *  contact's subscription. */
+  pushTag?: number;
+  /** How long to wait for the node's reply. Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
+  replyTimeoutMs?: number;
+  /** Abort the wait for the reply (the request may already be on the air). */
+  signal?: AbortSignal;
+}
+
+/** What the node answered to a SUBSCRIBE. */
+export interface SubscribeTelemetryResult extends SubscribeReply {
+  /** The push tag this request carried. */
+  pushTag: number;
+  /** Local clock (ms since epoch) when the granted subscription ends; null when refused. */
+  expiresAt: number | null;
+}
+
+/** Subscribe to a repeater's (firmware 1.19+) or sensor's (1.18+) telemetry
+ *  with REQ_TYPE_SUBSCRIBE. Needs a login with the read-only role or better.
+ *  While granted, the node re-reads its telemetry every minute and pushes it
+ *  when a value in `minDeltas` has moved past its delta since the last push;
+ *  each push surfaces as a `telemetryPush` event. A node holds one
+ *  subscription per client, so subscribing again renews/replaces it.
+ *
+ *  Resolves the node's answer: `granted: false` (expiry 0) means it refused —
+ *  it has no flood-scope region to push in, or rejected the deltas. Rejects
+ *  when there is no reply: firmware before 1.19 (repeaters), a guest or
+ *  missing login, or the node out of reach all look the same. Rejects with
+ *  RangeError for bad options, before anything is sent. */
+export async function subscribeTelemetry(
+  ctx: FeatureContext,
+  contactKey: string,
+  opts: SubscribeTelemetryOptions,
+): Promise<SubscribeTelemetryResult> {
+  const pushTag = opts.pushTag ?? telemetrySubscriptions.newPushTag(ctx);
+  const reqData = buildSubscribeReqData({
+    pushTag,
+    timeoutSecs: opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS,
+    minDeltas: opts.minDeltas,
+  });
+  if (telemetrySubscriptions.pushTagInUseElsewhere(ctx, pushTag, contactKey)) {
+    throw new RangeError(`push tag ${pushTag} already belongs to another contact's telemetry subscription`);
+  }
+  const contact = lookupRepeaterContact(ctx, contactKey);
+  if (!contact.ok) throw new Error(contact.error);
+  const timeoutMs = opts.replyTimeoutMs ?? ADMIN_REPLY_TIMEOUT_MS;
+  const ticket = telemetrySubscriptions.beginSubscribe(ctx, contactKey, pushTag);
+  let body: Buffer;
+  try {
+    body = await sendBinaryReq(ctx, contactKey, reqData, { timeoutMs, signal: opts.signal });
+  } catch (err) {
+    telemetrySubscriptions.completeSubscribe(ctx, ticket, null);
+    if (err instanceof Error && /timed out/.test(err.message)) {
+      throw new Error(
+        `telemetry subscribe to ${contactKey}: no reply within ${timeoutMs}ms (repeaters before firmware 1.19 ` +
+          'ignore SUBSCRIBE, and nodes ignore it without a read-only login or better)',
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+  const reply = parseSubscribeReply(body);
+  const tracked = telemetrySubscriptions.completeSubscribe(ctx, ticket, reply);
+  if (!reply) throw new Error(`telemetry subscribe to ${contactKey}: reply too short (${body.length}B)`);
+  if (!reply.granted) return { ...reply, pushTag, expiresAt: null };
+  const expiresAt = tracked?.pushTag === pushTag ? tracked.expiresAt : Date.now() + reply.expirySecs * 1000;
+  return { ...reply, pushTag, expiresAt };
+}
+
+/** Options for {@link unsubscribeTelemetry}. */
+export interface UnsubscribeTelemetryOptions {
+  /** How long to wait for the node's reply. Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
+  replyTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** End a telemetry subscription with REQ_TYPE_UNSUBSCRIBE. Local tracking stops
+ *  at once (`telemetrySubscriptionEnded` with `'unsubscribed'` fires when one
+ *  was granted, and pushes still in flight are dropped); the request is sent
+ *  even when nothing is tracked, e.g. to clear one left by an earlier session.
+ *  Resolves when the node confirms; rejects when it doesn't answer. */
+export async function unsubscribeTelemetry(
+  ctx: FeatureContext,
+  contactKey: string,
+  opts: UnsubscribeTelemetryOptions = {},
+): Promise<void> {
+  const contact = lookupRepeaterContact(ctx, contactKey);
+  if (!contact.ok) throw new Error(contact.error);
+  telemetrySubscriptions.endSubscription(ctx, contactKey, 'unsubscribed');
+  await sendBinaryReq(ctx, contactKey, buildUnsubscribeReqData(), {
+    timeoutMs: opts.replyTimeoutMs,
+    signal: opts.signal,
+  });
+}
+
+/** The granted telemetry subscription tracked for a contact, or null. */
+export function getTelemetrySubscription(ctx: FeatureContext, contactKey: string): TelemetrySubscription | null {
+  return telemetrySubscriptions.getSubscription(ctx, contactKey);
+}
+
+/** Every granted telemetry subscription being tracked. */
+export function getTelemetrySubscriptions(ctx: FeatureContext): TelemetrySubscription[] {
+  return telemetrySubscriptions.listSubscriptions(ctx);
+}
+
 /** Options for {@link repeaterSendCli}. */
 export interface RepeaterCliOptions {
   /** Wait for the repeater's CLI reply. Default `true` — current behavior.
@@ -1247,7 +1369,12 @@ export const repeaterAdminFeature: Feature = {
     }
     if (code === PUSH.BINARY_RESPONSE) {
       const parsed = parseBinaryResponse(frame);
-      if (parsed) ctx.admin.resolveTag(parsed.tagHex, parsed.payload);
+      if (!parsed) return;
+      // A request awaiting this tag always wins; an unmatched frame may be a
+      // telemetry subscription push (its tag is the subscription's push tag).
+      if (ctx.admin.resolveTag(parsed.tagHex, parsed.payload)) return;
+      if (telemetrySubscriptions.routeTelemetryPush(ctx, parsed.tagHex, parsed.payload)) return;
+      ctx.log.debug(`unmatched binary response tag=${parsed.tagHex} (${parsed.payload.length}B) dropped`);
       return;
     }
     if (code === PUSH.TRACE_DATA) {
