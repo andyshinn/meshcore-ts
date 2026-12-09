@@ -11,7 +11,6 @@ import {
 } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import type { MeshCoreSession } from '../../../src/index.js';
-import { faultReplyTo } from './support/faults';
 import { advanceUntil, type Connected, connect, keyOf, settle, test } from './support/mockRadio';
 
 // A repeater's answer that turns up after the session gave up on it, while a
@@ -170,7 +169,7 @@ describe('tag-matched responses', () => {
     const { session, key, hill } = await loggedIn({ world, radio, transport });
     scriptRequests(hill, REQ_TYPE.GET_OWNER_INFO, ['owner'], [0]);
 
-    faultReplyTo(radio, transport.faults, 'SEND_STATUS_REQ', { delayMs: 7_000 });
+    transport.faults.replyTo('SEND_STATUS_REQ', { delay: 7_000 });
     await expect(session.sendStatusReq(key)).resolves.toEqual({ ok: true });
     await settle(5_000);
 

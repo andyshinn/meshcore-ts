@@ -1,7 +1,6 @@
 import { type GpsSensorSettings, gpsSensorSettings, type MockRadio } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
-import { ReconnectableTransport } from './support/reconnectable';
 
 // watchRadioSettings(): a GET_CUSTOM_VARS poll for settings that change on
 // the device itself (the GPS toggle on the radio's screen), which firmware
@@ -112,14 +111,13 @@ describe('on a radio with GPS settings', () => {
     expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
   });
 
-  gpsTest('stops while disconnected and resumes after a reconnect', async ({ radio }) => {
-    const transport = new ReconnectableTransport(radio);
+  gpsTest('stops while disconnected and resumes after a reconnect', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     session.watchRadioSettings({ intervalMs: 10_000 });
     await settle(10_000);
     expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
 
-    transport.disconnect();
+    transport.faults.disconnect();
     await settle(60_000);
     expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
 

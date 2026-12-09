@@ -1,7 +1,6 @@
 import { describe, expect, onTestFinished } from 'vitest';
 import { Errors, MeshCoreSession } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
-import { ReconnectableTransport } from './support/reconnectable';
 
 // The transport lifecycle as the session sees it: a link the radio drops
 // (`faults.disconnect()`), what that does to session state and to requests in
@@ -120,17 +119,16 @@ describe('the radio drops the link', () => {
 });
 
 describe('reconnect', () => {
-  test('a fresh link runs the handshake again and picks up what changed meanwhile', async ({ world, radio }) => {
+  test('a fresh link runs the handshake again and picks up what changed meanwhile', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     const bob = world.companion({ name: 'Bob' });
     const carol = world.companion({ name: 'Carol' });
     world.link(radio, alice, { snr: 8, rssi: -80 });
     radio.knows(alice, bob);
-    const transport = new ReconnectableTransport(radio);
     const { session, events } = await connect({ radio, transport });
-    const firstLink = transport.current.connection.id;
+    const firstLink = transport.connection.id;
 
-    transport.disconnect();
+    transport.faults.disconnect();
     await settle(0);
     expect(session.getTransportState()).toBe('idle');
 
@@ -149,7 +147,7 @@ describe('reconnect', () => {
       what: 'the second drain',
     });
 
-    expect(transport.current.connection.id).not.toBe(firstLink);
+    expect(transport.connection.id).not.toBe(firstLink);
     expect(events.of('transportState')).toEqual([['connected']]);
     expect(radio.frameLog.ofType('DEVICE_QUERY', 'in').filter((f) => f.seq > after)).toHaveLength(1);
     expect(radio.frameLog.ofType('APP_START', 'in').filter((f) => f.seq > after)).toHaveLength(1);
@@ -170,14 +168,13 @@ describe('reconnect', () => {
     expect(radio.state.offlineQueue).toHaveLength(0);
   });
 
-  test('requests made after the reconnect get their own replies', async ({ radio }) => {
-    const transport = new ReconnectableTransport(radio);
+  test('requests made after the reconnect get their own replies', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     // A reply still on its way when the link drops is lost with the link.
-    transport.current.faults.delay = '3s';
+    transport.faults.replyTo('GET_DEVICE_TIME', { delay: '3s' });
     const lost = outcome(session.getDeviceTime());
     await settle(100);
-    transport.disconnect();
+    transport.faults.disconnect();
     await settle(0);
     expect(await lost).toEqual({ error: new Error('transport disconnected') });
 
@@ -190,7 +187,7 @@ describe('reconnect', () => {
     const fresh = outcome(session.getDeviceTime());
     await advanceUntil(() => radio.frames.some((f) => f.seq > asked && f.type === 'CURR_TIME'), { what: 'CURR_TIME' });
     const [reply] = radio.frameLog.ofType('CURR_TIME', 'out').filter((f) => f.seq > asked);
-    expect(await fresh).toEqual({ value: (reply.frame as { epochSecs: number }).epochSecs });
+    expect(await fresh).toEqual({ value: reply.frame.epochSecs });
   });
 });
 
@@ -199,9 +196,8 @@ describe('reconnect during the handshake', () => {
   // have finished (it takes 40 × 50 ms). The old handshake must not carry on
   // beside the new one: the radio sees one channel enumeration, one battery /
   // clock / drain round, and `syncProgress` follows one counter.
-  test('runs one handshake, with progress that never moves backwards', async ({ world, radio }) => {
+  test('runs one handshake, with progress that never moves backwards', async ({ world, radio, transport }) => {
     radio.knows(world.companion({ name: 'Alice' }));
-    const transport = new ReconnectableTransport(radio);
     const session = new MeshCoreSession({ transport });
     const progress: { phase: string; channels: number }[] = [];
     session.events.on('syncProgress', (p) => progress.push({ phase: p.phase, channels: p.channels.done }));
@@ -209,7 +205,7 @@ describe('reconnect during the handshake', () => {
     onTestFinished(() => session.stop());
 
     await advanceUntil(() => session.getSyncProgress().channels.done >= 10, { what: 'channel slot 10' });
-    transport.disconnect();
+    transport.faults.disconnect();
     await settle(0);
     progress.length = 0;
     const after = radio.frameLog.lastSeq;
