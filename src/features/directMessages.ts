@@ -87,6 +87,10 @@ export interface CliSendMeta {
    *  was aborted). A disconnect then reports nothing for its tombstone: the
    *  send's fate is no longer news to the caller. */
   isSettled?: () => boolean;
+  /** True once the repeater's reply arrived. The reply proves the send went
+   *  out, so a later 'failed' (a RESP_ERR or a disconnect reaching its FIFO
+   *  slot after a lost RESP_SENT) is not this send's and is not reported. */
+  isAnswered?: () => boolean;
 }
 
 /** Per-session DM send/ack state (was the module-level dmSendQueue /
@@ -601,6 +605,7 @@ function reportCliState(
   reason?: string,
   error?: Error,
 ): void {
+  if (state === 'failed' && cli.isAnswered?.()) return;
   cli.onState?.(state, reason, error);
   ctx.events.emit('cliSendState', { id, contactKey: cli.contactKey, state });
 }
@@ -619,7 +624,12 @@ export function failOldestDmSend(ctx: FeatureContext, reason: string | Error, ot
   const text = error ? error.message : (reason as string);
   const head = ctx.rt.dm.dmSendQueue[0];
   const lateCli = head?.tombstone ? head.lateCli : undefined;
-  const ambiguous = othersWaiting || ctx.rt.dm.dmSendQueue.length > 1;
+  // Any command written after the tombstone could own this RESP_ERR — even one
+  // no longer waiting (a getContactByKey that timed out leaves no waiter but
+  // can still be answered late) — so only a tombstone that is the newest
+  // stamped write takes it.
+  const newerWrites = head !== undefined && ctx.rt.replyOrder.next - 1 > head.seq;
+  const ambiguous = othersWaiting || newerWrites || ctx.rt.dm.dmSendQueue.length > 1;
   const messageId = takeDmSend(ctx)?.id;
   if (!messageId) {
     // A CLI send whose RESP_SENT wait timed out: this late RESP_ERR, which its

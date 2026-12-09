@@ -1008,6 +1008,7 @@ export async function repeaterSendCli(
   // below can settle the promise.
   let cleanup = (): void => {};
   let settled = false;
+  let answered = false;
   let failWait = (_err: Error): void => {};
   let onSendState: NonNullable<directMessages.CliSendMeta['onState']> = () => {};
   const wait = new Promise<string>((resolve, reject) => {
@@ -1075,6 +1076,7 @@ export async function repeaterSendCli(
     entry = {
       pubKeyPrefixHex: prefix,
       resolve: (text) => {
+        answered = true;
         cleanup();
         resolve(text);
       },
@@ -1102,6 +1104,7 @@ export async function repeaterSendCli(
     contactKey,
     onState: onSendState,
     isSettled: () => settled,
+    isAnswered: () => answered,
   });
   // Fire the write off and hand `wait` straight back, the same shape
   // sendTaggedReq uses. Awaiting the write here would suspend before anything

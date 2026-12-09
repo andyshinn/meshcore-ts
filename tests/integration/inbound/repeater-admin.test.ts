@@ -269,6 +269,54 @@ describe('repeater administration', () => {
     await expect(lookup).resolves.toBeNull();
   });
 
+  it("a timed-out getContactByKey's late RESP_ERR does not fail a tombstoned CLI send (#4)", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+
+    const cli = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const lookup = session.getContactByKey('bb'.repeat(32));
+    // The CLI send's RESP_SENT is lost: its slot turns tombstone at 5 s, and the
+    // lookup gives up (no waiter left) at 6 s.
+    await vi.advanceTimersByTimeAsync(5_100);
+    await expect(lookup).resolves.toBeNull();
+
+    deliver(transport, Buffer.from([0x01, 0x02])); // the lookup's late NOT_FOUND
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, cliReply(PREFIX, 'v1.2.3'));
+    await expect(cli).resolves.toBe('v1.2.3');
+  });
+
+  it("an answered CLI command is not reported 'failed' when its RESP_SENT was lost (#4)", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+    const states: string[] = [];
+    session.events.on('cliSendState', (e) => states.push(e.state));
+
+    // Disconnect while the send slot is still live.
+    const a = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, cliReply(PREFIX, 'v1.2.3'));
+    await expect(a).resolves.toBe('v1.2.3');
+    session.stop();
+    expect(states).toEqual([]);
+
+    // A RESP_ERR landing on its tombstone.
+    const b = makeSession();
+    b.session.state.upsertContact(repeater());
+    b.session.events.on('cliSendState', (e) => states.push(e.state));
+    const p = b.session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(b.transport, cliReply(PREFIX, 'v1.2.3'));
+    await expect(p).resolves.toBe('v1.2.3');
+    await vi.advanceTimersByTimeAsync(5_100);
+    deliver(b.transport, Buffer.from([0x01, 0x02]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(states).toEqual([]);
+  });
+
   it('cancels an in-flight CLI command via AbortSignal', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { session, transport } = makeSession();
