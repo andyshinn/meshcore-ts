@@ -187,9 +187,11 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   NOT_FOUND (0x02) (repeater is not in the radio contacts)`, or
   `TABLE_FULL (0x03)` when the radio couldn't queue the packet. A disconnect
   before the radio confirmed the send now rejects with
-  `CLI send failed: <reason>`. A `RESP_ERR` after the 5 s send confirmation
-  wait still rejects the command, unless another command is also waiting and
-  could own it. `RESP_SENT` still doesn't resolve the command; only the
+  `CLI send failed: <reason>`, and so does a `RESP_ERR`, as long as it comes
+  within 10 s of the send (the 5 s confirmation wait plus 5 s for a late
+  answer) and no other command is also waiting and could own it. Later than
+  that, the command waits out its reply timeout, and a disconnect rejects it
+  with the plain disconnect reason. `RESP_SENT` still doesn't resolve the command; only the
   repeater's reply does. (#4)
 
 ### For consumers
