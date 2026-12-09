@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Models } from '../../../src/index.js';
+import { ProtocolError } from '../../../src/model/errors';
 import { deliver, flush, makeSession } from '../../support/harness';
 
 const PK = 'aa'.repeat(32);
@@ -232,6 +233,40 @@ describe('repeater administration', () => {
 
     expect(states).toEqual([{ contactKey: `c:${PK}`, state: 'sent' }]);
     expect(messageStates).toHaveLength(0); // no junk on the DM channel
+  });
+
+  it('rejects a reply-expecting CLI command at once when the radio answers RESP_ERR (#4)', async () => {
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+
+    const p = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    deliver(transport, Buffer.from([0x01, 0x02])); // RESP_ERR ERR_CODE_NOT_FOUND
+    const err = await p.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).errorCode).toBe(0x02);
+    expect((err as Error).message).toMatch(/^CLI send failed: radio rejected send: NOT_FOUND \(0x02\)/);
+
+    // A bare one-byte RESP_ERR still settles it, without an error code.
+    const bare = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    deliver(transport, Buffer.from([0x01]));
+    await expect(bare).rejects.toThrow('CLI send failed: radio rejected send: no error code');
+  });
+
+  it("a later getContactByKey does not take the CLI send's RESP_ERR (#4)", async () => {
+    const { session, transport } = makeSession();
+    session.state.upsertContact(repeater());
+
+    const cli = session.repeaterSendCli(`c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    const lookup = session.getContactByKey('bb'.repeat(32));
+    await flush();
+
+    deliver(transport, Buffer.from([0x01, 0x02])); // the CLI send's NOT_FOUND
+    await expect(cli).rejects.toThrow(/NOT_FOUND/);
+    deliver(transport, Buffer.from([0x01, 0x02])); // the lookup's own NOT_FOUND
+    await expect(lookup).resolves.toBeNull();
   });
 
   it('cancels an in-flight CLI command via AbortSignal', async () => {

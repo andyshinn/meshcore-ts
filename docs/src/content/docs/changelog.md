@@ -176,6 +176,20 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - A subscription whose watched values stay within their thresholds of 0 gets
   no initial push.
 
+### Fixed
+
+- **A reply-expecting `repeaterSendCli` rejects at once when the send fails.**
+  When the radio answered the command's send with `RESP_ERR`, the command
+  waited out the whole 30 s reply timeout and then rejected with
+  `CLI command timed out after 30000ms`, holding the repeater's CLI slot
+  all that time. It now rejects immediately with a `ProtocolError` carrying
+  the firmware's error byte, e.g. `CLI send failed: radio rejected send:
+  NOT_FOUND (0x02) (repeater is not in the radio contacts)`, or
+  `TABLE_FULL (0x03)` when the radio couldn't queue the packet. A disconnect
+  before the radio confirmed the send now rejects with
+  `CLI send failed: <reason>`. `RESP_SENT` still doesn't resolve the
+  command; only the repeater's reply does. (#4)
+
 ### For consumers
 
 - **Migrate stored channel-message ids.** This applies only to ids this

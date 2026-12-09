@@ -18,6 +18,7 @@ import {
   sendStatusReq,
   sendTelemetryReq,
 } from '../../src/features/repeaterAdmin';
+import { ProtocolError } from '../../src/model/errors';
 import type { SessionState } from '../../src/model/state/model';
 import {
   ADMIN_REPLY_TIMEOUT_MS,
@@ -26,7 +27,7 @@ import {
   CLI_STALE_REPLY_WINDOW_MS,
 } from '../../src/model/timeouts';
 import type { Contact } from '../../src/model/types';
-import { PUSH, TXT_TYPE } from '../../src/protocol/codes';
+import { ERR_CODE, PUSH, TXT_TYPE } from '../../src/protocol/codes';
 import { addContact as addFixtureContact, makeFeatureCtx as makeCtx, PK } from '../support/featureCtx';
 import { flush } from '../support/harness';
 
@@ -1081,6 +1082,129 @@ describe('repeaterAdmin: repeaterSendCli expectReply:false', () => {
       ctx,
     );
     expect(seen.map((s) => s.state)).toEqual(['sent', 'ack']);
+  });
+});
+
+// A reply-expecting command also learns of a definite send failure from the
+// DM send FIFO (#4): it must reject at once with the radio's reason instead of
+// waiting out CLI_REPLY_TIMEOUT_MS and blaming a timeout — but RESP_SENT only
+// means the command is on the air, so it must not resolve on that.
+describe('repeaterAdmin: repeaterSendCli reply-expecting send failure (#4)', () => {
+  it('rejects promptly with the radio error when the send gets RESP_ERR', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    // Generous timeout: only the failure itself may settle this promise.
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    failOldestDmSend(ctx, new ProtocolError(ERR_CODE.NOT_FOUND, 'radio rejected send: NOT_FOUND (0x02)'));
+    const err = await p.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).errorCode).toBe(ERR_CODE.NOT_FOUND);
+    expect((err as Error).message).toBe(
+      'CLI send failed: radio rejected send: NOT_FOUND (0x02) (repeater is not in the radio contacts)',
+    );
+    // The per-repeater slot is free again, and the queue entry is gone.
+    expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+    // The command never left the radio, so no late reply is owed.
+    expect(ctx.rt.adminCorr.staleCli.has(PREFIX)).toBe(false);
+  });
+
+  it('names TABLE_FULL and keeps a bare RESP_ERR a ProtocolError', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const full = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    failOldestDmSend(ctx, new ProtocolError(ERR_CODE.TABLE_FULL, 'radio rejected send: TABLE_FULL (0x03)'));
+    await expect(full).rejects.toThrow(/TABLE_FULL \(0x03\) \(radio could not queue the send\)$/);
+
+    const bare = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    failOldestDmSend(ctx, new ProtocolError(undefined, 'radio rejected send: no error code'));
+    const err = await bare.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtocolError);
+    expect((err as ProtocolError).errorCode).toBeUndefined();
+    expect((err as Error).message).toBe('CLI send failed: radio rejected send: no error code');
+  });
+
+  it('a following command is answered normally after the failure', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const failed = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    failOldestDmSend(ctx, 'radio rejected send');
+    await expect(failed).rejects.toThrow('CLI send failed: radio rejected send');
+
+    // No stale reply is owed, so even an instant answer goes to the new command.
+    const next = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    directMessagesFeature.handle(0x06, sentTag('00000000'), ctx);
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(next).resolves.toBe('v1.2.3');
+  });
+
+  it('does not resolve on RESP_SENT — only the CLI reply resolves it', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    let settled = false;
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    p.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await flush();
+
+    directMessagesFeature.handle(0x06, sentTag('00000000'), ctx);
+    await flush();
+    expect(settled).toBe(false);
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(p).resolves.toBe('v1.2.3');
+  });
+
+  it('rejects with the disconnect reason when resetDmState tears the send FIFO down', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+
+    resetDmState(ctx, 'transport disconnected');
+    await expect(p).rejects.toThrow('CLI send failed: transport disconnected');
+    expect(ctx.rt.adminCorr.pendingCli.size).toBe(0);
+  });
+
+  it('a failure after RESP_SENT has nothing left to fail: the reply wait continues', async () => {
+    const { ctx, state } = makeCtx();
+    addContact(state);
+    registerAdminHooks(ctx);
+
+    const p = repeaterSendCli(ctx, `c:${PK}`, 'ver', { timeoutMs: 60_000 });
+    await flush();
+    directMessagesFeature.handle(0x06, sentTag('00000000'), ctx);
+    // A RESP_ERR now belongs to no CLI send — the queue is empty.
+    failOldestDmSend(ctx, 'radio rejected send');
+    await flush();
+    expect(ctx.rt.adminCorr.pendingCli.has(PREFIX)).toBe(true);
+
+    directMessagesFeature.handle(0x10, cliReplyFrame(PREFIX, 'v1.2.3'), ctx);
+    await expect(p).resolves.toBe('v1.2.3');
   });
 });
 

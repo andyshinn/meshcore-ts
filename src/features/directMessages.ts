@@ -73,8 +73,11 @@ export interface CliSendMeta {
    *  A fire-and-forget CLI send (`expectReply: false`) settles here: it
    *  resolves on 'sent' and rejects on 'failed', so a send the radio or the
    *  transport definitively killed doesn't sit until its timeout and then
-   *  report itself as merely unconfirmed. */
-  onState?: (state: CliSendPhase, reason?: string) => void;
+   *  report itself as merely unconfirmed. A reply-expecting send rejects on
+   *  'failed' too, but keeps waiting for the repeater's answer on 'sent'.
+   *  `error` is the failure itself when one exists — a {@link ProtocolError}
+   *  carrying the firmware's error byte when the radio answered RESP_ERR. */
+  onState?: (state: CliSendPhase, reason?: string, error?: Error) => void;
 }
 
 /** Per-session DM send/ack state (was the module-level dmSendQueue /
@@ -561,7 +564,7 @@ function awaitContactRefresh(ctx: FeatureContext, publicKeyHex: string, timeoutM
  *
  *  `reason` is the failure text for a 'failed' transition; it reaches the CLI
  *  send's own `onState` hook (never the event payload, whose shape is public). */
-function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, reason?: string): void {
+function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, reason?: string, error?: Error): void {
   const cli = ctx.rt.dm.cliSends.get(id);
   if (cli) {
     // 'sent' is not terminal — an ACK may still follow. handleSent owns
@@ -570,19 +573,24 @@ function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, rea
     ctx.events.emit('cliSendState', { id, contactKey: cli.contactKey, state });
     // Held in `cli`, so the delete above doesn't stop a terminal phase from
     // reaching the sender — a fire-and-forget send settles on it.
-    cli.onState?.(state, reason);
+    cli.onState?.(state, reason, error);
     return;
   }
   ctx.state.setMessageState(id, state);
   ctx.events.emit('messageState', id, state);
 }
 
-/** Fail the oldest in-flight send (a RESP_ERR the DM queue owns, or disconnect). */
-export function failOldestDmSend(ctx: FeatureContext, reason: string): void {
+/** Fail the oldest in-flight send (a RESP_ERR the DM queue owns). Pass the
+ *  failure as an Error (the session passes a ProtocolError carrying the
+ *  firmware's error byte) so a CLI send can reject with it; a DM only records
+ *  the 'failed' state either way. */
+export function failOldestDmSend(ctx: FeatureContext, reason: string | Error): void {
   const messageId = takeDmSend(ctx)?.id;
   if (!messageId) return;
-  emitSendState(ctx, messageId, 'failed', reason);
-  ctx.log.warn(`send failed id=${messageId}: ${reason}`);
+  const error = typeof reason === 'string' ? undefined : reason;
+  const text = error ? error.message : (reason as string);
+  emitSendState(ctx, messageId, 'failed', text, error);
+  ctx.log.warn(`send failed id=${messageId}: ${text}`);
 }
 
 /** Tear down the DM send/ack state on disconnect so callers don't hang. */
