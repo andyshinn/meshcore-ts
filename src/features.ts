@@ -8,7 +8,11 @@ export type { AutoAddFlagsInput } from './features/autoAdd';
 export type { SendChannelTextResult } from './features/channelMessages';
 export { channelTextBudget, MAX_CHANNEL_TEXT_BYTES } from './features/channelMessages';
 export type { CompanionGpsFix, CompanionGpsFixStats, CompanionGpsStatus, SetBleNameResult } from './features/companionCli';
-export { MAX_COMPANION_BLE_NAME_BYTES, MAX_COMPANION_CLI_COMMAND_BYTES } from './features/companionCli';
+export {
+  COMPANION_CLI_TAG_QUARANTINE_MS,
+  MAX_COMPANION_BLE_NAME_BYTES,
+  MAX_COMPANION_CLI_COMMAND_BYTES,
+} from './features/companionCli';
 export { MAX_DM_TEXT_BYTES } from './features/directMessages';
 export type { AckResult, ContactsSyncSignal, Feature, FeatureContext } from './features/feature';
 export type { DefaultFloodScope, FloodScopeInput } from './features/floodScope';

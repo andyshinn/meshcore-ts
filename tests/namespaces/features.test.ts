@@ -12,6 +12,7 @@ describe('Features namespace barrel', () => {
 
   it('exposes only the text budget, companion CLI limits and push-tag clock distance as values', () => {
     expect(Object.keys(Features).sort()).toEqual([
+      'COMPANION_CLI_TAG_QUARANTINE_MS',
       'MAX_CHANNEL_TEXT_BYTES',
       'MAX_COMPANION_BLE_NAME_BYTES',
       'MAX_COMPANION_CLI_COMMAND_BYTES',
@@ -20,6 +21,7 @@ describe('Features namespace barrel', () => {
       'channelTextBudget',
     ]);
     expect(Features.PUSH_TAG_MIN_CLOCK_DISTANCE).toBe(2 ** 29);
+    expect(Features.COMPANION_CLI_TAG_QUARANTINE_MS).toBe(5 * 60_000);
     expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(Features.channelTextBudget).toBeTypeOf('function');

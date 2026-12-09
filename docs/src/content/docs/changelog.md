@@ -25,9 +25,13 @@ see **For consumers**._
   with the sender, the node's timestamp, the push tag and decoded CayenneLPP
   fields. A refusal resolves with `granted: false`; a node that never answers
   (a repeater before 1.19, or a guest login) rejects with an explanation.
-  A custom `pushTag` must be at least `0x80000000` (lower values could
-  collide with the radio's own request tags), and min deltas are truncated to
-  the reading's resolution like the firmware does.
+  A custom `pushTag` must be at least 2^29 seconds (about 17 years) away
+  from the radio's clock in the 32-bit space
+  (`Features.PUSH_TAG_MIN_CLOCK_DISTANCE`), because the radio tags its own
+  requests with its clock time; the default tag is chosen opposite the clock.
+  A refused renewal only moves the push tag; the earlier grant stays active.
+  Min deltas are truncated to the reading's resolution like the firmware
+  does.
   `unsubscribeTelemetry`, `getTelemetrySubscription(s)` and the
   `telemetrySubscriptionEnded` event (`expired` / `unsubscribed` / `stopped`)
   cover the rest. Subscriptions survive a transport reconnect. On a 1.19
@@ -67,6 +71,7 @@ see **For consumers**._
 - **Models / Features:** `TELEMETRY_PUSH_GRACE_MS`, `TelemetrySubscription`,
   `TelemetryPushEvent`, `TelemetrySubscriptionEndedEvent`,
   `MAX_COMPANION_CLI_COMMAND_BYTES`, `MAX_COMPANION_BLE_NAME_BYTES`,
+  `COMPANION_CLI_TAG_QUARANTINE_MS`, `PUSH_TAG_MIN_CLOCK_DISTANCE`,
   `CompanionGpsStatus`, `CompanionGpsFix`, `CompanionGpsFixStats`,
   `SetBleNameResult`.
 
