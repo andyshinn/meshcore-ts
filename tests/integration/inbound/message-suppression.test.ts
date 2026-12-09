@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
+import { channelMessageId } from '../../../src/features/channelMessages';
 import type { Message } from '../../../src/model/types.js';
 import { channelHashFor, encryptGrpTxt } from '../../support/grpTxt';
 import { deliver, makeSession } from '../../support/harness';
@@ -77,6 +78,37 @@ describe('removed messages stay removed when re-delivered', () => {
     // A different message on the same channel is unaffected.
     deliver(transport, channelMsgV3(0, 1_700_000_001, 'Alice: hi again'));
     expect(upserted.map((m) => m.body)).toEqual(['hi again']);
+  });
+
+  it('two senders posting the same text in the same second get separate rows, deleted separately', () => {
+    const { session, transport, upserted } = setup();
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Alice: hi'));
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Bob: hi'));
+    const [alice, bob] = upserted;
+    expect(alice.id).not.toBe(bob.id);
+    expect(
+      session.state
+        .getMessagesForKey('ch:General')
+        .map((m) => m.fromPublicKeyHex)
+        .sort(),
+    ).toEqual(['name:Alice', 'name:Bob']);
+
+    session.state.removeMessage(alice.id);
+    upserted.length = 0;
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Alice: hi'));
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Bob: hi'));
+    expect(upserted.map((m) => m.id)).toEqual([bob.id]);
+  });
+
+  it('channelMessageId recomputes a stored id from the row (sender prefix + body)', () => {
+    const { transport, upserted } = setup();
+    deliver(transport, channelMsgV3(0, 1_700_000_000, 'Alice: hi'));
+    deliver(transport, channelMsgV3(0, 1_700_000_001, 'no prefix here'));
+    for (const m of upserted) {
+      const sender = m.fromPublicKeyHex?.startsWith('name:') ? m.fromPublicKeyHex.slice(5) : null;
+      const text = sender === null ? m.body : `${sender}: ${m.body}`;
+      expect(channelMessageId(m.key, m.ts / 1000, text)).toBe(m.id);
+    }
   });
 
   it('removeMessage with suppress: false lets the message come back', () => {

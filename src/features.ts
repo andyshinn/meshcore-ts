@@ -6,7 +6,7 @@
 export type { AdminMode } from './features/adminSessions';
 export type { AutoAddFlagsInput } from './features/autoAdd';
 export type { SendChannelTextResult } from './features/channelMessages';
-export { channelTextBudget, MAX_CHANNEL_TEXT_BYTES } from './features/channelMessages';
+export { channelMessageId, channelTextBudget, MAX_CHANNEL_TEXT_BYTES } from './features/channelMessages';
 export type {
   CompanionGpsFix,
   CompanionGpsFixStats,

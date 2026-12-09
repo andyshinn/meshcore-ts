@@ -10,7 +10,7 @@ describe('Features namespace barrel', () => {
     expect(Features).toBeTypeOf('object');
   });
 
-  it('exposes only the text budget and local CLI helpers as values', () => {
+  it('exposes only the channel id/text budget and local CLI helpers as values', () => {
     expect(Object.keys(Features).sort()).toEqual([
       'LOCAL_CLI_MAX_COMMAND_BYTES',
       'LOCAL_CLI_TAG_QUARANTINE_MS',
@@ -18,6 +18,7 @@ describe('Features namespace barrel', () => {
       'MAX_CHANNEL_TEXT_BYTES',
       'MAX_COMPANION_BLE_NAME_BYTES',
       'MAX_DM_TEXT_BYTES',
+      'channelMessageId',
       'channelTextBudget',
     ]);
     expect(Features.LOCAL_CLI_MAX_COMMAND_BYTES).toBe(172);
@@ -27,6 +28,7 @@ describe('Features namespace barrel', () => {
     expect(Features.MAX_DM_TEXT_BYTES).toBe(160);
     expect(Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(Features.channelTextBudget).toBeTypeOf('function');
+    expect(Features.channelMessageId).toBeTypeOf('function');
   });
 
   it('exposes the bounded public feature types (enforced by tsc)', () => {

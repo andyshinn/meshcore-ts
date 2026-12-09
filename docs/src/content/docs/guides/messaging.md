@@ -116,7 +116,7 @@ const messages = session.state.getMessagesForKey('c:<pubkeyhex>');
 whether it was there. It also **suppresses** the id: later deliveries of it
 are dropped without being stored, and `messageUpserted` / `messages` don't
 fire for them. That matters because inbound ids are deterministic (a channel
-message's id comes from its channel, timestamp and text; a DM's from its
+message's id comes from its channel, timestamp, sender and text; a DM's from its
 sender, timestamp and text), so the same message can be delivered again under
 the same id — after the radio's seen-packet table wraps on a busy mesh, after
 the radio reboots, or when a DM sender retries. Pass `{ suppress: false }` to
@@ -132,8 +132,10 @@ session.start();
 
 Suppression covers the message only: a suppressed DM from an unknown sender
 still records the sender as a placeholder contact. A channel message's id
-doesn't include its sender, so two senders posting the same text on one
-channel in the same second share an id — suppressing one drops the other too.
+covers its channel, timestamp, sender and text, so two senders posting the
+same words in the same second are separate messages and are deleted
+separately. `Features.channelMessageId(channelKey, timestampUnix, text)`
+computes the id, where `text` includes the `"<sender>: "` prefix.
 
 `removeMessage` and `suppressMessageIds` emit nothing — your app made the
 change, so it already knows. `suppressedMessageIds()` lists the set and
