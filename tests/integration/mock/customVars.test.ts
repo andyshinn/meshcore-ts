@@ -1,3 +1,4 @@
+import { sensorSettingByKey } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { drive, reconnect } from './support/drive';
 import { connect, test } from './support/mockRadio';
@@ -27,7 +28,7 @@ describe('a radio without sensor settings', () => {
     await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
 
     expect(radio).toHaveReceivedCommand('SET_CUSTOM_VAR', { name: 'gps', value: '1' });
-    expect(radio.state.customVars.size).toBe(0);
+    expect(radio.state.sensors.get()).toEqual([]);
     expect(events.of('gpsConfig')).toEqual([]);
   });
 
@@ -67,7 +68,7 @@ describe('a radio with GPS (EnvironmentSensorManager)', () => {
     await expect(drive(session.setCustomVar('gps', 'true'))).resolves.toBe(true);
 
     expect(radio).toHaveReceivedCommand('SET_CUSTOM_VAR', { name: 'gps', value: '1' });
-    expect(radio.state.customVars.get('gps')).toBe('1');
+    expect(sensorSettingByKey(radio.state.sensors, 'gps')).toBe('1');
     expect(session.state.getGpsConfig().enabled).toBe(true);
     expect(events.of('gpsConfig').at(-1)?.[0].enabled).toBe(true);
   });
@@ -90,8 +91,8 @@ describe('a radio with GPS (EnvironmentSensorManager)', () => {
 
     expect(radio).toHaveReceivedCommand('SET_CUSTOM_VAR', { name: 'gps', value: '1' });
     expect(radio).toHaveReceivedCommand('SET_CUSTOM_VAR', { name: 'gps_interval', value: '60' });
-    expect(radio.state.customVars.get('gps')).toBe('1');
-    expect(radio.state.customVars.get('gps_interval')).toBe('60');
+    expect(sensorSettingByKey(radio.state.sensors, 'gps')).toBe('1');
+    expect(sensorSettingByKey(radio.state.sensors, 'gps_interval')).toBe('60');
     expect(session.state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 60 });
     expect(events.of('gpsConfig').at(-1)?.[0]).toEqual({ enabled: true, intervalSec: 60 });
 
@@ -125,8 +126,8 @@ describe('a GPS tracker that refuses gps_interval', () => {
     await expect(drive(session.setGpsConfig({ enabled: true, intervalSec: 600 }))).resolves.toBe(true);
 
     expect(radio).toHaveReceivedCommand('SET_CUSTOM_VAR', { name: 'gps_interval', value: '600' });
-    expect(radio.state.customVars.get('gps')).toBe('1');
-    expect(radio.state.customVars.has('gps_interval')).toBe(false);
+    expect(sensorSettingByKey(radio.state.sensors, 'gps')).toBe('1');
+    expect(sensorSettingByKey(radio.state.sensors, 'gps_interval')).toBeUndefined();
     expect(session.state.getGpsConfig()).toEqual({ enabled: true, intervalSec: intervalBefore });
   });
 });

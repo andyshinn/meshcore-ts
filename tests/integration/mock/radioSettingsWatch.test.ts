@@ -41,7 +41,7 @@ describe('on a radio with GPS settings', () => {
     expect(events.of('gpsConfig')).toEqual([[{ enabled: false, intervalSec: 900 }]]);
 
     // Someone turns GPS on at the radio.
-    radio.state.customVars.set('gps', '1');
+    radio.state.sensors.set('gps', '1');
     await settle(15_000);
     expect(events.of('gpsConfig').at(-1)).toEqual([{ enabled: true, intervalSec: 900 }]);
     expect(session.state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 900 });

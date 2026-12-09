@@ -282,13 +282,12 @@ describe('reboot and factory reset', () => {
     ]);
   });
 
-  // Mock bug. Firmware disables the serial interface before formatting
+  // Firmware disables the serial interface before formatting
   // (`_serial->disable(); // Phone app disconnects before we can send OK frame`,
   // upstream examples/companion_radio/MyMesh.cpp:1966-1969, same at
   // companion-v1.18.0), so the RESP_OK it writes afterwards never reaches the
-  // client. The mock logs an OK addressed to the client connection, then drops
-  // it; over TCP or WebSocket it may well be flushed first.
-  test.fails('no OK is written to the client for FACTORY_RESET', async ({ radio, transport }) => {
+  // client.
+  test('no OK is written to the client for FACTORY_RESET', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
 
     await drive(session.factoryReset());
