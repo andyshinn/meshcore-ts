@@ -2,6 +2,7 @@ import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshco
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
+import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../../src/model/timeouts';
 import { reconnect } from './support/drive';
 import { connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
@@ -277,6 +278,38 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
     expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(framesBefore);
     expect(radio).not.toHaveReceivedCommand('SEND_STATUS_REQ');
     expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+});
+
+describe('a login while an UNSUBSCRIBE has lost its RESP_SENT (#97)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  // The companion matches a pending login by the node's 4-byte key prefix
+  // only (MyMesh.cpp onContactResponse), so with a login pending, the node's
+  // UNSUBSCRIBE reply (all zeros after its tag) comes back as a guest login.
+  // Its tag would give it away, but with the RESP_SENT lost the session never
+  // learned it. So the login waits for the reply to pass first.
+  test('waits for the reply to pass, then logs in with the real reply', async ({ world, radio, transport }) => {
+    const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
+    const logins = () => radio.frameLog.ofType('SEND_LOGIN', 'in').length;
+    const before = logins();
+    transport.faults.replyTo('SEND_BINARY_REQ', { drop: true });
+    let unsubErr: unknown;
+    void session.unsubscribeTelemetry(key).catch((e: unknown) => {
+      unsubErr = e;
+    });
+    const login = session.repeaterLogin(key, 'hunter2');
+    await settle(ADMIN_SENT_TIMEOUT_MS);
+    expect(unsubErr).toBeInstanceOf(Error);
+    // The node answered, and the companion pushed the reply unmatched: no
+    // login was pending yet.
+    expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.UNSUBSCRIBE, true]]);
+    expect(logins()).toBe(before);
+    await settle(ADMIN_REPLY_TIMEOUT_MS - ADMIN_SENT_TIMEOUT_MS - 100);
+    expect(logins()).toBe(before);
+    await expect(untilSettled(login)).resolves.toMatchObject({ role: 'admin' });
+    expect(logins()).toBe(before + 1);
+    expect(session.admin.getSession(key)).toMatchObject({ role: 'admin' });
   });
 });
 

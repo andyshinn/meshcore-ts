@@ -18,10 +18,48 @@
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {
   next: number;
+  /** Bumped whenever the RESP_SENT queues (admin sends, DM sends, typed
+   *  RESP_SENT waiters) may have credited a RESP_SENT to the wrong waiter, or
+   *  lost a waiter without crediting it: a RESP_SENT wait timed out, a tombstone dropped a reply or
+   *  expired without one, a RESP_SENT came with no waiter at all, a waiter
+   *  was removed without its reply (write failure, teardown), or a RESP_ERR
+   *  went to a waiter other than the newest (see {@link errorKeepsQueuesInStep}).
+   *  While it stays put and all three queues have emptied, every RESP_SENT
+   *  went to its own send. */
+  sentDisturbances: number;
+  /** Typed RESP_SENT waiters (a path discovery's `ctx.request` for RESP_SENT)
+   *  still waiting. They take a RESP_SENT ahead of the admin and DM queues
+   *  when theirs is the oldest command, so they are a third RESP_SENT queue. */
+  typedSentWaiters: number;
+  /** Called after each RESP_SENT / RESP_ERR the RESP_SENT queues handle. */
+  sentQueueListeners: Set<() => void>;
 }
 
 export function createReplyOrderRuntime(): ReplyOrderRuntime {
-  return { next: 0 };
+  return { next: 0, sentDisturbances: 0, typedSentWaiters: 0, sentQueueListeners: new Set() };
+}
+
+/** The RESP_SENT queues lost track of which reply is whose (see
+ *  `sentDisturbances`). */
+export function noteSentDisturbance(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  ctx.rt.replyOrder.sentDisturbances += 1;
+}
+
+/** Whether a RESP_ERR routed to `waiter` leaves the other waiters' credits
+ *  sound. The firmware answers in order, so when `waiter` is the newest
+ *  command written (and no reply ahead of it may have been its own), the
+ *  error is its own or an older command's whose waiter is gone (a timed-out
+ *  lookup, say). Either way no other waiter can have been credited out of
+ *  turn. Otherwise it may be a younger command's, after a lost reply shifted
+ *  the queue. It says nothing sure about `waiter` itself: an older command's
+ *  late error may have landed on it. */
+export function errorKeepsQueuesInStep(ctx: { rt: { replyOrder: ReplyOrderRuntime } }, waiter: SentWaiter): boolean {
+  return waiter.seq === ctx.rt.replyOrder.next - 1 && !waiter.replyMaybeTaken;
+}
+
+/** A RESP_SENT queue handled a RESP_SENT or RESP_ERR: wake its listeners. */
+export function notifySentQueues(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  for (const listener of [...ctx.rt.replyOrder.sentQueueListeners]) listener();
 }
 
 /** Take the next write-order stamp. Call it in the same synchronous turn as

@@ -15,6 +15,7 @@ import {
   dropRouting,
   endSubscription,
   guardTag,
+  markTelemetryReqUnresolved,
   pushTagHexOf,
   type SubscriptionEntry,
   TELEMETRY_TAG_GUARD_MS,
@@ -114,7 +115,12 @@ function priorPushLeaseEnd(ctx: FeatureContext, contactKey: string): number {
  *  the reply is awaited, and for TELEMETRY_TAG_GUARD_MS after the wait gives
  *  up, since the reply may still come. That includes a wait aborted before
  *  RESP_SENT, or one whose RESP_SENT came after it timed out: the request is
- *  on the air, and its tag arrives after. */
+ *  on the air, and its tag arrives after.
+ *
+ *  Logins to the contact wait until the request's tag is certain, for at
+ *  most ADMIN_REPLY_TIMEOUT_MS (see markTelemetryReqUnresolved): a tag
+ *  learned late, or perhaps from another send's RESP_SENT, may not be the
+ *  one the node's reply carries. */
 async function sendTelemetryReq(
   ctx: FeatureContext,
   contactKey: string,
@@ -126,11 +132,13 @@ async function sendTelemetryReq(
   let tagHex: string | undefined;
   let answered = false;
   let gaveUp = false;
+  const outcome = markTelemetryReqUnresolved(ctx, contactKey);
   try {
     const body = await sendBinaryReq(ctx, contactKey, reqData, {
       timeoutMs: opts.replyTimeoutMs,
       signal: opts.signal,
-      onTag: (tag) => {
+      onTag: (tag, certain) => {
+        outcome.credited(certain);
         if (gaveUp) {
           // Gave up before RESP_SENT (aborted, or RESP_SENT timed out):
           // nothing awaits the reply, but it is coming.

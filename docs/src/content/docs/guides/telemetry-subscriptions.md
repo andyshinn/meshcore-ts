@@ -139,8 +139,25 @@ one's reply. Requests to different nodes don't wait for each other.
     routing it (after an unsubscribe), and until the node's lease ends plus
     5 minutes after a disconnect. It recognises a request's tag while it
     waits for the reply, and for 5 minutes after the wait gives up.
+  - The session learns a request's tag from the radio's `RESP_SENT`, which
+    it matches to requests by order alone. When that `RESP_SENT` is lost or
+    late, or may have been matched to the wrong request, the session can't
+    be sure of the tag. Until it is, `repeaterLogin` to that node waits
+    before sending the login, for at most 20 s
+    (`Models.ADMIN_REPLY_TIMEOUT_MS`) after the request went out, so the
+    node's reply arrives while no login is pending. The login is never
+    refused for this, only delayed, and never by more than 20 s. Usually
+    the delay is just the moment until the radio has answered every send
+    still waiting for its `RESP_SENT` (path discoveries included). It lasts the full 20 s when any
+    `RESP_SENT` went missing or came late meanwhile, or when the radio
+    refused the request (`RESP_ERR`), since that error may be another
+    command's, even an older one's that came late. A disconnect or
+    `stop()` while it waits rejects the login.
   - The session can't catch every case. A push or reply that arrives after
-    those windows, or after the app restarts, isn't recognised, and a few
+    those windows, or after the app restarts, isn't recognised. Neither is a
+    reply to a request of uncertain tag that arrives once the login has
+    stopped waiting, nor one whose `RESP_SENT` was matched wrongly without
+    the session noticing (another command's very late `RESP_SENT`). A few
     pushes match the legacy 8-byte login reply, which carries no tag. In the
     rare case that the node's clock equals one of those tags, a real login
     is rejected; log in again.
