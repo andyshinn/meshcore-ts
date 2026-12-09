@@ -296,7 +296,13 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   healthy walk streams, rather than after a fixed 10 s. A walk gone silent for
   10 s is given up so the next one isn't stuck behind it, and a `getContacts()`
   still queued when the link drops rejects with `connection closed before
-  GET_CONTACTS was sent`. ([#108](https://github.com/andyshinn/meshcore-ts/issues/108))
+  GET_CONTACTS was sent`. `getContacts()` returns the list as its own walk
+  left it, even if a walk queued behind it has changed the store since.
+  Known limit: once a walk is given up, a reply to it that is still in flight
+  can't be told apart from the next walk's (the frames carry no walk id), so a
+  `START` that arrives more than 10 s late is taken as the next walk's and
+  that walk can return the earlier walk's list.
+  ([#108](https://github.com/andyshinn/meshcore-ts/issues/108))
 
 - **A stale END ahead of a walk's START no longer ends that walk early.** The
   radio writes a walk's END before the next walk's START, so an END that

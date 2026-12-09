@@ -1953,8 +1953,9 @@ export class MeshCoreSession {
       const walk = await requestContacts(this.ctx, (ack) => {
         this.log.warn(`GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
-      await walk.done;
-      return this.state.getContacts();
+      // The walk's own snapshot: a walk queued behind it may already have
+      // changed the store by the time this resumes.
+      return walk.done;
     });
   }
 
