@@ -1008,7 +1008,7 @@ export async function repeaterSendCli(
   // below can settle the promise.
   let cleanup = (): void => {};
   let failWait = (_err: Error): void => {};
-  let onSendState = (_state: CliSendPhase, _reason?: string): void => {};
+  let onSendState: NonNullable<directMessages.CliSendMeta['onState']> = () => {};
   const wait = new Promise<string>((resolve, reject) => {
     let entry: PendingCli | undefined;
     const timer = setTimeout(() => {
