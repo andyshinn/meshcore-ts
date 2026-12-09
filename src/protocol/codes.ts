@@ -452,3 +452,21 @@ export const PERM_BITS = {
   ACL_ADMIN: 0x03,
   ACL_ROLE_MASK: 0x03,
 } as const;
+
+// Bits of the GET_STATUS `err_events` field (the `Error events` status field):
+// the Dispatcher's `_err_flags` (src/Dispatcher.h:110-113). Each flag is
+// sticky: it stays set until the node reboots or an admin runs the `clear
+// stats` CLI command (CommonCLI.cpp:281-283 → Dispatcher::resetStats).
+export const ERR_EVENT = {
+  /** The packet pool was empty when the node needed a packet
+   *  (Dispatcher::obtainNewPacket). */
+  FULL: 1 << 0,
+  /** The channel stayed busy past the CAD limit before a send. */
+  CAD_TIMEOUT: 1 << 1,
+  /** The radio was out of receive mode for over 8 seconds. */
+  STARTRX_TIMEOUT: 1 << 2,
+  /** Role-specific. Firmware 1.19+ repeaters and sensors set it when they drop
+   *  an inbound text or CLI command that is not valid UTF-8, has a control
+   *  character other than tab, LF and CR, or has non-zero padding. */
+  DIAG1: 1 << 8,
+} as const;

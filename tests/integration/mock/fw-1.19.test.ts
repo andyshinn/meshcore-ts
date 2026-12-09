@@ -1,6 +1,7 @@
 import { OUT_PATH_UNKNOWN, PERM_ACL, type RepeaterStatsSeed, toHex } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
+import { Protocol } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 import { untilSettled } from './support/remoteAdmin';
 
@@ -258,8 +259,6 @@ async function seededStatus(
 // differ, so a swap of the direct and flood fields shows.
 const DIRECT_OVER = { directDups: 70_000, floodDups: 1_234 };
 const FLOOD_OVER = { directDups: 1_234, floodDups: 80_000 };
-/** Bit 8 of err_events (upstream src/Dispatcher.h:113). */
-const ERR_EVENT_DIAG1 = 0x100;
 
 describe('fw-1.19 status counters', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
@@ -280,8 +279,16 @@ describe('fw-1.19 status counters', () => {
   // simple_repeater/MyMesh.cpp:837-839: a dropped non-UTF-8 text sets
   // ERR_EVENT_DIAG1, reported as `Error events` with the other err_events bits.
   test('ERR_EVENT_DIAG1 comes through as bit 8 of Error events', async ({ world, radio, transport }) => {
-    const field = await seededStatus({ world, radio, transport }, { errFlags: ERR_EVENT_DIAG1 });
-    expect(field('Error events')).toBe(ERR_EVENT_DIAG1);
+    const field = await seededStatus({ world, radio, transport }, { errFlags: Protocol.ERR_EVENT.DIAG1 });
+    expect(field('Error events')).toBe(0x100);
+    expect((field('Error events') as number) & Protocol.ERR_EVENT.DIAG1).toBeTruthy();
+  });
+
+  test('the other err_events flags come through alongside DIAG1', async ({ world, radio, transport }) => {
+    const { FULL, CAD_TIMEOUT, STARTRX_TIMEOUT, DIAG1 } = Protocol.ERR_EVENT;
+    const all = FULL | CAD_TIMEOUT | STARTRX_TIMEOUT | DIAG1;
+    const field = await seededStatus({ world, radio, transport }, { errFlags: all });
+    expect(field('Error events')).toBe(0x107);
   });
 });
 

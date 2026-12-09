@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Protocol } from '../src/index';
 import { ANON_REQ_TYPE, getAnonReqTypeName, getRequestTypeName, REQ_TYPE } from '../src/protocol/codes';
 
 describe('getRequestTypeName', () => {
@@ -20,5 +21,11 @@ describe('getAnonReqTypeName', () => {
 
   it('returns UNKNOWN for an unmapped byte', () => {
     expect(getAnonReqTypeName(0xff)).toBe('UNKNOWN');
+  });
+});
+
+describe('ERR_EVENT', () => {
+  it('matches the Dispatcher err flag bits (src/Dispatcher.h:110-113)', () => {
+    expect(Protocol.ERR_EVENT).toEqual({ FULL: 0x01, CAD_TIMEOUT: 0x02, STARTRX_TIMEOUT: 0x04, DIAG1: 0x100 });
   });
 });
