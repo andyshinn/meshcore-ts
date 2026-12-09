@@ -12,4 +12,4 @@ allowBuilds:
   usb: true
 
 minimumReleaseAgeExclude:
-  - '@andyshinn/meshcore-mock-radio@0.2.0'
+  - '@andyshinn/meshcore-mock-radio@0.3.0'
