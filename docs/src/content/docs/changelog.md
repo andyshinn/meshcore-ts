@@ -25,6 +25,9 @@ see **For consumers**._
   with the sender, the node's timestamp, the push tag and decoded CayenneLPP
   fields. A refusal resolves with `granted: false`; a node that never answers
   (a repeater before 1.19, or a guest login) rejects with an explanation.
+  A custom `pushTag` must be at least `0x80000000` (lower values could
+  collide with the radio's own request tags), and min deltas are truncated to
+  the reading's resolution like the firmware does.
   `unsubscribeTelemetry`, `getTelemetrySubscription(s)` and the
   `telemetrySubscriptionEnded` event (`expired` / `unsubscribed` / `stopped`)
   cover the rest. Subscriptions survive a transport reconnect. On a 1.19
