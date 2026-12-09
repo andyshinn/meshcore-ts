@@ -35,6 +35,23 @@ describe('on a radio with a GPS module', () => {
     expect(events.of('deviceCapabilities').at(-1)?.[0]).toMatchObject({ gps: true });
   });
 
+  gpsTest('gps is known by the time the handshake reports done', async ({ radio, transport, gps: _gps }) => {
+    const { MeshCoreSession } = await import('../../../src/index.js');
+    const session = new MeshCoreSession({ transport });
+    let atDone: boolean | undefined | null = null;
+    session.events.on('syncProgress', (p) => {
+      if (p.phase === 'done' && atDone === null) atDone = session.state.getDeviceCapabilities().gps;
+    });
+    session.start();
+    try {
+      await advanceUntil(() => atDone !== null, { what: 'phase done' });
+      expect(atDone).toBe(true);
+    } finally {
+      session.stop();
+    }
+    expect(radio.frameLog.ofType('GET_CUSTOM_VARS', 'in')).toHaveLength(1);
+  });
+
   gpsTest('a later DEVICE_INFO keeps gps', async ({ radio, transport }) => {
     const { session, events } = await connect({ radio, transport });
     events.clear();
@@ -74,6 +91,17 @@ describe('on a radio without sensor settings', () => {
     expect(session.state.getDeviceCapabilities().gps).toBe(false);
     expect(events.of('deviceCapabilities').at(-1)?.[0]).toMatchObject({ gps: false });
     expect(events.of('gpsConfig')).toEqual([]);
+  });
+});
+
+describe('when the GET_CUSTOM_VARS reply is lost', () => {
+  test('gps stays undefined and the connect completes, inbox drain included', async ({ radio, transport }) => {
+    transport.faults.replyTo('GET_CUSTOM_VARS', { drop: true });
+    const { session, logs } = await connect({ radio, transport });
+
+    expect(session.getSyncProgress().phase).toBe('done');
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
   });
 });
 

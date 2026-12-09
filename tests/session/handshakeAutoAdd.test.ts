@@ -6,6 +6,7 @@ import { deliver, makeSession } from '../support/harness.js';
 
 const CMD_GET_AUTOADD_CONFIG = 0x3b;
 const CMD_GET_CONTACTS = 0x04;
+const CMD_GET_CUSTOM_VARS = 0x28;
 const RESP_AUTOADD_CONFIG = 0x19;
 const RESP_ERR = 0x01;
 const ERR_CODE_UNSUPPORTED_CMD = 0x01;
@@ -32,6 +33,8 @@ describe('handshake reads the auto-add config', () => {
     const { transport } = await connectThroughAppStart();
     expect(opcodes(transport.sent)).toEqual([0x16, 0x01, CMD_GET_AUTOADD_CONFIG]);
     await vi.advanceTimersByTimeAsync(50);
+    expect(opcodes(transport.sent).at(-1)).toBe(CMD_GET_CUSTOM_VARS);
+    await vi.advanceTimersByTimeAsync(50);
     expect(opcodes(transport.sent).at(-1)).toBe(CMD_GET_CONTACTS);
   });
 
@@ -57,7 +60,7 @@ describe('handshake reads the auto-add config', () => {
     session.events.on('autoAddConfig', (cfg) => seen.push(cfg));
 
     deliver(transport, Buffer.from([RESP_ERR, ERR_CODE_UNSUPPORTED_CMD]));
-    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(100);
 
     const expected = {
       ...DEFAULT_AUTO_ADD_CONFIG,

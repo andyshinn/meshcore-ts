@@ -32,6 +32,7 @@ import { contactsFullFeature } from '../features/contactsFull';
 import {
   applyCustomVars,
   customVarsFeature,
+  decodeCustomVars,
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
@@ -1094,8 +1095,12 @@ export class MeshCoreSession {
   private async pollRadioSettings(): Promise<void> {
     // Stay out of the way of the handshake and other device-sync operations.
     if (!this.isCommandable() || this.syncOps > 0) return;
+    const gen = this.connectionGen;
     try {
       const frame = await this.requestOrError(encodeGetCustomVar(), RESP.CUSTOM_VARS);
+      // A reply from a link torn down while this awaited must not restore
+      // state the teardown cleared (DeviceCapabilities.gps).
+      if (gen !== this.connectionGen) return;
       applyCustomVars(this.ctx, frame, { gpsOnlyOnChange: true });
     } catch (err) {
       this.log.debug(`settings poll failed: ${(err as Error).message}`);
@@ -1220,6 +1225,19 @@ export class MeshCoreSession {
       await requestAutoAddConfig(this.ctx);
       await sleep(WRITE_GAP_MS);
       live();
+      // Read the sensor settings once per connect: whether `gps` is listed
+      // sets DeviceCapabilities.gps, and its value syncs GpsConfig.enabled.
+      // Not awaited: customVarsFeature applies the reply the moment it lands
+      // (so a reply can't be applied after this link is torn down), and the
+      // radio answers in order, so it lands before the RESP_CONTACTS_START
+      // awaited below and so before phase 'done'. Firmware without the
+      // command answers RESP_ERR, which leaves `gps` undefined; the
+      // handshake goes on either way.
+      await this.ctx.writeExpectingReply(encodeGetCustomVar(), RESP.CUSTOM_VARS, (ack) => {
+        this.log.debug(`handshake GET_CUSTOM_VARS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
+      });
+      await sleep(WRITE_GAP_MS);
+      live();
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
@@ -1262,12 +1280,6 @@ export class MeshCoreSession {
       await this.writeFrame(encodeGetBattAndStorage());
       await sleep(WRITE_GAP_MS);
       live();
-      // Read the sensor settings once per connect: whether `gps` is listed
-      // sets DeviceCapabilities.gps, and its value syncs GpsConfig.enabled.
-      // Firmware without the command answers RESP_ERR; that (or a timeout)
-      // leaves `gps` undefined and the handshake goes on.
-      await this.readCustomVarsOnConnect();
-      live();
       // Set the radio's RTC from the host clock if it is behind (boards
       // without an RTC battery boot with a stale clock, so their adverts are
       // signed with old timestamps peers discard as replays). Awaited inside
@@ -1287,16 +1299,6 @@ export class MeshCoreSession {
       }
       this.log.warn(`handshake failed: ${(err as Error).message}`);
       this.updateSyncProgress({ ...DEFAULT_SYNC_PROGRESS });
-    }
-  }
-
-  /** Handshake step: CMD_GET_CUSTOM_VARS. Never throws. */
-  private async readCustomVarsOnConnect(): Promise<void> {
-    try {
-      const frame = await this.requestOrError(encodeGetCustomVar(), RESP.CUSTOM_VARS);
-      applyCustomVars(this.ctx, frame);
-    } catch (err) {
-      this.log.debug(`handshake GET_CUSTOM_VARS failed: ${(err as Error).message}`);
     }
   }
 
@@ -2044,13 +2046,18 @@ export class MeshCoreSession {
    *  appears. Also emits `customVars` with the same map (and `gpsConfig` when
    *  `gps` is present). Rejects with ProtocolError on RESP_ERR (firmware
    *  without the command), ProtocolTimeoutError when the radio doesn't answer,
-   *  or an Error when no radio is attached.
+   *  or an Error when no radio is attached. Each reply also sets
+   *  DeviceCapabilities.gps, unless the link dropped before it was applied.
    *
    *  @param key Ignored by the firmware, which always returns every setting.
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
+    const gen = this.connectionGen;
     const frame = await this.requestOrError(encodeGetCustomVar(key), RESP.CUSTOM_VARS);
+    // The link dropped between the reply and here: answer the caller, but
+    // leave session state (and its events) to the next connection.
+    if (gen !== this.connectionGen) return decodeCustomVars(frame);
     return applyCustomVars(this.ctx, frame);
   }
 

@@ -291,10 +291,14 @@ front instead of failing with a refusal:
 - `undefined`: not known yet, the firmware doesn't support
   `CMD_GET_CUSTOM_VARS`, or no radio is connected. Treat it as "allow".
 
-The handshake reads the sensor settings once per connect, which also syncs
-`GpsConfig.enabled`; `requestCustomVars()` and `watchRadioSettings` polls
-update it too. The firmware detects a GPS module at boot only: one attached
-after boot reads as `false` until the radio reboots.
+The handshake reads the sensor settings once per connect, before the contact
+walk, which also syncs `GpsConfig.enabled`. A radio that answers has set `gps`
+by the time `syncProgress` reaches `done`. If it is still `undefined` then, the
+radio didn't answer, or the firmware doesn't support the command, and it stays
+`undefined` until a `requestCustomVars()` call or a `watchRadioSettings` poll
+gets an answer. A `deviceCapabilities` event follows every change. The firmware
+detects a GPS module at boot only: one attached after boot reads as `false`
+until the radio reboots.
 
 ## Settings changed on the radio itself
 

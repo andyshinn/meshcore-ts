@@ -83,7 +83,8 @@ describe('watchRadioSettings', () => {
       onTestFinished(() => session.stop());
       session.watchRadioSettings({ intervalMs: 10_000 });
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(getVars(transport)).toBe(0);
+      // Only the handshake's own read.
+      expect(getVars(transport)).toBe(1);
     } finally {
       vi.useRealTimers();
     }

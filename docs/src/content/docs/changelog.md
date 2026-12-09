@@ -58,14 +58,16 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   gyrometer). `Features.SubscribeTelemetryOptions` and
   `Features.UnsubscribeTelemetryOptions` type the options.
 - **`DeviceCapabilities.gps` says whether the radio can drive a GPS module.**
-  The handshake now sends `CMD_GET_CUSTOM_VARS` once, after the battery read,
-  and every `RESP_CUSTOM_VARS` (handshake, `requestCustomVars()`,
+  The handshake now sends `CMD_GET_CUSTOM_VARS` once, after the auto-add
+  read and before the contact walk, so a radio that answers has set it before
+  `syncProgress` reaches `done`. Every `RESP_CUSTOM_VARS` (handshake, `requestCustomVars()`,
   `watchRadioSettings` polls) sets `gps: true` when the reply lists `gps`
   and `gps: false` when it doesn't. Firmware lists it only when the board is
   built with GPS support and a module was detected at boot; without it, the
   radio also refuses `setGpsConfig` / `setCustomVar('gps', …)`. It stays
   `undefined` until a reply arrives, on firmware that answers the command with
-  `RESP_ERR` (the connect still completes), and after a disconnect.
+  `RESP_ERR` or loses the reply (the connect still completes), and after a
+  disconnect. A reply that lands as the link drops is not applied.
   `deviceCapabilities` is emitted when it changes. See
   [GPS availability](../guides/events-and-state/#gps-availability).
 
