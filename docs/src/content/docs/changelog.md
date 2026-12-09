@@ -35,7 +35,12 @@ see **For consumers**._
   _Telemetry subscriptions_ guide.
 - **Companion CLI.** `session.runCompanionCli(command)` runs a line of the
   connected radio's own CLI (`CMD_RUN_CLI_COMMAND`, firmware 1.18+) and
-  returns the reply text. Typed helpers cover the 1.19 settings:
+  returns the reply text. Each command carries a two-character `XX|` tag
+  that the firmware echoes, so a late reply can't answer a later command; a
+  prefix you pass yourself comes back on the reply. Commands are limited to
+  `MAX_COMPANION_CLI_COMMAND_BYTES` (172) bytes, and `reboot` / `poweroff` /
+  `shutdown` are refused with or without a prefix (use `session.reboot()`).
+  Typed helpers cover the 1.19 settings:
   `get/setCompanionTzOffset` (fractional offsets), `get/setCompanionBleName`,
   `get/setCompanionAdcMultiplier`, `get/setCompanionBuzzer` and the GPS
   family (`getCompanionGpsStatus`, `setCompanionGpsEnabled`,
@@ -43,7 +48,10 @@ see **For consumers**._
   `getCompanionGpsFix`, `companionGpsOnce`, `companionGpsSync`,
   `getCompanionGpsFixStats`, `getCompanionGpsDiag`). Error replies throw the
   new `Errors.CompanionCliError` (`unknownCommand` is true when the firmware
-  or board lacks the setting). See the new _Companion CLI_ guide.
+  or board lacks the setting). `setCompanionBleName` refuses control
+  characters. On 1.19 `getCompanionTzOffset` returns the value at the
+  precision the radio prints it (5.125 reads back as 5.1). See the new
+  _Companion CLI_ guide.
 - **Protocol additions:** `REQ_TYPE.SUBSCRIBE` / `UNSUBSCRIBE`, `LPP_TYPE`,
   `encodeTelemetryMinDeltas`, `buildSubscribeReqData`,
   `buildUnsubscribeReqData`, `parseSubscribeReply`, `parseTelemetryPush`,
