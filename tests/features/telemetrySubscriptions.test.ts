@@ -600,11 +600,18 @@ describe('push tags in other replies', () => {
     answer(ctx, grant(60));
     await p;
     let tagHex = '';
+    let sentAt = 0;
     events.on('telemetrySubscriptionEnded', () => {
+      vi.setSystemTime(Date.now() + 60_000); // a slow listener
+      sentAt = Date.now();
       void subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch(() => {});
       tagHex = pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
     });
     resetTelemetrySubscriptions(ctx, 'link lost');
+    // The guard runs from the send, not from when the reset began.
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(
+      sentAt + 3_600_000 + TELEMETRY_TAG_GUARD_MS,
+    );
     await vi.advanceTimersByTimeAsync(30 * 60_000);
     const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
     repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
