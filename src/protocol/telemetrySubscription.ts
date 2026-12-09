@@ -59,7 +59,8 @@ const UNMONITORABLE = new Set<number>([LPP_TYPE.ACCELEROMETER, LPP_TYPE.GYROMETE
  *  `minDelta` is in the type's own units, as the node scales it (the firmware's
  *  `LPPData` helpers): volts for VOLTAGE (0.01 V steps), °C for TEMPERATURE
  *  (0.1), hPa for BAROMETRIC_PRESSURE (0.1), % for RELATIVE_HUMIDITY (0.1), A
- *  for CURRENT (0.001), and so on. `0` pushes on any change.
+ *  for CURRENT (0.001), and so on, truncated to that step like the
+ *  firmware's `LPPData::putFloat`. `0` pushes on any change.
  *
  *  GPS is special (sensors on firmware 1.19+ only): `minDelta` is a distance in
  *  METRES (mm resolution) and the sensor pushes when it has moved further than
@@ -126,10 +127,15 @@ export function encodeTelemetryMinDeltas(deltas: readonly TelemetryMinDelta[]): 
   return out;
 }
 
-/** Pack a non-negative `value` big-endian into `type`'s LPPData field at `offset`. */
+/** Pack a non-negative `value` big-endian into `type`'s LPPData field at `offset`, truncated to the field's step. */
 function writeScaled(out: Buffer, offset: number, value: number, type: number, label: string): void {
   const size = lppDataSize(type);
-  const scaled = Math.round(value * lppMultiplier(type));
+  // LPPData::putFloat truncates (`uint32_t v = value * multiplier`). With
+  // readings quantised to the same step and the node's strict `>` check,
+  // truncation pushes exactly when the change exceeds `value`; rounding up
+  // would swallow a change of one step (a SWITCH delta of 0.6 → 1). The
+  // epsilon only absorbs double error (0.29 × 1000 = 289.99999999999994).
+  const scaled = Math.floor(value * lppMultiplier(type) + 1e-6);
   // A signed field's top bit is the sign: a delta past it would read back negative.
   const max = 2 ** (size * 8 - (lppIsSigned(type) ? 1 : 0)) - 1;
   if (scaled > max) {
@@ -191,12 +197,14 @@ export interface SubscribeReply {
  *  stripped): `[expiry_secs u16 LE][reserved u16][scope name…]`, zero padded.
  *  An expiry of 0 is a refusal: the node has no region to push in, or the min
  *  deltas were invalid (or, on a 1.19 sensor, a shared login asked for a GPS
- *  delta). Returns null when the body is too short. */
+ *  delta). Returns null when the body is shorter than the 4 bytes the firmware
+ *  always sends. */
 export function parseSubscribeReply(body: Buffer): SubscribeReply | null {
-  if (body.length < 2) return null;
+  // The firmware always sends expiry + the reserved u16, refusal included.
+  if (body.length < 4) return null;
   const expirySecs = body.readUInt16LE(0);
   if (expirySecs === 0) return { granted: false, expirySecs: 0, scope: null };
-  const name = body.subarray(Math.min(4, body.length));
+  const name = body.subarray(4);
   const nul = name.indexOf(0);
   return { granted: true, expirySecs, scope: (nul === -1 ? name : name.subarray(0, nul)).toString('utf8') };
 }

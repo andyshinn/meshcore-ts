@@ -156,7 +156,7 @@ describe('subscribeTelemetry', () => {
     binaryResp(ctx, '02000000', REFUSAL);
     await expect(second.p).resolves.toMatchObject({ granted: false });
     // The firmware stores the new push tag before it validates the request.
-    expect(getTelemetrySubscription(ctx, KEY)?.pushTag).toBe(first.pushTag);
+    expect(getTelemetrySubscription(ctx, KEY)?.pushTag).toBe(second.pushTag);
     binaryResp(ctx, u32Hex(second.pushTag), pushBody(2));
     binaryResp(ctx, u32Hex(first.pushTag), pushBody(1));
     expect(pushes.map((p) => [p.contactKey, p.timestamp])).toEqual([
@@ -182,12 +182,12 @@ describe('subscribeTelemetry', () => {
 
   it('a request awaiting the same tag takes the frame first', async () => {
     const { ctx, writes, pushes } = setup();
-    const sub = startSubscribe(ctx, writes, KEY, '01000000', { pushTag: 0x0a0b0c0d });
+    const sub = startSubscribe(ctx, writes, KEY, '01000000', { pushTag: 0xa0b0c0d0 });
     binaryResp(ctx, '01000000', grant(600, 'default'));
     await sub.p;
     const req = sendBinaryReq(ctx, KEY2, Buffer.from([0x05, 0, 0]));
-    sent(ctx, u32Hex(0x0a0b0c0d));
-    binaryResp(ctx, u32Hex(0x0a0b0c0d), Buffer.from('aa', 'hex'));
+    sent(ctx, u32Hex(0xa0b0c0d0));
+    binaryResp(ctx, u32Hex(0xa0b0c0d0), Buffer.from('aa', 'hex'));
     await expect(req).resolves.toEqual(Buffer.from('aa', 'hex'));
     expect(pushes).toEqual([]);
   });
@@ -206,6 +206,66 @@ describe('subscribeTelemetry', () => {
     await expect(subscribeTelemetry(ctx, KEY2, { minDeltas: DELTAS, pushTag: 0x90000000 })).rejects.toThrow(
       /another contact/,
     );
+  });
+
+  it('rejects a push tag in the range of the radio clock-based request tags', async () => {
+    const { ctx, writes } = setup();
+    await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, pushTag: 0x6a000000 })).rejects.toThrow(
+      /below 0x80000000/,
+    );
+    expect(writes).toEqual([]);
+    expect(ctx.rt.telemSubs.byContact.size).toBe(0);
+  });
+
+  it('a stale grant arriving after a newer one does not replace it', async () => {
+    const { ctx, writes, pushes } = setup();
+    const older = startSubscribe(ctx, writes, KEY, '01000000');
+    const newer = startSubscribe(ctx, writes, KEY, '02000000');
+    binaryResp(ctx, '02000000', grant(3600, 'default'));
+    await newer.p;
+    binaryResp(ctx, '01000000', grant(60, 'default'));
+    await expect(older.p).resolves.toMatchObject({ granted: true, expirySecs: 60 });
+    expect(getTelemetrySubscription(ctx, KEY)).toMatchObject({ pushTag: newer.pushTag, expirySecs: 3600 });
+    binaryResp(ctx, u32Hex(newer.pushTag), pushBody(1));
+    expect(pushes).toHaveLength(1);
+  });
+
+  it('renewals that never reached the radio leave the live tag routed', async () => {
+    const { ctx, writes, pushes } = setup();
+    const first = startSubscribe(ctx, writes, KEY, '01000000');
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await first.p;
+    for (let i = 0; i < 2; i += 1) {
+      await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: AbortSignal.abort() })).rejects.toBeDefined();
+    }
+    expect(ctx.rt.telemSubs.byTag.size).toBe(1);
+    binaryResp(ctx, u32Hex(first.pushTag), pushBody(1));
+    expect(pushes).toHaveLength(1);
+  });
+
+  it('a renewal sent but never answered keeps its tag routed alongside the live one', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes, pushes } = setup();
+    const first = startSubscribe(ctx, writes, KEY, '01000000');
+    binaryResp(ctx, '01000000', grant(3600, 'default'));
+    await first.p;
+    const second = startSubscribe(ctx, writes, KEY, '02000000');
+    const failed = expect(second.p).rejects.toThrow(/no reply/);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    await failed;
+    // The node may have taken it and re-tagged the subscription.
+    binaryResp(ctx, u32Hex(second.pushTag), pushBody(2));
+    binaryResp(ctx, u32Hex(first.pushTag), pushBody(1));
+    expect(pushes.map((p) => p.timestamp)).toEqual([2, 1]);
+  });
+
+  it('the expiry timer does not keep the process alive', async () => {
+    const { ctx, writes } = setup();
+    const sub = startSubscribe(ctx, writes, KEY, '01000000');
+    binaryResp(ctx, '01000000', grant(600, 'default'));
+    await sub.p;
+    const timer = ctx.rt.telemSubs.byContact.get(KEY)?.timer as unknown as NodeJS.Timeout;
+    expect(timer.hasRef()).toBe(false);
   });
 
   it('rejects bad deltas before sending anything', async () => {

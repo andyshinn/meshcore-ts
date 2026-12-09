@@ -921,9 +921,9 @@ export interface SubscribeTelemetryOptions {
   /** Requested length, seconds (1..65535). Default 3600
    *  (`Protocol.TELEM_SUBSCRIBE_MAX_SECS`, the most a 1.19 repeater grants). */
   timeoutSecs?: number;
-  /** u32 to tag pushes with. Default: a random tag ≥ 0x80000000 that can't
-   *  collide with the radio's request tags. Must not belong to another
-   *  contact's subscription. */
+  /** u32 to tag pushes with, 0x80000000..0xFFFFFFFF (lower values could equal
+   *  a request tag the radio takes from its clock). Default: a random one. Must
+   *  not belong to another contact's subscription. */
   pushTag?: number;
   /** How long to wait for the node's reply. Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
   replyTimeoutMs?: number;
@@ -957,6 +957,11 @@ export async function subscribeTelemetry(
   opts: SubscribeTelemetryOptions,
 ): Promise<SubscribeTelemetryResult> {
   const pushTag = opts.pushTag ?? telemetrySubscriptions.newPushTag(ctx);
+  if (pushTag < telemetrySubscriptions.PUSH_TAG_MIN) {
+    throw new RangeError(
+      `push tag ${pushTag} is below 0x80000000: it could equal a request tag the radio takes from its clock`,
+    );
+  }
   const reqData = buildSubscribeReqData({
     pushTag,
     timeoutSecs: opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS,
@@ -970,10 +975,17 @@ export async function subscribeTelemetry(
   const timeoutMs = opts.replyTimeoutMs ?? ADMIN_REPLY_TIMEOUT_MS;
   const ticket = telemetrySubscriptions.beginSubscribe(ctx, contactKey, pushTag);
   let body: Buffer;
+  let onAir = false;
   try {
-    body = await sendBinaryReq(ctx, contactKey, reqData, { timeoutMs, signal: opts.signal });
+    body = await sendBinaryReq(ctx, contactKey, reqData, {
+      timeoutMs,
+      signal: opts.signal,
+      onSent: () => {
+        onAir = true;
+      },
+    });
   } catch (err) {
-    telemetrySubscriptions.completeSubscribe(ctx, ticket, null);
+    telemetrySubscriptions.completeSubscribe(ctx, ticket, { failed: true, onAir });
     if (err instanceof Error && /timed out/.test(err.message)) {
       throw new Error(
         `telemetry subscribe to ${contactKey}: no reply within ${timeoutMs}ms (repeaters before firmware 1.19 ` +
@@ -984,7 +996,7 @@ export async function subscribeTelemetry(
     throw err;
   }
   const reply = parseSubscribeReply(body);
-  const tracked = telemetrySubscriptions.completeSubscribe(ctx, ticket, reply);
+  const tracked = telemetrySubscriptions.completeSubscribe(ctx, ticket, reply ? { reply } : { failed: true, onAir: true });
   if (!reply) throw new Error(`telemetry subscribe to ${contactKey}: reply too short (${body.length}B)`);
   if (!reply.granted) return { ...reply, pushTag, expiresAt: null };
   const expiresAt = tracked?.pushTag === pushTag ? tracked.expiresAt : Date.now() + reply.expirySecs * 1000;

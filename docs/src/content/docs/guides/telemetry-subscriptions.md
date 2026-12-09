@@ -67,15 +67,21 @@ session.events.on('telemetryPush', (push) => {
 ```
 
 A push carries the node's whole telemetry, not only the value that changed.
-Right after you subscribe, the node's first read always pushes, because it has
-nothing to compare against yet. Replies to your own `sendTelemetryReq` still
+Don't count on a push right after you subscribe. The node's first read
+compares against the values it last pushed to you, or against zeros if it
+never has, using the same delta check as every later read. A battery voltage
+usually differs from zero by more than the delta, so it pushes; a switch that
+stays at 0 never does, and a renewal pushes only if something moved since the
+last push. For a starting reading, call `sendTelemetryReq`. Replies to your own `sendTelemetryReq` still
 arrive as `repeaterTelemetry`, not as pushes.
 
 ## Choosing min deltas
 
 Each entry names an LPP `channel`, a `type` (see `Protocol.LPP_TYPE`) and a
 `minDelta`. The node pushes when the reading moves **more than** `minDelta`
-from the value it last pushed. `minDelta: 0` pushes on any change.
+from the value it last pushed. `minDelta: 0` pushes on any change. The node
+stores the delta truncated to the reading's resolution (so `0.6` on a
+`SWITCH` becomes `0`, and any change pushes).
 
 `minDelta` is in the reading's own units, at the node's resolution:
 
@@ -135,6 +141,18 @@ Subscriptions survive a transport disconnect. The node keeps pushing while
 you're away, but the radio can't hand you those pushes until you reconnect, so
 the ones sent in the meantime are lost.
 
+## Logging in to a subscribed node
+
+The companion firmware checks whether a reply is the answer to a pending
+login by the sender alone, before it looks at the tag. So if a node you're
+subscribed to pushes telemetry while a `repeaterLogin` to that same node is
+waiting, the companion takes the push for the login reply. Usually that
+reports a failed login (the `repeaterLogin` promise rejects), and the real
+login reply then arrives as an unmatched frame and is dropped. The library
+can't see or undo this. If a login to a subscribed node fails, retry it; to
+avoid it, log in before subscribing, or right after a push (the node reads
+once a minute).
+
 ## Low-level pieces
 
 `Protocol.buildSubscribeReqData`, `buildUnsubscribeReqData`,
@@ -142,5 +160,7 @@ the ones sent in the meantime are lost.
 and reply bodies, for use with `session.sendBinaryRequest`. The session
 methods above handle the bookkeeping for you. Pushes reach the app as
 unmatched `PUSH_BINARY_RESPONSE` frames, and their push tag is the only way to
-tell which node sent one. The library picks push tags at or above
-`0x80000000`, which can't collide with the radio's own request tags.
+tell which node sent one. Push tags must be at or above `0x80000000`
+(`subscribeTelemetry` rejects a lower `pushTag`): the radio tags its own
+requests with its clock time, which stays below that until 2038, so the two
+can't be confused.
