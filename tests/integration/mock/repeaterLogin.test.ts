@@ -78,7 +78,11 @@ describe.each(REACHES)('repeater login, %s', (reach) => {
     const result = await untilSettled(session.repeaterLogin(key, ''));
 
     expect(result).toMatchObject({ isAdmin: false, permissions: 0, aclPermissions: PERM_ACL.GUEST });
-    expect(session.admin.getSession(key)).toMatchObject({ role: 'guest', aclPermissionsBits: PERM_ACL.GUEST });
+    expect(session.admin.getSession(key)).toMatchObject({
+      role: 'guest',
+      aclRole: 'guest',
+      aclPermissionsBits: PERM_ACL.GUEST,
+    });
     expect(hill.clients.map((c) => c.permissions)).toEqual([PERM_ACL.GUEST]);
   });
 

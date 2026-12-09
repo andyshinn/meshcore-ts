@@ -434,3 +434,19 @@ export const PERM_BITS = {
   ACL_ADMIN: 0x03,
   ACL_ROLE_MASK: 0x03,
 } as const;
+
+// Bits of the GET_STATUS `err_events` field (the 'Error events' status field)
+// — the Dispatcher's `_err_flags`, firmware src/Dispatcher.h. Flags are sticky
+// until the node reboots.
+export const ERR_EVENT = {
+  /** Outbound packet pool / queue was full. */
+  FULL: 1 << 0,
+  /** Channel-activity detection timed out before a send. */
+  CAD_TIMEOUT: 1 << 1,
+  /** The radio did not re-enter receive mode in time. */
+  STARTRX_TIMEOUT: 1 << 2,
+  /** Role-specific diagnostic flag. Firmware ≥ 1.19 repeaters and sensors set
+   *  it when they drop a CLI / text message whose payload is not valid UTF-8
+   *  (or has control characters or non-zero padding). */
+  DIAG1: 1 << 8,
+} as const;

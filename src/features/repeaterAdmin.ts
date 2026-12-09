@@ -808,6 +808,7 @@ export async function repeaterLogin(
     publicKeyHex: lookup.publicKeyHex,
     mode,
     role,
+    aclRole: result.aclRole,
     permissionsBits: result.permissions,
     aclPermissionsBits: result.aclPermissions,
     firmwareVerLevel: result.firmwareVerLevel,

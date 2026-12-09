@@ -15,6 +15,13 @@ export interface LoginSuccess {
   aclPermissions: number | null;
   firmwareVerLevel: number | null;
   isAdmin: boolean;
+  /** The role this login was granted. Decoded from the ACL permissions byte
+   *  (`aclPermissions`, low 2 bits) on the 14-byte form, so a firmware ≥ 1.19
+   *  read-only password login (PERM_ACL_READ_ONLY) reads `'readOnly'` rather
+   *  than being lumped in with guests. `'admin'` whenever `isAdmin` is true.
+   *  The legacy 8-byte form only says admin or not, so it reads `'admin'` or
+   *  `'guest'`. */
+  aclRole: AclRole;
 }
 
 export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
@@ -22,18 +29,20 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
   const permissions = frame[1];
   const pubKeyPrefixHex = frame.subarray(2, 8).toString('hex');
   if (frame.length >= 14) {
+    // frame[1] is NOT a role byte — the repeater firmware sends it as a plain
+    // boolean (`reply_data[6] = client->isAdmin() ? 1 : 0`), so testing its low
+    // bit is correct here. frame[12] IS the raw ACL role byte, where the low 2
+    // bits are a VALUE (PERM_ACL_ADMIN = 3): read-only (1) and read-write (2)
+    // must not be read as admin, hence the mask-and-compare.
+    const isAdmin = (permissions & 0x01) !== 0 || (frame[12] & PERM_BITS.ACL_ROLE_MASK) === PERM_BITS.ACL_ADMIN;
     return {
       permissions,
       pubKeyPrefixHex,
       serverTagHex: frame.subarray(8, 12).toString('hex'),
       aclPermissions: frame[12],
       firmwareVerLevel: frame[13],
-      // frame[1] is NOT a role byte — the repeater firmware sends it as a plain
-      // boolean (`reply_data[6] = client->isAdmin() ? 1 : 0`), so testing its low
-      // bit is correct here. frame[12] IS the raw ACL role byte, where the low 2
-      // bits are a VALUE (PERM_ACL_ADMIN = 3): read-only (1) and read-write (2)
-      // must not be read as admin, hence the mask-and-compare.
-      isAdmin: (permissions & 0x01) !== 0 || (frame[12] & 0x03) === 0x03,
+      isAdmin,
+      aclRole: isAdmin ? 'admin' : decodeAclRole(frame[12]),
     };
   }
   return {
@@ -43,6 +52,7 @@ export function parseLoginSuccess(frame: Buffer): LoginSuccess | null {
     aclPermissions: null,
     firmwareVerLevel: null,
     isAdmin: permissions !== 0,
+    aclRole: permissions !== 0 ? 'admin' : 'guest',
   };
 }
 
@@ -540,6 +550,12 @@ interface StatDescriptor {
 // payload is too short to hold, which is what makes legacy frames degrade rather
 // than throw. Current firmware sends 56 bytes; pre-v1.12.0 repeaters send 52 (no
 // `n_recv_errors`).
+//
+// 'Error events' is a bit set (see ERR_EVENT in codes.ts); firmware ≥ 1.19 adds
+// ERR_EVENT.DIAG1 for dropped non-UTF-8 CLI text. The firmware's dup counters
+// are u32 squeezed into the u16 'Direct dups' / 'Flood dups' fields: ≥ 1.19
+// saturates them at 0xFFFF (65535 means "65535 or more"), older firmware wraps
+// them modulo 65536, so a small value from a pre-1.19 node may have wrapped.
 const STATUS_FIELDS: StatDescriptor[] = [
   { name: 'Battery', offset: 0, size: 2, read: (b, o) => b.readUInt16LE(o) / 1000, unit: 'V' }, // batt_milli_volts
   { name: 'TX queue', offset: 2, size: 2, read: (b, o) => b.readUInt16LE(o) }, // curr_tx_queue_len
@@ -553,7 +569,7 @@ const STATUS_FIELDS: StatDescriptor[] = [
   { name: 'Direct sent', offset: 28, size: 4, read: (b, o) => b.readUInt32LE(o) }, // n_sent_direct
   { name: 'Flood rx', offset: 32, size: 4, read: (b, o) => b.readUInt32LE(o) }, // n_recv_flood
   { name: 'Direct rx', offset: 36, size: 4, read: (b, o) => b.readUInt32LE(o) }, // n_recv_direct
-  { name: 'Error events', offset: 40, size: 2, read: (b, o) => b.readUInt16LE(o) }, // err_events (was n_full_events)
+  { name: 'Error events', offset: 40, size: 2, read: (b, o) => b.readUInt16LE(o) }, // err_events (was n_full_events) — ERR_EVENT bit flags
   { name: 'Last SNR', offset: 42, size: 2, read: (b, o) => b.readInt16LE(o) / 4, unit: 'dB' }, // last_snr (×4)
   { name: 'Direct dups', offset: 44, size: 2, read: (b, o) => b.readUInt16LE(o) }, // n_direct_dups
   { name: 'Flood dups', offset: 46, size: 2, read: (b, o) => b.readUInt16LE(o) }, // n_flood_dups

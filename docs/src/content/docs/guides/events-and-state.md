@@ -203,6 +203,85 @@ A genuine answer that arrives inside a widened guard is diverted to
 the guard off. The guard only acts while a late reply is owed: commands that
 don't follow a timeout, abort or supersede are never affected.
 
+## Repeater and sensor login roles
+
+`repeaterLogin` resolves with the role the node granted, and the session keeps
+it in `session.admin.getSession(key)`:
+
+```ts
+const login = await session.repeaterLogin(key, password);
+login.aclRole; // 'admin' | 'readWrite' | 'readOnly' | 'guest'
+login.isAdmin; // aclRole === 'admin'
+session.admin.getSession(key)?.aclRole; // same value
+```
+
+The older `role` field on the session is only admin-or-not: every role short
+of admin reads `'guest'` there. Use `aclRole` to tell a read-only login apart
+from a guest.
+
+Firmware 1.19 repeaters and sensors accept a third password, `ro.password`,
+that logs in read-only. Sensors also gain a guest password. Guest and
+read-only logins share one password, so the node keeps them in RAM only and
+never saves them to its ACL. A client already saved in the ACL (an admin, say)
+keeps its saved role even when it logs in with a shared password. What each
+role may do is decided by the firmware, and a refused request gets no reply,
+so it times out:
+
+- **Repeater:** `GET_STATUS`, telemetry and neighbours answer any logged-in
+  client. The ACL list (`repeaterRequestAcl`) answers admins only.
+- **Sensor:** a guest gets base telemetry only (battery voltage and the MCU
+  temperature). A read-only login gets every reading except location (GPS).
+  The min/max/avg series needs read-only or better, and the ACL list needs admin.
+
+On firmware 1.18 and older, `ro.password` doesn't exist: that password gets no
+reply, like any wrong password. A 1.18 sensor accepts only the admin password.
+
+### Remote CLI settings
+
+The library has no typed accessors for repeater settings; send them with
+`repeaterSendCli`. Firmware 1.19 adds:
+
+| Command | Reply |
+| --- | --- |
+| `get ro.password` / `set ro.password <pw>` | `> <pw>` / `OK`. `set ro.password` with no value clears it, which turns read-only logins off. |
+| `get advert.loc` / `set advert.loc none\|share\|prefs` | `> share` / `OK`. Same policy as `gps advert`, which still works. |
+| `gps` and its subcommands (`on`, `off`, `sync`, `diag`, `period`, `firstfix`, …) | These are now part of every build. On a node with no GPS most answer `Error, gps provider not found`. |
+
+The admin, guest and read-only passwords must now differ: setting one to
+another's value answers `Error, must differ from …`. Several replies changed
+from `ok` / `error` to `OK` / `Error, …`, so match them case-insensitively if you
+support both 1.18 and 1.19. On 1.18, `get ro.password` and `get advert.loc`
+answer `??: <key>`.
+
+A 1.19 CLI reply can be up to 163 bytes: 160 bytes of text plus a reflected
+`XX|` prefix. The library has no length limit on CLI replies. The companion
+radio does cut each contact message to fit its 176-byte frame, though, which
+leaves 160 bytes for the text, so the end of a maximum-length reply may never
+reach the app.
+
+### Status: error flags and dup counters
+
+The `Error events` status field is a set of bit flags. Test it with
+`Protocol.ERR_EVENT`:
+
+```ts
+import { Protocol } from '@andyshinn/meshcore-ts';
+
+session.events.on('repeaterStatus', (s) => {
+  const err = s.fields.find((f) => f.name === 'Error events')?.value as number;
+  if (err & Protocol.ERR_EVENT.DIAG1) console.warn('node dropped a malformed CLI / text message');
+});
+```
+
+Firmware 1.19 sets `ERR_EVENT.DIAG1` when it drops a CLI line or text message
+that isn't valid UTF-8, contains a control character other than tab, newline
+or carriage return, or has non-zero padding. The flag stays set until the node
+reboots or an admin sends the `clear stats` CLI command.
+
+`Direct dups` and `Flood dups` are 16-bit fields. Firmware 1.19 caps them at
+65535, so 65535 means "65535 or more". Older firmware let them wrap past 65535
+back to zero, so a small value from a pre-1.19 node may have wrapped.
+
 ## What the session can do
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,

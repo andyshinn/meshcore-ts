@@ -27,6 +27,7 @@ describe('public surface — top-level', () => {
     expect(pkg.Protocol.BufferReader).toBeTypeOf('function');
     expect(pkg.Protocol.CMD).toBeDefined();
     expect(pkg.Protocol.RESP).toBeDefined();
+    expect(pkg.Protocol.ERR_EVENT).toEqual({ FULL: 1, CAD_TIMEOUT: 2, STARTRX_TIMEOUT: 4, DIAG1: 256 });
     expect(pkg.Transports.Serial).toBeTypeOf('function');
     expect(pkg.Transports.Loopback).toBeTypeOf('function');
     expect(pkg.Ports.noopLogger).toBeDefined();
