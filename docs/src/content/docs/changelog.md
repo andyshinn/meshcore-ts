@@ -28,7 +28,9 @@ see **For consumers**._
   A custom `pushTag` must be at least 2^29 seconds (about 17 years) away
   from the radio's clock in the 32-bit space
   (`Features.PUSH_TAG_MIN_CLOCK_DISTANCE`), because the radio tags its own
-  requests with its clock time; the default tag is chosen opposite the clock.
+  requests with its clock time, and must not be `0` (the radio would report
+  its pushes as telemetry replies); the default tag is chosen opposite the
+  clock.
   A refused renewal only moves the push tag; the earlier grant stays active.
   Min deltas are truncated to the reading's resolution like the firmware
   does.
