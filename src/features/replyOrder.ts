@@ -18,21 +18,25 @@
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {
   next: number;
-  /** Bumped whenever the RESP_SENT queues (admin sends, DM sends) may have
-   *  credited a RESP_SENT to the wrong waiter, or lost a waiter without
-   *  crediting it: a RESP_SENT wait timed out, a tombstone dropped a reply or
+  /** Bumped whenever the RESP_SENT queues (admin sends, DM sends, typed
+   *  RESP_SENT waiters) may have credited a RESP_SENT to the wrong waiter, or
+   *  lost a waiter without crediting it: a RESP_SENT wait timed out, a tombstone dropped a reply or
    *  expired without one, a RESP_SENT came with no waiter at all, a waiter
    *  was removed without its reply (write failure, teardown), or a RESP_ERR
    *  went to a waiter other than the newest (see {@link errorKeepsQueuesInStep}).
-   *  While it stays put and both queues have emptied, every RESP_SENT went
-   *  to its own send. */
+   *  While it stays put and all three queues have emptied, every RESP_SENT
+   *  went to its own send. */
   sentDisturbances: number;
+  /** Typed RESP_SENT waiters (a path discovery's `ctx.request` for RESP_SENT)
+   *  still waiting. They take a RESP_SENT ahead of the admin and DM queues
+   *  when theirs is the oldest command, so they are a third RESP_SENT queue. */
+  typedSentWaiters: number;
   /** Called after each RESP_SENT / RESP_ERR the RESP_SENT queues handle. */
   sentQueueListeners: Set<() => void>;
 }
 
 export function createReplyOrderRuntime(): ReplyOrderRuntime {
-  return { next: 0, sentDisturbances: 0, sentQueueListeners: new Set() };
+  return { next: 0, sentDisturbances: 0, typedSentWaiters: 0, sentQueueListeners: new Set() };
 }
 
 /** The RESP_SENT queues lost track of which reply is whose (see

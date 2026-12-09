@@ -180,7 +180,8 @@ export function telemetryLoginImpostor(
 // ---- Logins wait out telemetry requests of unknown tag ------------------
 //
 // A request's tag is learned only from its RESP_SENT, which carries no
-// correlation id: the RESP_SENT queues (admin and DM sends) credit it by
+// correlation id: the RESP_SENT queues (admin sends, DM sends, and typed
+// RESP_SENT waiters such as a path discovery) credit it by
 // write order. A RESP_SENT that is lost, late, or surplus puts the queues out
 // of step, so a SUBSCRIBE / UNSUBSCRIBE may be credited another send's tag,
 // or none, and its own goes unguarded. The node's reply would then pass as a
@@ -190,8 +191,8 @@ export function telemetryLoginImpostor(
 // written, by which time its reply has normally come and gone. A reply later
 // than that may still pass as a login: an accepted risk.
 //
-// The tag is certain once the request has been credited a RESP_SENT and both
-// RESP_SENT queues have since emptied, with nothing out of step on the way
+// The tag is certain once the request has been credited a RESP_SENT and all
+// three RESP_SENT queues have since emptied, with nothing out of step on the way
 // (ReplyOrderRuntime.sentDisturbances unchanged since the request was
 // written). Once every send has had a RESP_SENT and none went missing or
 // spare, each had its own. A RESP_ERR doesn't count: it is routed across
@@ -253,7 +254,8 @@ function isResolved(ctx: FeatureContext, req: UnresolvedReq): boolean {
     !req.doubtful &&
     req.disturbances === ctx.rt.replyOrder.sentDisturbances &&
     ctx.rt.adminCorr.adminSentQueue.length === 0 &&
-    ctx.rt.dm.dmSendQueue.length === 0
+    ctx.rt.dm.dmSendQueue.length === 0 &&
+    ctx.rt.replyOrder.typedSentWaiters === 0
   );
 }
 
@@ -283,12 +285,19 @@ export function hasUnresolvedTelemetryReq(ctx: FeatureContext, contactKey: strin
 }
 
 /** Resolve once no telemetry request to `contactKey` looks unresolved, or at
- *  `giveUpAt` (wall-clock ms) at the latest. Never rejects. The state can
+ *  `giveUpAt` (wall-clock ms) at the latest, or as soon as `signal` aborts
+ *  (its timer and listener go with it). Never rejects. The state can
  *  change again before the caller resumes, so check
  *  {@link hasUnresolvedTelemetryReq} again in the turn that acts on it. */
-export async function untilTelemetryReqsResolved(ctx: FeatureContext, contactKey: string, giveUpAt: number): Promise<void> {
+export async function untilTelemetryReqsResolved(
+  ctx: FeatureContext,
+  contactKey: string,
+  giveUpAt: number,
+  signal?: AbortSignal,
+): Promise<void> {
   const listeners = ctx.rt.replyOrder.sentQueueListeners;
   for (;;) {
+    if (signal?.aborted) return;
     const until = Math.min(unresolvedUntil(ctx, contactKey), giveUpAt);
     const now = Date.now();
     if (until <= now) return;
@@ -296,10 +305,12 @@ export async function untilTelemetryReqsResolved(ctx: FeatureContext, contactKey
       const wake = (): void => {
         clearTimeout(timer);
         listeners.delete(wake);
+        signal?.removeEventListener('abort', wake);
         resolve();
       };
       const timer = setTimeout(wake, until - now);
       listeners.add(wake);
+      signal?.addEventListener('abort', wake, { once: true });
     });
   }
 }

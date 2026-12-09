@@ -872,17 +872,16 @@ export async function repeaterLogin(
     const corr = ctx.rt.adminCorr;
     const giveUpAt = Date.now() + ADMIN_REPLY_TIMEOUT_MS;
     let cancelled: Error | undefined;
-    let cancel!: (err: Error) => void;
-    const teardown = new Promise<void>((resolve) => {
-      cancel = (err) => {
-        cancelled = err;
-        resolve();
-      };
-    });
+    // Teardown aborts the wait, clearing its timer and listener at once.
+    const abort = new AbortController();
+    const cancel = (err: Error): void => {
+      cancelled = err;
+      abort.abort();
+    };
     corr.waitingLogins.add(cancel);
     try {
       while (cancelled === undefined && Date.now() < giveUpAt && hasUnresolvedTelemetryReq(ctx, contactKey)) {
-        await Promise.race([untilTelemetryReqsResolved(ctx, contactKey, giveUpAt), teardown]);
+        await untilTelemetryReqsResolved(ctx, contactKey, giveUpAt, abort.signal);
       }
     } finally {
       corr.waitingLogins.delete(cancel);

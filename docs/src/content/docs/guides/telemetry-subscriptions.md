@@ -148,7 +148,7 @@ one's reply. Requests to different nodes don't wait for each other.
     node's reply arrives while no login is pending. The login is never
     refused for this, only delayed, and never by more than 20 s. Usually
     the delay is just the moment until the radio has answered every send
-    still waiting for its `RESP_SENT`. It lasts the full 20 s when any
+    still waiting for its `RESP_SENT` (path discoveries included). It lasts the full 20 s when any
     `RESP_SENT` went missing or came late meanwhile, or when the radio
     refused the request (`RESP_ERR`), since that error may be another
     command's, even an older one's that came late. A disconnect or

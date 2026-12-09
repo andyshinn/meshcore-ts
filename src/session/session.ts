@@ -51,7 +51,14 @@ import { encodeSetRadioParams, encodeSetRadioTxPower } from '../features/radioPa
 import * as rawData from '../features/rawData';
 import { FeatureRegistry } from '../features/registry';
 import * as repeaterAdmin from '../features/repeaterAdmin';
-import { markNextReplyMaybeTaken, nextReplySeq, oldestSeq } from '../features/replyOrder';
+import {
+  errorKeepsQueuesInStep,
+  markNextReplyMaybeTaken,
+  nextReplySeq,
+  noteSentDisturbance,
+  notifySentQueues,
+  oldestSeq,
+} from '../features/replyOrder';
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
@@ -671,10 +678,21 @@ export class MeshCoreSession {
         const i = this.pendingAcks.indexOf(ackEntry);
         if (i !== -1) this.pendingAcks.splice(i, 1);
       };
+      // A RESP_SENT waiter is one of the RESP_SENT queues telemetry tag
+      // certainty watches (see ReplyOrderRuntime.typedSentWaiters): count it
+      // while it waits, and say whether it left the queues in step.
+      const sentWaiter = expect === RESP.SENT;
+      const sentDone = (disturbed: boolean) => {
+        if (!sentWaiter) return;
+        this.rt.replyOrder.typedSentWaiters -= 1;
+        if (disturbed) noteSentDisturbance(this);
+        notifySentQueues(this);
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         removeTyped();
+        sentDone(true);
         // The late answer may be the typed reply or a RESP_ERR. Either one
         // clears the tombstone; the typed reply then goes on as usual.
         ackEntry.answeredBy = expect;
@@ -691,6 +709,7 @@ export class MeshCoreSession {
           settled = true;
           clearTimeout(timer);
           removeTyped();
+          sentDone(ack.closed === true || !errorKeepsQueuesInStep(this, ackEntry));
           resolve({ ack });
         },
         timer,
@@ -704,6 +723,7 @@ export class MeshCoreSession {
           settled = true;
           clearTimeout(timer);
           removeAck();
+          sentDone(false);
           try {
             onReply?.(f);
           } catch (err) {
@@ -716,6 +736,7 @@ export class MeshCoreSession {
           settled = true;
           clearTimeout(timer);
           removeAck();
+          sentDone(true);
           reject(err);
         },
         timer,
@@ -726,6 +747,7 @@ export class MeshCoreSession {
       const queue = this.pendingTyped.get(expect) ?? [];
       queue.push(typedEntry);
       this.pendingTyped.set(expect, queue);
+      if (sentWaiter) this.rt.replyOrder.typedSentWaiters += 1;
       signal?.addEventListener(
         'abort',
         () => {
@@ -734,6 +756,7 @@ export class MeshCoreSession {
           settled = true;
           clearTimeout(timer);
           removeTyped();
+          sentDone(true);
           reject(signal.reason);
         },
         { once: true },
@@ -762,6 +785,7 @@ export class MeshCoreSession {
         settled = true;
         clearTimeout(timer);
         removeTyped();
+        sentDone(true);
         reject(err as Error);
       });
       if (onWriteSettled) {
@@ -2730,6 +2754,9 @@ export class MeshCoreSession {
     contactKey: string,
     password: string,
   ): Promise<LoginSuccess & { mode: AdminMode; effective: repeaterAdmin.RepeaterReachMode }> {
+    // Refused before it can wait on a telemetry request: no stop() teardown
+    // would end that wait, so it could write after a later start().
+    this.assertStarted();
     return repeaterAdmin.repeaterLogin(this.ctx, contactKey, password);
   }
 

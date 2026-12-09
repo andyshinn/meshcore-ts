@@ -25,7 +25,7 @@ import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../
 import { CMD, ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
 import { addContact, makeFeatureCtx, PK } from '../support/featureCtx';
-import { flush, makeSession } from '../support/harness';
+import { deliver, flush, makeSession } from '../support/harness';
 
 const KEY = `c:${PK}`;
 const DELTAS = [{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.05 }];
@@ -662,6 +662,55 @@ describe('the session refuses telemetry requests once it is not commandable', ()
     await flush();
     expect(transport.sent).toHaveLength(before);
     expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+});
+
+describe('session-level login waits', () => {
+  function respSent(tag: number): Buffer {
+    const sent = Buffer.alloc(10);
+    sent[0] = 0x06;
+    sent.writeUInt32LE(tag, 2);
+    return sent;
+  }
+  const sessionLoginWrites = (transport: { sent: Uint8Array[] }) =>
+    transport.sent.filter((w) => w[0] === CMD.SEND_LOGIN).length;
+
+  it("a path discovery's RESP_SENT credited to a request whose own was lost keeps the login waiting", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    addContact(session.state, { kind: 'repeater', name: 'Hilltop' });
+    await vi.advanceTimersByTimeAsync(0);
+    const u = session.unsubscribeTelemetry(KEY).catch((e: unknown) => e);
+    const p = session.sendPathDiscoveryReq(KEY).catch((e: unknown) => e);
+    const login = session.repeaterLogin(KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    // U's RESP_SENT is lost; the path discovery's goes to U (the older send).
+    deliver(transport, respSent(0x6b000001));
+    await vi.advanceTimersByTimeAsync(0);
+    // The admin and DM queues are empty now, but the path discovery still waits.
+    expect(sessionLoginWrites(transport)).toBe(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS - 1);
+    expect(sessionLoginWrites(transport)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sessionLoginWrites(transport)).toBe(1);
+    session.stop();
+    void [u, p, login];
+  });
+
+  it('a login after stop() is refused up front and is not sent after a restart', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    transport.setState('connected');
+    addContact(session.state, { kind: 'repeater', name: 'Hilltop' });
+    await vi.advanceTimersByTimeAsync(0);
+    void session.unsubscribeTelemetry(KEY).catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    session.stop();
+    await expect(session.repeaterLogin(KEY, 'hunter2')).rejects.toThrow('session not started');
+    session.start();
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(sessionLoginWrites(transport)).toBe(0);
   });
 });
 
@@ -1416,6 +1465,24 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     await vi.advanceTimersByTimeAsync(1);
     // Only the new login went out.
     expect(loginWrites(writes)).toBe(1);
+  });
+
+  it('a disconnect while a login waits clears its wait timer and listener at once', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    void unsubscribeTelemetry(ctx, KEY).catch(() => {});
+    const listenersBefore = ctx.rt.replyOrder.sentQueueListeners.size;
+    const timersBefore = vi.getTimerCount();
+    const login = repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.rt.replyOrder.sentQueueListeners.size).toBe(listenersBefore + 1);
+    expect(vi.getTimerCount()).toBe(timersBefore + 1);
+    resetAdmin(ctx, 'session stopped');
+    expect(await login).toMatchObject({ message: 'session stopped' });
+    expect(ctx.rt.replyOrder.sentQueueListeners.size).toBe(listenersBefore);
+    // resetAdmin cleared the unsubscribe's own RESP_SENT timer too.
+    expect(vi.getTimerCount()).toBeLessThan(timersBefore);
+    resetTelemetrySubscriptions(ctx);
   });
 
   it('a lost RESP_SENT: the node answers under an unknown tag before the login goes out, which then succeeds', async () => {
