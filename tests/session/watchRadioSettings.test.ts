@@ -6,13 +6,17 @@ const RESP_CUSTOM_VARS_HEX = (text: string) => `15${Buffer.from(text).toString('
 const getVars = (t: Transports.Loopback): number => t.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VAR).length;
 
 /** Connected session whose handshake has been left to time out, so the sync
- *  lock is free and polls are allowed to run. */
+ *  lock is free and polls are allowed to run. Its GET_CUSTOM_VARS probe is
+ *  answered: given up on, it would turn the first poll into a battery read. */
 async function settledSession(): Promise<{ session: MeshCoreSession; transport: Transports.Loopback }> {
   const transport = new Transports.Loopback();
   transport.setState('connected');
   const session = new MeshCoreSession({ transport });
   session.start();
   onTestFinished(() => session.stop());
+  for (let i = 0; i < 300 && getVars(transport) === 0; i++) await vi.advanceTimersByTimeAsync(50);
+  expect(getVars(transport)).toBe(1);
+  transport.receive(Uint8Array.from([0x15]));
   await vi.advanceTimersByTimeAsync(10 * 60_000);
   transport.sent.length = 0;
   return { session, transport };
