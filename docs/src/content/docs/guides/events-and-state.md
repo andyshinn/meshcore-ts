@@ -249,7 +249,7 @@ its own tag over that prefix, matches the reply on the tag, and puts your
 prefix back on the reply (`'ab|> MyNode'`, `'ab|Unknown command'`). The
 session picks the tag on the wire without regard to your prefix (the two can
 match by chance) and matches the reply on that tag alone, so your prefix
-can't collide with a session tag or with another command's prefix.
+plays no part in which reply the command takes.
 
 `command` must not contain NUL. Once leading spaces are dropped it must be 2
 to 172 UTF-8 bytes (`Features.LOCAL_CLI_MAX_COMMAND_BYTES`): one frame holds
