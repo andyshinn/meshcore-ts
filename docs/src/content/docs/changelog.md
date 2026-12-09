@@ -7,6 +7,92 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+_MeshCore firmware 1.19.0 support. 1.19 adds no companion command, response
+or push code and changes no frame layout (`FIRMWARE_VER_CODE` stays 14), so
+older apps keep working. This release adds the new remote features
+(telemetry subscriptions, read-only logins), the companion's own CLI, and
+guards against text that 1.19 nodes drop silently. One breaking type change:
+see **For consumers**._
+
+### Added
+
+- **Telemetry subscriptions.** `session.subscribeTelemetry(key, { minDeltas,
+  timeoutSecs })` sends `REQ_TYPE_SUBSCRIBE` to a repeater (firmware 1.19+) or
+  sensor, which then pushes its telemetry whenever a watched reading changes
+  by more than your threshold. Pushes arrive as the new `telemetryPush` event
+  with the sender, the node's timestamp, the push tag and decoded CayenneLPP
+  fields. A refusal resolves with `granted: false`; a node that never answers
+  (a repeater before 1.19, or a guest login) rejects with an explanation.
+  `unsubscribeTelemetry`, `getTelemetrySubscription(s)` and the
+  `telemetrySubscriptionEnded` event (`expired` / `unsubscribed` / `stopped`)
+  cover the rest. Subscriptions survive a transport reconnect. On a 1.19
+  sensor a GPS delta is a movement distance in metres. See the new
+  _Telemetry subscriptions_ guide.
+- **Companion CLI.** `session.runCompanionCli(command)` runs a line of the
+  connected radio's own CLI (`CMD_RUN_CLI_COMMAND`, firmware 1.18+) and
+  returns the reply text. Typed helpers cover the 1.19 settings:
+  `get/setCompanionTzOffset` (fractional offsets), `get/setCompanionBleName`,
+  `get/setCompanionAdcMultiplier`, `get/setCompanionBuzzer` and the GPS
+  family (`getCompanionGpsStatus`, `setCompanionGpsEnabled`,
+  `get/setCompanionGpsPeriod`, `get/setCompanionGpsFirstFixTimeout`,
+  `getCompanionGpsFix`, `companionGpsOnce`, `companionGpsSync`,
+  `getCompanionGpsFixStats`, `getCompanionGpsDiag`). Error replies throw the
+  new `Errors.CompanionCliError` (`unknownCommand` is true when the firmware
+  or board lacks the setting). See the new _Companion CLI_ guide.
+- **Protocol additions:** `REQ_TYPE.SUBSCRIBE` / `UNSUBSCRIBE`, `LPP_TYPE`,
+  `encodeTelemetryMinDeltas`, `buildSubscribeReqData`,
+  `buildUnsubscribeReqData`, `parseSubscribeReply`, `parseTelemetryPush`,
+  `TELEM_SUBSCRIBE_MAX_SECS`, `TELEM_MIN_DELTAS_MAX_BYTES`,
+  `CMD.RUN_CLI_COMMAND`, `RESP.CLI_REPLY`, and `ERR_EVENT` (bit flags for the
+  GET_STATUS `Error events` field; 1.19 sets `ERR_EVENT.DIAG1` when a node
+  drops text that isn't valid UTF-8).
+- **Models / Features:** `TELEMETRY_PUSH_GRACE_MS`, `TelemetrySubscription`,
+  `TelemetryPushEvent`, `TelemetrySubscriptionEndedEvent`,
+  `MAX_COMPANION_CLI_COMMAND_BYTES`, `MAX_COMPANION_BLE_NAME_BYTES`,
+  `CompanionGpsStatus`, `CompanionGpsFix`, `CompanionGpsFixStats`,
+  `SetBleNameResult`.
+
+### Changed
+
+- **`AdminRole` reports the exact ACL role** (breaking):
+  `'guest' | 'readOnly' | 'readWrite' | 'admin'`. 1.19 adds a read-only
+  password (`ro.password`) on repeaters and sensors; those logins now read
+  `'readOnly'` instead of `'guest'`. `LoginSuccess` gains the same `role`.
+- **Text a 1.19 node would drop is refused before sending.** Firmware 1.19
+  drops a DM or CLI command holding a control character other than tab, LF
+  or CR (including NUL), with no ACK, so the send used to just time out.
+  `sendDmText` / `sendDmTextWithRetry` now return `ok: false` with an error,
+  and `repeaterSendCli` / `runCompanionCli` reject. Channel text is
+  unchanged (firmware doesn't validate it).
+- **`encodeAddUpdateContact` throws on an all-zero public key.** 1.19 treats
+  that key as an empty slot, so such a contact could never be messaged or
+  removed.
+
+### Docs
+
+- Repeater and sensor login roles, the 1.19 CLI keys (`get/set ro.password`,
+  `get/set advert.loc`, `gps …`), the GET_STATUS dup counters saturating at
+  65535 on 1.19, and role-limited sensor telemetry (guests get base
+  telemetry, read-only logins get no location).
+
+### For consumers
+
+- **Update `AdminRole` checks.** `role === 'admin'` needs no change. Replace
+  `role === 'guest'` that meant "not admin" with `role !== 'admin'`, and
+  `role !== 'guest'` that meant "is admin" with `role === 'admin'`. Add
+  `'readOnly'` / `'readWrite'` cases to exhaustive switches; TypeScript flags
+  the ones you miss.
+- **Expect early refusals for control characters** in DM and CLI text (see
+  above) instead of a timeout.
+- **Telling 1.19 from 1.18:** both report ver code 14; use
+  `getDeviceInfo().firmwareVersion`. A remote repeater's login reply looks the
+  same on both, so a 1.18 repeater only shows up as an unanswered subscribe.
+- **Firmware quirk:** 1.19 compares relative humidity as 2 bytes while the
+  telemetry packs it in 1, which skews delta checks on humidity and on any
+  reading after it. The telemetry guide has details.
+
 ## 0.11.0
 
 _Fixes from running the session against a mock radio that answers like
