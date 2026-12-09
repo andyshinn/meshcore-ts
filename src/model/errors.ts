@@ -53,3 +53,21 @@ export class ProtocolTimeoutError extends Error {
     this.name = 'ProtocolTimeoutError';
   }
 }
+
+/** Thrown when the companion radio's own CLI (CMD_RUN_CLI_COMMAND) answers a
+ *  command with an error reply ("Error, …" / "Error: …" / "Unknown command"),
+ *  or a reply the typed helper cannot parse. `reply` is the firmware's text;
+ *  `unknownCommand` marks a key this firmware does not have (e.g. a 1.19 key on
+ *  1.18, or `buzzer` on a board without one). */
+export class CompanionCliError extends Error {
+  readonly unknownCommand: boolean;
+  constructor(
+    public readonly command: string,
+    public readonly reply: string,
+    message?: string,
+  ) {
+    super(`companion CLI "${command}": ${message ? `${message} (${reply})` : reply}`);
+    this.name = 'CompanionCliError';
+    this.unknownCommand = reply === 'Unknown command';
+  }
+}

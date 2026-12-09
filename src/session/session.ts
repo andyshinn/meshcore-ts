@@ -6,6 +6,7 @@ import { type AutoAddFlagsInput, autoAddFeature, requestAutoAddConfig, setAutoAd
 import { battStorageFeature, encodeGetBattAndStorage } from '../features/battStorage';
 import * as channelMessages from '../features/channelMessages';
 import * as channels from '../features/channels';
+import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
   closeContactsBulk,
@@ -1969,6 +1970,124 @@ export class MeshCoreSession {
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }
+  }
+
+  // ---- Companion CLI (the radio's own CLI) ---------------------------------
+
+  /** Run one line of the companion radio's own CLI (CMD_RUN_CLI_COMMAND,
+   *  firmware 1.18+) and resolve the reply text exactly as the firmware wrote
+   *  it, error replies ("Error, …", "Unknown command") included. Rejects before
+   *  writing on a control character other than tab / LF / CR, an empty or
+   *  over-175-byte command, `reboot` / `poweroff` / `shutdown` (which never
+   *  answer: use reboot()), or firmware older than 1.18 (ProtocolError
+   *  UNSUPPORTED_CMD, also when the radio answers RESP_ERR).
+   *  ProtocolTimeoutError when no reply arrives within `timeoutMs` (5 s). The
+   *  typed helpers below reject CompanionCliError on an error reply. */
+  async runCompanionCli(command: string, opts: { timeoutMs?: number } = {}): Promise<string> {
+    return companionCli.runCompanionCli(this.ctx, command, opts);
+  }
+
+  /** `get tz.offset`: the radio's timezone offset in hours (fractional on
+   *  firmware 1.19+, whole hours on 1.18). */
+  async getCompanionTzOffset(): Promise<number> {
+    return companionCli.getTzOffset(this.ctx);
+  }
+
+  /** `set tz.offset`, -12..14 hours. A fractional offset is read back:
+   *  firmware 1.18 truncates it to whole hours yet answers OK, which rejects
+   *  CompanionCliError. */
+  async setCompanionTzOffset(hours: number): Promise<void> {
+    return companionCli.setTzOffset(this.ctx, hours);
+  }
+
+  /** `get ble.name` (1.19+): the BLE name, or "MeshCore-<node name>" when unset. */
+  async getCompanionBleName(): Promise<string> {
+    return companionCli.getBleName(this.ctx);
+  }
+
+  /** `set ble.name` (1.19+). `null` or `''` resets to "MeshCore-<node name>".
+   *  Applies after the radio reboots. RangeError before writing for more than
+   *  31 bytes or a character from `[ ] \ : , ? *`. */
+  async setCompanionBleName(name: string | null): Promise<companionCli.SetBleNameResult> {
+    return companionCli.setBleName(this.ctx, name);
+  }
+
+  /** `get adc.multiplier` (1.19+). CompanionCliError "Error: unsupported" on a
+   *  board without an adjustable battery ADC. */
+  async getCompanionAdcMultiplier(): Promise<number> {
+    return companionCli.getAdcMultiplier(this.ctx);
+  }
+
+  /** `set adc.multiplier` (1.19+), 0..10; 0 restores the board default. */
+  async setCompanionAdcMultiplier(value: number): Promise<void> {
+    return companionCli.setAdcMultiplier(this.ctx, value);
+  }
+
+  /** `get buzzer` (1.19+, boards with a buzzer only): true when on. */
+  async getCompanionBuzzer(): Promise<boolean> {
+    return companionCli.getBuzzer(this.ctx);
+  }
+
+  /** `set buzzer on|off` (1.19+, boards with a buzzer only). */
+  async setCompanionBuzzer(on: boolean): Promise<void> {
+    return companionCli.setBuzzer(this.ctx, on);
+  }
+
+  /** `gps` (1.19+): requested state, receiver activity, last fix and mode.
+   *  CompanionCliError "Error, gps provider not found" on a build without GPS. */
+  async getCompanionGpsStatus(): Promise<companionCli.CompanionGpsStatus> {
+    return companionCli.getGpsStatus(this.ctx);
+  }
+
+  /** `gps on` / `gps off` (1.19+). */
+  async setCompanionGpsEnabled(on: boolean): Promise<void> {
+    return companionCli.setGpsEnabled(this.ctx, on);
+  }
+
+  /** `gps period` (1.19+): acquisition period in seconds, 0 = continuous. */
+  async getCompanionGpsPeriod(): Promise<number> {
+    return companionCli.getGpsPeriod(this.ctx);
+  }
+
+  /** `gps period <seconds>` (1.19+); 0 = continuous. Also turns the GPS on. */
+  async setCompanionGpsPeriod(seconds: number): Promise<void> {
+    return companionCli.setGpsPeriod(this.ctx, seconds);
+  }
+
+  /** `gps firstfix` (1.19+): first-fix timeout in seconds, 0 = no limit. */
+  async getCompanionGpsFirstFixTimeout(): Promise<number> {
+    return companionCli.getGpsFirstFixTimeout(this.ctx);
+  }
+
+  /** `gps firstfix <seconds>` (1.19+), at most 86400; 0 = no limit. */
+  async setCompanionGpsFirstFixTimeout(seconds: number): Promise<void> {
+    return companionCli.setGpsFirstFixTimeout(this.ctx, seconds);
+  }
+
+  /** `gps fix` (1.19+): the current or last fix. */
+  async getCompanionGpsFix(): Promise<companionCli.CompanionGpsFix> {
+    return companionCli.getGpsFix(this.ctx);
+  }
+
+  /** `gps once [-s]` (1.19+): acquire a fix now (`syncClock`: and set the
+   *  clock from it). Resolves the firmware's state text. */
+  async companionGpsOnce(opts: { syncClock?: boolean } = {}): Promise<string> {
+    return companionCli.gpsOnce(this.ctx, opts);
+  }
+
+  /** `gps sync` (1.19+): set the radio's clock from GPS time. */
+  async companionGpsSync(): Promise<void> {
+    return companionCli.gpsSync(this.ctx);
+  }
+
+  /** `gps fix_stats` (1.19+): time-to-first-fix statistics. */
+  async getCompanionGpsFixStats(): Promise<companionCli.CompanionGpsFixStats> {
+    return companionCli.getGpsFixStats(this.ctx);
+  }
+
+  /** `gps diag` (1.19+): the receiver's diagnostics line, unparsed. */
+  async getCompanionGpsDiag(): Promise<string> {
+    return companionCli.getGpsDiag(this.ctx);
   }
 
   /** Query battery + storage. Replies land in onPacket and update DeviceInfo. */

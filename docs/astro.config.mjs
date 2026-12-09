@@ -45,6 +45,7 @@ export default defineConfig({
             { label: 'Messaging', slug: 'guides/messaging' },
             { label: 'Events & state', slug: 'guides/events-and-state' },
             { label: 'Telemetry subscriptions', slug: 'guides/telemetry-subscriptions' },
+            { label: 'Companion CLI', slug: 'guides/companion-cli' },
             { label: 'Decoding packets', slug: 'guides/decoding-packets' },
           ],
         },

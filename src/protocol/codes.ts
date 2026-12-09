@@ -202,6 +202,10 @@ export const CMD = {
   // CMD_SEND_RAW_PACKET: [0x41][priority u8][raw packet bytes ≥2] (≥4B). Parses
   //   and transmits a fully-formed mesh packet. Replies RESP_OK / RESP_ERR.
   SEND_RAW_PACKET: 0x41,
+  // CMD_RUN_CLI_COMMAND: [0x42][command UTF-8]. Runs one line of the
+  //   companion's own CLI (firmware 1.18+, ver code 14). Replies
+  //   RESP_CLI_REPLY; RESP_ERR (UNSUPPORTED_CMD) on older firmware.
+  RUN_CLI_COMMAND: 0x42,
 
   // ---- Contact interop (group B) -----------------------------------------
 
@@ -291,6 +295,9 @@ export const RESP = {
   //   [path_len u8][data_type u16 LE][data_len u8][data bytes] — an inbound
   //   group-channel datagram. Queued offline + tickled via PUSH_MSG_WAITING.
   CHANNEL_DATA_RECV: 0x1b,
+  // RESP_CODE_CLI_REPLY [0x1d][reply UTF-8] — reply to CMD_RUN_CLI_COMMAND;
+  //   "Unknown command" for a command the firmware does not have.
+  CLI_REPLY: 0x1d,
 } as const;
 
 // Firmware error codes carried in a RESP_ERR frame as the byte after the code:
