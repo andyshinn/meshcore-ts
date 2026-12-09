@@ -104,6 +104,16 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### Changed
 
+- **Breaking: channel-message ids now include the sender.** The id hashed the
+  text with the `"<sender>: "` prefix stripped, so two senders posting the
+  same words on one channel in the same second shared an id and were merged
+  into one row, and deleting one dropped the other. The id is now
+  `chmsg-<channelKey>-<senderTs>-<hash>`, where the hash covers the full
+  channel text including the prefix the firmware adds
+  (`BaseChatMesh::sendGroupMessage`). A message with no sender prefix keeps
+  its old id. The new `Features.channelMessageId(channelKey, timestampUnix,
+  text)` computes it. See **For consumers** for migration.
+
 - **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
   inbound DM or remote-CLI text that contains a control character other than
   tab, LF or CR (NUL included), with no ACK and no CLI reply. `sendDmText` and
@@ -163,6 +173,20 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   no initial push.
 
 ### For consumers
+
+- **Migrate stored channel-message ids.** Every channel message that has a
+  sender prefix gets a new id. If you persist rows or deleted ids by id:
+  - Rows: recompute each id with `Features.channelMessageId(row.key,
+    row.ts / 1000, text)`. `text` is `` `${sender}: ${row.body}` `` when
+    `fromPublicKeyHex` is `name:<sender>`, and `row.body` otherwise. Otherwise,
+    a re-delivery of an old message under its new id becomes a second row.
+  - Deleted ids: an old id never matches again, so a deleted message could
+    come back if it is re-delivered. Recompute tombstones the same way if you
+    kept the body and sender. Otherwise keep the old ids for a while: a
+    re-delivery only happens while the packet is still circulating on the
+    mesh, so the exposure is short.
+  - Two rows that merged under one old id can't be split. The new scheme
+    applies to messages received from now on.
 
 - **`runCli` resolves `'Unknown command'` rather than rejecting** when the
   radio's CLI doesn't know the command, and `''` when the command wrote no

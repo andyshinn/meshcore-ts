@@ -22,6 +22,18 @@ const MAX_FRAME_SIZE = 176;
 // [0x03][flags][chan_idx][ts 4B] ahead of the text.
 const SEND_CHANNEL_TEXT_HEADER = 7;
 
+/** The id an inbound channel message is stored under. `text` is the full
+ *  channel text as it arrived, **including** the `"<sender>: "` prefix the
+ *  firmware prepends (`BaseChatMesh::sendGroupMessage`), so two senders posting
+ *  the same words on one channel in the same second get different ids. For a
+ *  stored {@link Message}, that text is `` `${sender}: ${message.body}` `` when
+ *  `fromPublicKeyHex` is `name:<sender>`, and `message.body` otherwise.
+ *  `timestampUnix` is the sender's timestamp in seconds (`message.ts / 1000`). */
+export function channelMessageId(channelKey: string, timestampUnix: number, text: string): string {
+  const textHash = createHash('sha1').update(text).digest('hex').slice(0, 12);
+  return `chmsg-${channelKey}-${timestampUnix}-${textHash}`;
+}
+
 /** UTF-8 bytes of `text` the radio can carry on a channel when the sender's
  *  node name is `senderName` (the firmware prepends "<name>: " to the body). */
 export function channelTextBudget(senderName: string | null | undefined): number {
@@ -309,8 +321,7 @@ export const channelMessagesFeature: Feature = {
     // Deterministic id: a second delivery of the same message (the radio's
     // seen-table wrapped, or the radio rebooted) collides here so upsertMessage
     // merges it into one row — or drops it, if the consumer removed the id.
-    const bodyHash = createHash('sha1').update(parsed.cleanBody).digest('hex').slice(0, 12);
-    const id = `chmsg-${channel.key}-${parsed.timestampUnix}-${bodyHash}`;
+    const id = channelMessageId(channel.key, parsed.timestampUnix, parsed.body);
 
     const message: Message = {
       id,
