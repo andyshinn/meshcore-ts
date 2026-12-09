@@ -156,9 +156,10 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
       session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 300, autoRenew: true }),
     );
 
-    await settle(20 * 60_000);
+    await settle(19 * 60_000);
     const subscribes = radio.frameLog.ofType('SEND_BINARY_REQ', 'in');
-    // Renewed at 80 % of 300 s: four times in 20 minutes.
+    // Renewed at 80 % of 300 s, counted from each request's send: every
+    // 240 s, so four times in 19 minutes.
     expect(subscribes.length).toBe(5);
     const now = session.getTelemetrySubscription(key);
     expect(now).toMatchObject({ pushTagHex: sub.pushTagHex, grantedSecs: 300, autoRenew: true });

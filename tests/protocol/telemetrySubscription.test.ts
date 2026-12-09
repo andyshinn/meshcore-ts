@@ -46,10 +46,12 @@ describe('encodeTelemetryMinDeltas', () => {
     expect(bytes.toString('hex')).toBe('0174000502670005037300' + '14');
   });
 
-  it('rejects types the firmware sizes differently from the reading (humidity, polyline)', () => {
+  it('rejects types the firmware misreads in its threshold check', () => {
     // LPPData::getDataSize says 2 bytes for humidity; the CayenneLPP reading
-    // holds 1, so the node can't honour the threshold.
-    for (const type of [LPP_TYPE.RELATIVE_HUMIDITY, 240]) {
+    // holds 1, so the node can't honour the threshold. Polyline is variable
+    // length. The 6-byte three-axis types fold into getFloat's uint32, which
+    // drops the X axis.
+    for (const type of [LPP_TYPE.RELATIVE_HUMIDITY, LPP_TYPE.ACCELEROMETER, LPP_TYPE.GYROMETER, 240]) {
       expect(LPP_TYPES_UNWATCHABLE.has(type)).toBe(true);
       expect(() =>
         encodeTelemetryMinDeltas([
@@ -68,11 +70,6 @@ describe('encodeTelemetryMinDeltas', () => {
     const bytes = encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.GPS, delta: 25 }]);
     expect(bytes.toString('hex')).toBe('0188000061a80000000000');
     expect(decodeTelemetryMinDeltas(bytes)).toEqual([{ channel: 1, type: LPP_TYPE.GPS, delta: 25 }]);
-  });
-
-  it('carries a wide (6-byte) type in its low 4 bytes, at the firmware multiplier (1 for axes)', () => {
-    const bytes = encodeTelemetryMinDeltas([{ channel: 4, type: LPP_TYPE.ACCELEROMETER, delta: 2 }]);
-    expect(bytes.toString('hex')).toBe('0471' + '0000' + '00000002');
   });
 
   it('round-trips through decodeTelemetryMinDeltas', () => {

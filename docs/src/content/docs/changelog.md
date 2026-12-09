@@ -49,10 +49,14 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   (`lppDataSize`, `lppMultiplier`, `lppIsSigned`). See the
   [Telemetry subscriptions guide](../guides/telemetry-subscriptions/).
   Requests to one node go out one at a time, so the session's record matches
-  the subscription the node kept. `Errors.TelemetryPushAsLoginError` reports
-  a login that the companion answered with one of the node's pushes.
-  `Protocol.LPP_TYPES_UNWATCHABLE` lists the LPP types the firmware can't
-  watch (humidity, polyline).
+  the subscription the node kept. Leases are counted from when each request
+  was sent, so a slow reply never makes the session renew after the node's
+  lease ended. `Errors.TelemetryPushAsLoginError` reports a login that the
+  companion answered with one of the node's pushes, or with its reply to a
+  SUBSCRIBE or UNSUBSCRIBE (`kind`). `Protocol.LPP_TYPES_UNWATCHABLE` lists
+  the LPP types the firmware can't watch (humidity, polyline, accelerometer,
+  gyrometer). `Features.SubscribeTelemetryOptions` and
+  `Features.UnsubscribeTelemetryOptions` type the options.
 
 ### Changed
 
@@ -119,15 +123,25 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   `MyMesh.cpp` `onContactResponse`), so a push that arrives while a login or
   `GET_STATUS` to the same node is pending is delivered as that reply: a
   failed login, or a status response holding the push bytes. When a push
-  timestamp's low byte is 0 it becomes a successful login. The session
-  recognises its own push tag in that reply and rejects the login with
-  `Errors.TelemetryPushAsLoginError` instead. Avoid logging in again or
-  polling status on a node while it is pushing.
+  timestamp's low byte is 0 it becomes a successful login. The same goes
+  for the node's reply to a SUBSCRIBE or UNSUBSCRIBE (every UNSUBSCRIBE
+  reply reads as a guest login). The session recognises its own push and
+  request tags in that reply, including a push tag for 5 minutes after an
+  unsubscribe and until the node's lease ends after a disconnect, and
+  rejects the login with `Errors.TelemetryPushAsLoginError` instead. Avoid
+  logging in again or polling status on a node while it is pushing or a
+  subscribe or unsubscribe to it is in flight.
 - **Humidity can't be watched, and hides what follows it.** Firmware 1.19
   reads a 1-byte humidity value as 2 bytes in its threshold check, so
   `subscribeTelemetry` rejects `LPP_TYPE.RELATIVE_HUMIDITY` (and polyline)
   with `RangeError`. Thresholds on values the node reports after a humidity
   reading (a BME280's pressure, later channels) never trigger.
+- **Accelerometer and gyrometer can't be watched.** Firmware 1.19 reads their
+  6-byte X/Y/Z values through a 32-bit number, losing the X axis, so
+  `subscribeTelemetry` rejects both with `RangeError`.
+- **`subscribeTelemetry` and `unsubscribeTelemetry` reject when no radio is
+  attached**, including after `stop()` with the transport still open, and
+  send nothing.
 - **`timeoutSecs` must be at least 1.** A node handed 0 replaces its
   subscription with one that has already expired, then answers as if it had
   refused.

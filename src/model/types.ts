@@ -507,10 +507,12 @@ export interface TelemetrySubscription {
   grantedSecs: number;
   /** Flood-scope region the node sends pushes under. */
   scopeName: string;
-  /** Wall-clock ms of the last successful (re)subscribe. */
+  /** Wall-clock ms the last successful (re)subscribe was sent. The node
+   *  starts its lease when it applies the request, never earlier, so the
+   *  lease is counted from here. */
   subscribedAt: number;
   /** Wall-clock ms the subscription lapses at (`subscribedAt + grantedSecs`),
-   *  unless renewed first. */
+   *  unless renewed first. Never later than the node's own expiry. */
   expiresAt: number;
   /** Whether the session re-subscribes before `expiresAt`. */
   autoRenew: boolean;

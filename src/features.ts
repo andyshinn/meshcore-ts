@@ -21,4 +21,5 @@ export type {
   RequestSentInfo,
 } from './features/repeaterAdmin';
 export type { SelfInfo } from './features/selfInfo';
+export type { SubscribeTelemetryOptions, UnsubscribeTelemetryOptions } from './features/telemetrySubscriptions';
 export type { TuningParams } from './features/tuning';

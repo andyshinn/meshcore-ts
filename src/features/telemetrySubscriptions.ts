@@ -1,4 +1,5 @@
-import { TelemetrySubscribeRefusedError } from '../model/errors';
+import type { Buffer } from 'node:buffer';
+import { ProtocolError, TelemetrySubscribeRefusedError } from '../model/errors';
 import type { TelemetrySubscription } from '../model/types';
 import {
   buildSubscribeReqData,
@@ -8,8 +9,16 @@ import {
   type TelemetryMinDelta,
 } from '../protocol/telemetrySubscription';
 import type { FeatureContext } from './feature';
-import { sendBinaryReq } from './repeaterAdmin';
-import { clearEntryTimers, dropRouting, endSubscription, pushTagHexOf, type SubscriptionEntry } from './telemetryPushes';
+import { lookupRepeaterContact, sendBinaryReq } from './repeaterAdmin';
+import {
+  clearEntryTimers,
+  dropRouting,
+  endSubscription,
+  guardTag,
+  pushTagHexOf,
+  type SubscriptionEntry,
+  TELEMETRY_TAG_GUARD_MS,
+} from './telemetryPushes';
 
 // REQ_TYPE_SUBSCRIBE / REQ_TYPE_UNSUBSCRIBE over CMD_SEND_BINARY_REQ, plus the
 // session-side bookkeeping: expiry, opt-in auto-renew. Wire format and
@@ -64,7 +73,44 @@ function newPushTag(ctx: FeatureContext): number {
   }
 }
 
-/** Send one SUBSCRIBE for `contactKey` with `pushTag`; resolve the grant. */
+/** Send a SUBSCRIBE or UNSUBSCRIBE and resolve the reply body. Its request
+ *  tag is guarded against login replies (see telemetryLoginImpostor) while
+ *  the reply is awaited, and for TELEMETRY_TAG_GUARD_MS after the wait gives
+ *  up, since the reply may still come. */
+async function sendTelemetryReq(
+  ctx: FeatureContext,
+  contactKey: string,
+  kind: 'subscribe' | 'unsubscribe',
+  reqData: Buffer,
+  opts: { replyTimeoutMs?: number; signal?: AbortSignal },
+): Promise<Buffer> {
+  const guards = ctx.rt.telemetrySubs.guardTags;
+  let tagHex: string | undefined;
+  let answered = false;
+  try {
+    const body = await sendBinaryReq(ctx, contactKey, reqData, {
+      timeoutMs: opts.replyTimeoutMs,
+      signal: opts.signal,
+      onTag: (tag) => {
+        tagHex = tag;
+        guardTag(ctx, tag, { contactKey, kind, until: Number.POSITIVE_INFINITY });
+      },
+    });
+    answered = true;
+    return body;
+  } finally {
+    const guard = tagHex !== undefined ? guards.get(tagHex) : undefined;
+    if (tagHex !== undefined && guard?.contactKey === contactKey && guard.kind === kind) {
+      if (answered) guards.delete(tagHex);
+      else guard.until = Date.now() + TELEMETRY_TAG_GUARD_MS;
+    }
+  }
+}
+
+/** Send one SUBSCRIBE for `contactKey` with `pushTag`; resolve the grant and
+ *  when the request was written. The node starts its lease when it applies
+ *  the request, which is after that, so a lease counted from `sentAt` never
+ *  outlasts the node's. */
 async function requestSubscription(
   ctx: FeatureContext,
   contactKey: string,
@@ -72,12 +118,34 @@ async function requestSubscription(
   timeoutSecs: number,
   minDeltas: readonly TelemetryMinDelta[],
   opts: { replyTimeoutMs?: number; signal?: AbortSignal },
-): Promise<{ grantedSecs: number; scopeName: string }> {
+): Promise<{ grantedSecs: number; scopeName: string; sentAt: number }> {
   const reqData = buildSubscribeReqData({ pushTag, timeoutSecs, minDeltas });
-  const body = await sendBinaryReq(ctx, contactKey, reqData, { timeoutMs: opts.replyTimeoutMs, signal: opts.signal });
+  const sentAt = Date.now();
+  const body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
   const resp = parseSubscribeResponse(body);
   if (!resp || resp.grantedSecs === 0) throw new TelemetrySubscribeRefusedError(contactKey);
-  return resp;
+  return { ...resp, sentAt };
+}
+
+/** Run `op`, a SUBSCRIBE or renewal to `contactKey` and its commit, marked as
+ *  in flight: the current lease's expiry is held back meanwhile, since the
+ *  node may have applied the request before the old lease ran out with its
+ *  reply arriving after. Once `op` settles, a lease it didn't extend that has
+ *  run out ends as `'expired'`. */
+async function whileSubscribing<T>(ctx: FeatureContext, contactKey: string, op: () => Promise<T>): Promise<T> {
+  const rt = ctx.rt.telemetrySubs;
+  const token = {};
+  rt.subscribing.set(contactKey, token);
+  try {
+    return await op();
+  } finally {
+    // Not ours after a reset (the connection it belonged to is gone).
+    if (rt.subscribing.get(contactKey) === token) {
+      rt.subscribing.delete(contactKey);
+      const entry = rt.byContact.get(contactKey);
+      if (entry && Date.now() >= entry.sub.expiresAt) endSubscription(ctx, entry, 'expired');
+    }
+  }
 }
 
 // ---- Per-contact operation queue ----------------------------------------
@@ -114,9 +182,7 @@ function untilTurn(prev: Promise<void>, signal: AbortSignal | undefined): Promis
 
 /** Run `op` once every earlier operation on `contactKey` has settled. With an
  *  empty queue `op` starts synchronously (its request is written in the
- *  caller's turn). An abort while queued rejects at once and `op` never runs.
- *  When the queue drains, a subscription whose expiry was held back while
- *  an operation was outstanding is ended (see scheduleTimers). */
+ *  caller's turn). An abort while queued rejects at once and `op` never runs. */
 function runQueued<T>(
   ctx: FeatureContext,
   contactKey: string,
@@ -132,10 +198,7 @@ function runQueued<T>(
   const tail = prev ? prev.then(() => mine) : mine;
   rt.queues.set(contactKey, tail);
   void tail.then(() => {
-    if (rt.queues.get(contactKey) !== tail) return; // more queued, or reset
-    rt.queues.delete(contactKey);
-    const entry = rt.byContact.get(contactKey);
-    if (entry && Date.now() >= entry.sub.expiresAt) endSubscription(ctx, entry, 'expired');
+    if (rt.queues.get(contactKey) === tail) rt.queues.delete(contactKey); // else more queued, or reset
   });
   const run = prev
     ? untilTurn(prev, signal).then(() => {
@@ -185,9 +248,12 @@ export function subscribeTelemetry(
   }
   if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
   const generation = ctx.rt.telemetrySubs.generation;
-  return runQueued(ctx, contactKey, opts.signal, () =>
-    subscribeNow(ctx, contactKey, generation, timeoutSecs, minDeltas, opts),
-  );
+  return runQueued(ctx, contactKey, opts.signal, async () => {
+    // Before marking the contact as subscribing: a stale call must not touch
+    // a newer connection's state.
+    assertGeneration(ctx, generation);
+    return whileSubscribing(ctx, contactKey, () => subscribeNow(ctx, contactKey, generation, timeoutSecs, minDeltas, opts));
+  });
 }
 
 async function subscribeNow(
@@ -199,6 +265,9 @@ async function subscribeNow(
   opts: SubscribeTelemetryOptions,
 ): Promise<TelemetrySubscription> {
   assertGeneration(ctx, generation);
+  // Fail before a push tag is reserved for a request that can't be sent.
+  const contact = lookupRepeaterContact(ctx, contactKey);
+  if (!contact.ok) throw new Error(contact.error);
   const rt = ctx.rt.telemetrySubs;
   const existingTag = rt.tagByContact.get(contactKey);
   const pushTag = existingTag ?? newPushTag(ctx);
@@ -208,14 +277,16 @@ async function subscribeNow(
   rt.tagByContact.set(contactKey, pushTag);
   rt.contactByTag.set(tagHex, contactKey);
 
-  let grant: { grantedSecs: number; scopeName: string };
+  let grant: { grantedSecs: number; scopeName: string; sentAt: number };
   try {
     grant = await requestSubscription(ctx, contactKey, pushTag, timeoutSecs, minDeltas, opts);
   } catch (err) {
-    // An explicit refusal means the node holds no subscription under a tag
-    // minted just now, so don't keep routing it. (A timeout keeps the route:
-    // the node may have accepted and only the reply was lost.)
-    if (err instanceof TelemetrySubscribeRefusedError && existingTag === undefined && rt.generation === generation) {
+    // The node holds no subscription under a tag minted just now when it
+    // refused it, or the radio refused to send (RESP_ERR), so don't keep
+    // routing it. (A timeout keeps the route: the node may have accepted
+    // and only the reply was lost.)
+    const definitive = err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError;
+    if (definitive && existingTag === undefined && rt.generation === generation) {
       dropRouting(ctx, contactKey);
     }
     throw err;
@@ -229,15 +300,14 @@ async function subscribeNow(
     previous.retired = true;
     clearEntryTimers(previous);
   }
-  const now = Date.now();
   const entry: SubscriptionEntry = {
     sub: {
       contactKey,
       pushTagHex: tagHex,
       grantedSecs: grant.grantedSecs,
       scopeName: grant.scopeName,
-      subscribedAt: now,
-      expiresAt: now + grant.grantedSecs * 1000,
+      subscribedAt: grant.sentAt,
+      expiresAt: grant.sentAt + grant.grantedSecs * 1000,
       autoRenew: opts.autoRenew ?? false,
       minDeltas,
     },
@@ -257,17 +327,17 @@ async function subscribeNow(
 }
 
 /** Arm the expiry timer and, with auto-renew, the renewal timer. Expiry is
- *  held back while an operation on the contact is queued or awaiting its
- *  reply: a renewal (or replacement) the node applied just before the old
- *  grant ran out may answer just after it. runQueued ends the subscription
- *  once the queue drains if no reply extended it. */
+ *  held back while a SUBSCRIBE or renewal to the contact awaits its reply
+ *  (see whileSubscribing), which ends the subscription when it settles if
+ *  the reply didn't extend it. Other operations, queued or in flight, don't
+ *  hold it back. */
 function scheduleTimers(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs: number | undefined): void {
   clearEntryTimers(entry);
   const now = Date.now();
   entry.expiryTimer = setTimeout(
     () => {
       entry.expiryTimer = null;
-      if (entry.retired || ctx.rt.telemetrySubs.queues.has(entry.sub.contactKey)) return;
+      if (entry.retired || ctx.rt.telemetrySubs.subscribing.has(entry.sub.contactKey)) return;
       endSubscription(ctx, entry, 'expired');
     },
     Math.max(0, entry.sub.expiresAt - now),
@@ -293,35 +363,39 @@ function renew(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: n
   const { contactKey } = entry.sub;
   void runQueued(ctx, contactKey, undefined, async () => {
     if (entry.retired || !entry.sub.autoRenew) return;
-    try {
-      const grant = await requestSubscription(ctx, contactKey, entry.pushTag, entry.requestedSecs, entry.sub.minDeltas, {
-        replyTimeoutMs,
-      });
-      // A reset retires every entry, so this also covers a dropped link.
-      if (entry.retired) return;
-      const now = Date.now();
-      entry.sub = {
-        ...entry.sub,
-        grantedSecs: grant.grantedSecs,
-        scopeName: grant.scopeName,
-        subscribedAt: now,
-        expiresAt: now + grant.grantedSecs * 1000,
-      };
-      delete entry.lastError;
-      scheduleTimers(ctx, entry, replyTimeoutMs);
-      ctx.log.debug(`telemetry subscription to ${contactKey} renewed: ${grant.grantedSecs}s`);
-    } catch (err) {
-      if (entry.retired) return;
-      entry.lastError = (err as Error).message;
-      ctx.log.debug(`telemetry subscription renewal for ${contactKey} failed: ${entry.lastError}`);
-      // A refused renewal leaves the node's existing subscription untouched
-      // (firmware only overwrites on success), so retry while it lasts. Past
-      // expiry, runQueued ends it once this settles.
-      if (Date.now() + TELEMETRY_RENEW_RETRY_MS < entry.sub.expiresAt) {
-        scheduleRenewal(ctx, entry, TELEMETRY_RENEW_RETRY_MS, replyTimeoutMs);
-      }
-    }
+    await whileSubscribing(ctx, contactKey, () => renewNow(ctx, entry, replyTimeoutMs));
   });
+}
+
+async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): Promise<void> {
+  const { contactKey } = entry.sub;
+  try {
+    const grant = await requestSubscription(ctx, contactKey, entry.pushTag, entry.requestedSecs, entry.sub.minDeltas, {
+      replyTimeoutMs,
+    });
+    // A reset retires every entry, so this also covers a dropped link.
+    if (entry.retired) return;
+    entry.sub = {
+      ...entry.sub,
+      grantedSecs: grant.grantedSecs,
+      scopeName: grant.scopeName,
+      subscribedAt: grant.sentAt,
+      expiresAt: grant.sentAt + grant.grantedSecs * 1000,
+    };
+    delete entry.lastError;
+    scheduleTimers(ctx, entry, replyTimeoutMs);
+    ctx.log.debug(`telemetry subscription to ${contactKey} renewed: ${grant.grantedSecs}s`);
+  } catch (err) {
+    if (entry.retired) return;
+    entry.lastError = (err as Error).message;
+    ctx.log.debug(`telemetry subscription renewal for ${contactKey} failed: ${entry.lastError}`);
+    // A refused renewal leaves the node's existing subscription untouched
+    // (firmware only overwrites on success), so retry while it lasts. Past
+    // expiry, whileSubscribing ends it once this settles.
+    if (Date.now() + TELEMETRY_RENEW_RETRY_MS < entry.sub.expiresAt) {
+      scheduleRenewal(ctx, entry, TELEMETRY_RENEW_RETRY_MS, replyTimeoutMs);
+    }
+  }
 }
 
 /** Cancel the telemetry subscription on a node (REQ_TYPE_UNSUBSCRIBE). Sent
@@ -349,10 +423,7 @@ export function unsubscribeTelemetry(
       if (entry.renewTimer) clearTimeout(entry.renewTimer);
       entry.renewTimer = null;
     }
-    await sendBinaryReq(ctx, contactKey, buildUnsubscribeReqData(), {
-      timeoutMs: opts.replyTimeoutMs,
-      signal: opts.signal,
-    });
+    await sendTelemetryReq(ctx, contactKey, 'unsubscribe', buildUnsubscribeReqData(), opts);
     assertGeneration(ctx, generation);
     const current = rt.byContact.get(contactKey);
     if (current) endSubscription(ctx, current, 'unsubscribed', { dropRouting: true });

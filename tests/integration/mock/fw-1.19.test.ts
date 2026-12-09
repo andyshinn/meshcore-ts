@@ -254,8 +254,10 @@ async function seededStatus(
   return (name: string) => snap.fields.find((f) => f.name === name)?.value;
 }
 
-// The u32 table dup counts go into the u16 RepeaterStats fields.
-const DUPS = { directDups: 70_000, floodDups: 70_000 };
+// The u32 table dup counts go into the u16 RepeaterStats fields. The seeds
+// differ, so a swap of the direct and flood fields shows.
+const DIRECT_OVER = { directDups: 70_000, floodDups: 1_234 };
+const FLOOD_OVER = { directDups: 1_234, floodDups: 80_000 };
 /** Bit 8 of err_events (upstream src/Dispatcher.h:113). */
 const ERR_EVENT_DIAG1 = 0x100;
 
@@ -263,9 +265,15 @@ describe('fw-1.19 status counters', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
 
   // simple_repeater/MyMesh.cpp:313-314: the dup counters saturate at 0xFFFF.
-  test('dup counters past 65535 read 65535', async ({ world, radio, transport }) => {
-    const field = await seededStatus({ world, radio, transport }, DUPS);
+  test('a direct dup count past 65535 reads 65535', async ({ world, radio, transport }) => {
+    const field = await seededStatus({ world, radio, transport }, DIRECT_OVER);
     expect(field('Direct dups')).toBe(65535);
+    expect(field('Flood dups')).toBe(1_234);
+  });
+
+  test('a flood dup count past 65535 reads 65535', async ({ world, radio, transport }) => {
+    const field = await seededStatus({ world, radio, transport }, FLOOD_OVER);
+    expect(field('Direct dups')).toBe(1_234);
     expect(field('Flood dups')).toBe(65535);
   });
 
@@ -282,8 +290,8 @@ describe('fw-1.18 status counters', () => {
 
   // fw-1.18 truncated the u32 counts to u16, so they wrap: 70 000 reads 4464.
   test('dup counters past 65535 wrap', async ({ world, radio, transport }) => {
-    const field = await seededStatus({ world, radio, transport }, DUPS);
+    const field = await seededStatus({ world, radio, transport }, { directDups: 70_000, floodDups: 80_000 });
     expect(field('Direct dups')).toBe(70_000 - 65_536);
-    expect(field('Flood dups')).toBe(70_000 - 65_536);
+    expect(field('Flood dups')).toBe(80_000 - 65_536);
   });
 });

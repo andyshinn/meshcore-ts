@@ -46,7 +46,33 @@ export interface TelemetrySubsRuntime {
   generation: number;
   /** The reason the last reset gave; stale operations reject with it. */
   resetReason: string;
+  /** Tags that mark a login reply as really something else when they sit in
+   *  its server-clock field (see {@link telemetryLoginImpostor}): push tags no
+   *  longer routed, and the request tags of SUBSCRIBE / UNSUBSCRIBE requests
+   *  awaiting their reply or recently given up on. Survives a reset: the node
+   *  keeps pushing after a disconnect. Pruned once `until` passes. */
+  guardTags: Map<string, GuardTag>;
+  /** Contacts with a SUBSCRIBE or renewal on the air, which may extend the
+   *  current lease when it answers. Holds back `'expired'` (see
+   *  telemetrySubscriptions scheduleTimers). Valued by the operation's token. */
+  subscribing: Map<string, object>;
 }
+
+/** What a guarded tag was used for. */
+export type GuardTagKind = 'push' | 'subscribe' | 'unsubscribe';
+
+export interface GuardTag {
+  contactKey: string;
+  kind: GuardTagKind;
+  /** Wall-clock ms the guard lapses at; Infinity while the request awaits
+   *  its reply. */
+  until: number;
+}
+
+/** How long a retired push tag, or the tag of a telemetry request that got no
+ *  reply, stays guarded: long enough for a push or reply already crossing
+ *  the mesh to arrive. */
+export const TELEMETRY_TAG_GUARD_MS = 5 * 60_000;
 
 export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
   return {
@@ -56,6 +82,8 @@ export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
     queues: new Map(),
     generation: 0,
     resetReason: 'disconnected',
+    guardTags: new Map(),
+    subscribing: new Map(),
   };
 }
 
@@ -90,14 +118,41 @@ export function routeTelemetryPush(ctx: FeatureContext, tagHex: string, body: Bu
   return true;
 }
 
-/** The contact `tagHex` is this session's push tag for, if that contact's
- *  key starts with `pubKeyPrefixHex`. A login reply carrying such a tag in its
- *  server-clock field is really a push (see TelemetryPushAsLoginError). */
-export function pushTagContactFor(ctx: FeatureContext, tagHex: string, pubKeyPrefixHex: string): string | undefined {
-  const contactKey = ctx.rt.telemetrySubs.contactByTag.get(tagHex.toLowerCase());
-  if (contactKey === undefined) return undefined;
-  const publicKeyHex = ctx.state.getContact(contactKey)?.publicKeyHex.toLowerCase();
-  return publicKeyHex?.startsWith(pubKeyPrefixHex.toLowerCase()) ? contactKey : undefined;
+/** Guard `tagHex` (wire byte order) for `contactKey` until `until`. */
+export function guardTag(ctx: FeatureContext, tagHex: string, guard: GuardTag): void {
+  const map = ctx.rt.telemetrySubs.guardTags;
+  const now = Date.now();
+  for (const [hex, g] of map) if (g.until <= now) map.delete(hex);
+  map.set(tagHex.toLowerCase(), guard);
+}
+
+/** A login reply whose server-clock field holds one of this session's
+ *  telemetry tags for the replying node is not a login reply. The companion
+ *  matches a pending login by the node's key prefix only
+ *  (companion_radio/MyMesh.cpp onContactResponse), so whatever that node
+ *  sends next takes the login's place: a push (push tag first), or the reply
+ *  to a SUBSCRIBE / UNSUBSCRIBE (its request tag first; an UNSUBSCRIBE reply
+ *  is all zeros after the tag, which reads as a guest login). Returns the
+ *  contact and what the tag was, or undefined. Checks routed push tags, then
+ *  guarded ones. */
+export function telemetryLoginImpostor(
+  ctx: FeatureContext,
+  tagHex: string,
+  pubKeyPrefixHex: string,
+): { contactKey: string; kind: GuardTagKind } | undefined {
+  const rt = ctx.rt.telemetrySubs;
+  const hex = tagHex.toLowerCase();
+  const routed = rt.contactByTag.get(hex);
+  const guard = rt.guardTags.get(hex);
+  const hit =
+    routed !== undefined
+      ? { contactKey: routed, kind: 'push' as const }
+      : guard && guard.until > Date.now()
+        ? { contactKey: guard.contactKey, kind: guard.kind }
+        : undefined;
+  if (!hit) return undefined;
+  const publicKeyHex = ctx.state.getContact(hit.contactKey)?.publicKeyHex.toLowerCase();
+  return publicKeyHex?.startsWith(pubKeyPrefixHex.toLowerCase()) ? hit : undefined;
 }
 
 export function clearEntryTimers(entry: SubscriptionEntry): void {
@@ -130,27 +185,38 @@ export function endSubscription(
   });
 }
 
-/** Forget the push tag used with `contactKey`. */
-export function dropRouting(ctx: FeatureContext, contactKey: string): void {
+/** Forget the push tag used with `contactKey`. It stays guarded against
+ *  login replies until `guardUntil` (default {@link TELEMETRY_TAG_GUARD_MS}
+ *  from now): a push sent before the node dropped the subscription may still
+ *  be crossing the mesh. */
+export function dropRouting(ctx: FeatureContext, contactKey: string, guardUntil?: number): void {
   const rt = ctx.rt.telemetrySubs;
   const tag = rt.tagByContact.get(contactKey);
   if (tag === undefined) return;
   rt.tagByContact.delete(contactKey);
   const hex = pushTagHexOf(tag);
   if (rt.contactByTag.get(hex) === contactKey) rt.contactByTag.delete(hex);
+  guardTag(ctx, hex, { contactKey, kind: 'push', until: guardUntil ?? Date.now() + TELEMETRY_TAG_GUARD_MS });
 }
 
 /** The link dropped or the session stopped: end every subscription
- *  (`'disconnected'`) and forget all push tags. Operations still queued or
- *  awaiting a reply belong to the old connection: they reject with `reason`
- *  instead of committing, even when their reply was already in hand. */
+ *  (`'disconnected'`) and stop routing all push tags. Operations still queued
+ *  or awaiting a reply belong to the old connection: they reject with
+ *  `reason` instead of committing, even when their reply was already in hand.
+ *  The node keeps pushing until its lease runs out, so each tag stays guarded
+ *  against login replies until then (plus {@link TELEMETRY_TAG_GUARD_MS}). */
 export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disconnected'): void {
   const rt = ctx.rt.telemetrySubs;
   rt.generation += 1;
   rt.resetReason = reason;
+  const now = Date.now();
+  const leaseEnd = new Map([...rt.byContact].map(([key, entry]) => [key, entry.sub.expiresAt]));
   for (const entry of [...rt.byContact.values()]) endSubscription(ctx, entry, 'disconnected');
   rt.byContact.clear();
-  rt.tagByContact.clear();
+  for (const contactKey of [...rt.tagByContact.keys()]) {
+    dropRouting(ctx, contactKey, Math.max(now, leaseEnd.get(contactKey) ?? now) + TELEMETRY_TAG_GUARD_MS);
+  }
   rt.contactByTag.clear();
   rt.queues.clear();
+  rt.subscribing.clear();
 }
