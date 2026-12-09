@@ -1559,6 +1559,45 @@ describe('contacts sync: one walk at a time (#107, #108)', () => {
     expect(found).toBeNull();
   });
 
+  it('getContacts returns its own walk’s list even if its write completes after the next walk', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const send = transport.send.bind(transport);
+    let finishWrite!: () => void;
+    let held = false;
+    transport.send = async (bytes) => {
+      await send(bytes);
+      if (!held && bytes[0] === GET_CONTACTS) {
+        held = true;
+        await new Promise<void>((r) => {
+          finishWrite = r;
+        });
+      }
+    };
+
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    }); // walk A: its write stays pending
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, refusedAdvert('ee'.repeat(32)));
+    await vi.advanceTimersByTimeAsync(1_600); // walk B (a re-sync) queues behind A
+
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 3));
+    deliver(transport, endOfContacts(3)); // A ends; B goes
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentGets(transport)).toBe(2);
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('bb'.repeat(32), 'Bob', 0xff, 4));
+    deliver(transport, endOfContacts(4)); // B replaces the store
+    expect(session.state.getContacts().map((c) => c.name)).toEqual(['Bob']);
+
+    finishWrite(); // only now does A's caller resume
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result?.map((c) => c.name)).toEqual(['Alice']);
+  });
+
   it('a given-up walk’s delayed tail cannot end the next walk early', async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();

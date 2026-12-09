@@ -305,7 +305,10 @@ interface ContactsWalk {
   started: Deferred<void>;
   /** Resolves when the walk is over: its END, a refusal, a timeout, or a
    *  disconnect. */
-  done: Deferred<void>;
+  /** Resolves with the contact list as this walk left it, taken before any
+   *  queued walk is sent, so a caller resuming late still gets this walk's
+   *  list and not the next one's. */
+  done: Deferred<Contact[]>;
   /** Expiry of the START this walk is owed; null once it is no longer owed. */
   startTimer: ReturnType<typeof setTimeout> | null;
   /** Stream records that arrived after the write with no START seen: proof
@@ -330,8 +333,9 @@ interface ContactsWalk {
 export interface ContactsWalkHandle {
   /** The radio answered the GET_CONTACTS (or the walk is already over). */
   started: Promise<void>;
-  /** This walk, and not some other one, is over. */
-  done: Promise<void>;
+  /** This walk, and not some other one, is over. Resolves with the contact
+   *  list as the walk left it. */
+  done: Promise<Contact[]>;
 }
 
 interface Deferred<T> {
@@ -1025,7 +1029,7 @@ function endWalk(ctx: FeatureContext, walk: ContactsWalk): void {
   walk.over = true;
   settleOwedStart(walk);
   walk.started.resolve();
-  walk.done.resolve();
+  walk.done.resolve(ctx.state.getContacts());
   const it = ctx.rt.contactsIter;
   if (it.walk !== walk) return;
   it.walk = null;
