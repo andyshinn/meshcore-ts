@@ -49,7 +49,7 @@ describe('public surface — top-level', () => {
     expect(pkg.Protocol.CMD.RUN_CLI_COMMAND).toBe(0x42);
     expect(pkg.Protocol.RESP.CLI_REPLY).toBe(0x1d);
     expect(pkg.Errors.CompanionCliError).toBeTypeOf('function');
-    expect(pkg.Features.MAX_COMPANION_CLI_COMMAND_BYTES).toBe(175);
+    expect(pkg.Features.MAX_COMPANION_CLI_COMMAND_BYTES).toBe(172);
     expect(pkg.Features.MAX_COMPANION_BLE_NAME_BYTES).toBe(31);
     const proto = pkg.MeshCoreSession.prototype as unknown as Record<string, unknown>;
     for (const m of [

@@ -1,5 +1,6 @@
 import { DmObservations, MeshObservations } from '../model/meshObservations';
 import { type ChannelsRuntime, createChannelsRuntime } from './channels';
+import { type CompanionCliRuntime, createCompanionCliRuntime } from './companionCli';
 import { type ContactsIterRuntime, createContactsIterRuntime } from './contacts';
 import { createDeviceAdminRuntime, type DeviceAdminRuntime } from './deviceAdmin';
 import { createDmRuntime, type DmRuntime } from './directMessages';
@@ -26,6 +27,7 @@ export interface SessionRuntime {
   adminCorr: AdminCorrRuntime;
   replyOrder: ReplyOrderRuntime;
   telemSubs: TelemetrySubsRuntime;
+  companionCli: CompanionCliRuntime;
 }
 
 /** Build a fresh runtime bundle for one session — every feature's per-session
@@ -45,5 +47,6 @@ export function createSessionRuntime(): SessionRuntime {
     adminCorr: createAdminCorrRuntime(),
     replyOrder: createReplyOrderRuntime(),
     telemSubs: createTelemetrySubsRuntime(),
+    companionCli: createCompanionCliRuntime(),
   };
 }

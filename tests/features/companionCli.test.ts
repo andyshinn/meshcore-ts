@@ -7,18 +7,23 @@ import { CMD, ERR_CODE, RESP } from '../../src/protocol/codes';
 import { makeFeatureCtx } from '../support/featureCtx';
 
 /** A ctx whose radio answers each CLI command from `replies` (a function or a
- *  table; a missing key answers "Unknown command"). Records the commands. */
+ *  table; a missing key answers "Unknown command"), reflecting the session's
+ *  `XX|` tag as the firmware does. Records the commands without the tag. */
 function cliCtx(replies: Record<string, string> | ((cmd: string) => string | Error), verCode = 14) {
   const h = makeFeatureCtx();
   h.state.setDeviceInfo({ ...DEFAULT_DEVICE_INFO, firmwareVerCode: verCode });
   const commands: string[] = [];
-  h.ctx.requestOrError = async (frame, expect) => {
+  h.ctx.requestOrError = async (frame, expect, opts) => {
     if (frame[0] !== CMD.RUN_CLI_COMMAND || expect !== RESP.CLI_REPLY) throw new Error('unexpected request');
-    const cmd = frame.subarray(1).toString('utf8');
+    const sent = frame.subarray(1).toString('utf8');
+    const { prefix: tag, body: cmd } = cli.splitCliPrefix(sent);
+    if (!/^[0-9a-z]{2}\|$/.test(tag)) throw new Error(`untagged CLI command ${JSON.stringify(sent)}`);
     commands.push(cmd);
     const r = typeof replies === 'function' ? replies(cmd) : (replies[cmd] ?? 'Unknown command');
     if (r instanceof Error) throw r;
-    return Buffer.concat([Buffer.from([RESP.CLI_REPLY]), Buffer.from(r, 'utf8')]);
+    const reply = Buffer.concat([Buffer.from([RESP.CLI_REPLY]), Buffer.from(tag + r, 'utf8')]);
+    if (opts?.match && !opts.match(reply)) throw new Error('reply did not match its own request');
+    return reply;
   };
   return { ...h, commands };
 }
@@ -26,6 +31,8 @@ function cliCtx(replies: Record<string, string> | ((cmd: string) => string | Err
 describe('companionCli: runCompanionCli', () => {
   it('encodes [0x42][command] and decodes [0x1d][reply]', async () => {
     expect([...cli.encodeRunCliCommand('ver')]).toEqual([0x42, 0x76, 0x65, 0x72]);
+    expect(cli.splitCliPrefix('  AB|get name')).toEqual({ prefix: 'AB|', body: 'get name' });
+    expect(cli.splitCliPrefix('AB|x')).toEqual({ prefix: '', body: 'AB|x' });
     expect(cli.decodeCliReply(Buffer.from([0x1d, 0x4f, 0x4b]))).toBe('OK');
     const { ctx, commands } = cliCtx({ ver: 'v1.19.0 (Build: 3 Dec 2026)' });
     await expect(cli.runCompanionCli(ctx, 'ver')).resolves.toBe('v1.19.0 (Build: 3 Dec 2026)');
@@ -48,10 +55,55 @@ describe('companionCli: runCompanionCli', () => {
     const { ctx, commands } = cliCtx({});
     await expect(cli.runCompanionCli(ctx, 'set name a\u0007')).rejects.toThrow(/control character U\+0007/);
     await expect(cli.runCompanionCli(ctx, '')).rejects.toThrow(/empty/);
-    await expect(cli.runCompanionCli(ctx, 'x'.repeat(176))).rejects.toThrow(/176 bytes, max 175/);
     await expect(cli.runCompanionCli(ctx, 'reboot')).rejects.toThrow(/never answers/);
     await expect(cli.runCompanionCli(ctx, ' poweroff ')).rejects.toThrow(/never answers/);
+    // The firmware strips one XX| prefix before dispatching reboot / poweroff.
+    await expect(cli.runCompanionCli(ctx, 'AB|reboot')).rejects.toThrow(/never answers/);
+    await expect(cli.runCompanionCli(ctx, '  ZZ|shutdown')).rejects.toThrow(/never answers/);
+    await expect(cli.runCompanionCli(ctx, 'x')).rejects.toThrow(/too short/);
+    await expect(cli.runCompanionCli(ctx, 'x'.repeat(173))).rejects.toThrow(/173 bytes, max 172/);
     expect(commands).toEqual([]);
+  });
+
+  it('tags each command and accepts only the reply with its own tag', async () => {
+    // A radio that holds replies until the test releases them, routing each to
+    // the oldest waiter whose match accepts it, as the session does.
+    const h = makeFeatureCtx();
+    h.state.setDeviceInfo({ ...DEFAULT_DEVICE_INFO, firmwareVerCode: 14 });
+    const sent: string[] = [];
+    const waiters: { match: (f: Buffer) => boolean; resolve: (f: Buffer) => void; reject: (e: Error) => void }[] = [];
+    h.ctx.requestOrError = (frame, _expect, opts) => {
+      sent.push(frame.subarray(1).toString('utf8'));
+      return new Promise((resolve, reject) => {
+        waiters.push({ match: opts?.match ?? (() => true), resolve, reject });
+      });
+    };
+    const deliver = (text: string): boolean => {
+      const f = Buffer.concat([Buffer.from([RESP.CLI_REPLY]), Buffer.from(text, 'utf8')]);
+      const i = waiters.findIndex((w) => w.match(f));
+      if (i === -1) return false;
+      waiters.splice(i, 1)[0].resolve(f);
+      return true;
+    };
+
+    const first = cli.runCompanionCli(h.ctx, 'get tz.offset');
+    expect(sent).toEqual(['00|get tz.offset']);
+    // The first command times out: its waiter goes away.
+    waiters.splice(0, 1)[0].reject(new Error('timeout'));
+    await expect(first).rejects.toThrow('timeout');
+
+    const second = cli.runCompanionCli(h.ctx, 'get adc.multiplier');
+    expect(sent[1]).toBe('01|get adc.multiplier');
+    // The late reply to the first command must not answer the second.
+    expect(deliver('00|> 5.5')).toBe(false);
+    expect(deliver('01|Error: unsupported')).toBe(true);
+    await expect(second).resolves.toBe('Error: unsupported');
+  });
+
+  it("replaces a caller's XX| prefix with its tag and puts it back on the reply", async () => {
+    const { ctx, commands } = cliCtx({ 'get name': '> Base' });
+    await expect(cli.runCompanionCli(ctx, 'AB|get name')).resolves.toBe('AB|> Base');
+    expect(commands).toEqual(['get name']);
   });
 
   it('rejects ProtocolError UNSUPPORTED_CMD on firmware before 1.18, without writing', async () => {
@@ -94,9 +146,18 @@ describe('companionCli: tz.offset', () => {
     await cli.setTzOffset(fw119.ctx, 5.75);
     expect(fw119.commands).toEqual(['set tz.offset 5.75', 'get tz.offset']);
 
+    // 1.19 prints anything but an odd quarter hour to one decimal.
+    const eighth = cliCtx({ 'set tz.offset 5.125': 'OK', 'get tz.offset': '> 5.1' });
+    await cli.setTzOffset(eighth.ctx, 5.125);
+    const neg = cliCtx({ 'set tz.offset -0.3': 'OK', 'get tz.offset': '> -0.3' });
+    await cli.setTzOffset(neg.ctx, -0.3);
+
     // 1.18 truncates to int8 and still answers OK.
     const fw118 = cliCtx({ 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 5' });
     await expect(cli.setTzOffset(fw118.ctx, 5.5)).rejects.toThrow(/stored 5.*whole hours only/);
+    // An eighth-hour offset 1.18 truncates is caught by the "%d" format too.
+    const fw118eighth = cliCtx({ 'set tz.offset 0.125': 'OK', 'get tz.offset': '> 0' });
+    await expect(cli.setTzOffset(fw118eighth.ctx, 0.125)).rejects.toThrow(/whole hours only/);
   });
 
   it('refuses an out-of-range offset before writing', async () => {
@@ -118,6 +179,9 @@ describe('companionCli: ble.name', () => {
     await expect(cli.setBleName(ctx, 'Field Unit')).resolves.toEqual({ name: 'Field Unit', rebootRequired: true });
     await expect(cli.setBleName(ctx, null)).resolves.toEqual({ name: 'MeshCore-Base', rebootRequired: true });
     await expect(cli.setBleName(ctx, '')).resolves.toMatchObject({ name: 'MeshCore-Base' });
+    // A reset echoes whatever node name the radio holds, newline included.
+    const odd = cliCtx({ 'set ble.name': '> BLE name reset to MeshCore-A\nB (reboot to apply)' });
+    await expect(cli.setBleName(odd.ctx, null)).resolves.toEqual({ name: 'MeshCore-A\nB', rebootRequired: true });
     expect(commands).toEqual(['get ble.name', 'set ble.name Field Unit', 'set ble.name', 'set ble.name']);
   });
 
@@ -125,6 +189,9 @@ describe('companionCli: ble.name', () => {
     const { ctx, commands } = cliCtx({});
     await expect(cli.setBleName(ctx, 'a:b')).rejects.toBeInstanceOf(RangeError);
     await expect(cli.setBleName(ctx, 'é'.repeat(16))).rejects.toThrow(/32 bytes, max 31/);
+    // The firmware would store a newline or tab; refused here.
+    await expect(cli.setBleName(ctx, 'A\nB')).rejects.toThrow(/control character/);
+    await expect(cli.setBleName(ctx, 'A\tB')).rejects.toThrow(/control character/);
     expect(commands).toEqual([]);
   });
 
