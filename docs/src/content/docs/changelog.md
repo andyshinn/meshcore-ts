@@ -106,13 +106,17 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 - **Breaking: channel-message ids now include the sender.** The id hashed the
   text with the `"<sender>: "` prefix stripped, so two senders posting the
-  same words on one channel in the same second shared an id and were merged
-  into one row, and deleting one dropped the other. The id is now
-  `chmsg-<channelKey>-<senderTs>-<hash>`, where the hash covers the full
-  channel text including the prefix the firmware adds
-  (`BaseChatMesh::sendGroupMessage`). A message with no sender prefix keeps
-  its old id. The new `Features.channelMessageId(channelKey, timestampUnix,
-  text)` computes it. See **For consumers** for migration.
+  same words on one channel in the same second shared an id. They were merged
+  into one row, and deleting one dropped the other. Inbound channel ids are
+  now `chmsg2-<channelKey>-<senderTs>-<hash>`, where the hash covers the full
+  display-name-prefixed text the firmware sends
+  (`BaseChatMesh::sendGroupMessage`). Two nodes with the same display name
+  can still share an id: a channel message carries no sender key. Every
+  inbound channel id changes, including ones without a sender prefix. The new
+  `chmsg2-` prefix means an old id can never stand for a different message:
+  `Alice: Bob: hi` used to hash `Bob: hi`, which is what Bob's `hi` hashes
+  now. The new `Features.channelMessageId(channelKey, timestampUnix, text)`
+  computes an id. See **For consumers** for migration.
 
 - **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
   inbound DM or remote-CLI text that contains a control character other than
@@ -174,19 +178,21 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### For consumers
 
-- **Migrate stored channel-message ids.** Every channel message that has a
-  sender prefix gets a new id. If you persist rows or deleted ids by id:
-  - Rows: recompute each id with `Features.channelMessageId(row.key,
-    row.ts / 1000, text)`. `text` is `` `${sender}: ${row.body}` `` when
-    `fromPublicKeyHex` is `name:<sender>`, and `row.body` otherwise. Otherwise,
-    a re-delivery of an old message under its new id becomes a second row.
-  - Deleted ids: an old id never matches again, so a deleted message could
-    come back if it is re-delivered. Recompute tombstones the same way if you
-    kept the body and sender. Otherwise keep the old ids for a while: a
-    re-delivery only happens while the packet is still circulating on the
-    mesh, so the exposure is short.
-  - Two rows that merged under one old id can't be split. The new scheme
-    applies to messages received from now on.
+- **Migrate stored channel-message ids.** This applies only to ids this
+  library generated for inbound channel messages, which start with `chmsg-`.
+  Leave ids your app made for its own outgoing messages alone.
+  - Rows: set each id to `Features.channelMessageId(row.key, row.ts / 1000,
+    text)`. `text` is `` `${sender}: ${row.body}` `` when `fromPublicKeyHex`
+    is `name:<sender>`, and `row.body` otherwise. If you skip this, a later
+    delivery of an old message arrives under its new id and becomes a second
+    row.
+  - Deleted ids: recompute tombstones the same way if you kept the body and
+    sender. An old `chmsg-` tombstone is harmless, because it never matches a
+    `chmsg2-` id, but it no longer suppresses anything. A message deleted
+    under its old id can come back if the radio delivers it again: after its
+    seen-packet table wraps, after a reboot, or from its offline queue on the
+    next connect.
+  - Rows that were merged under one old id can't be split.
 
 - **`runCli` resolves `'Unknown command'` rather than rejecting** when the
   radio's CLI doesn't know the command, and `''` when the command wrote no

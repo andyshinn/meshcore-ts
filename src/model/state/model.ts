@@ -252,18 +252,20 @@ export class SessionState {
   /** Suppress message ids without needing them stored — e.g. seed the set at
    *  startup from the consumer's own record of deleted messages, before the
    *  session delivers anything. A stored message with a suppressed id is
-   *  dropped. Emits nothing. */
-  suppressMessageIds(ids: Iterable<string>): void {
-    for (const id of ids) {
+   *  dropped. A single string is one id, not a list of characters. Emits
+   *  nothing. */
+  suppressMessageIds(ids: string | Iterable<string>): void {
+    for (const id of typeof ids === 'string' ? [ids] : ids) {
       this.suppressedMessages.add(id);
       this.messages.delete(id);
     }
   }
 
   /** Lift suppression so the ids can be stored again (e.g. to GC entries the
-   *  consumer no longer expects to see re-delivered). */
-  unsuppressMessageIds(ids: Iterable<string>): void {
-    for (const id of ids) this.suppressedMessages.delete(id);
+   *  consumer no longer expects to see re-delivered). A single string is one
+   *  id. */
+  unsuppressMessageIds(ids: string | Iterable<string>): void {
+    for (const id of typeof ids === 'string' ? [ids] : ids) this.suppressedMessages.delete(id);
   }
 
   /** Whether writes of this message id are suppressed. */

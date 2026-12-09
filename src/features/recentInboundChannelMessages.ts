@@ -31,7 +31,7 @@ import { buildPath } from '../model/paths';
 import type { SessionState } from '../model/state/model';
 import type { Message } from '../model/types';
 import type { MeshCoreEvents } from '../ports/events';
-import { decryptObservation, secretsForChannelHash } from './channelSecrets';
+import { decryptObservation } from './channelSecrets';
 
 /** How long a delivered message keeps accepting late copies. Matches the
  *  MeshObservations TTL — a flood's long tail settles well inside it. */
@@ -80,11 +80,13 @@ export class RecentInboundChannelMessages {
   }
 
   /** Return the delivered message this observation is a late copy of, or null.
-   *  `channelSecrets` enables the plaintext fallback for entries delivered
-   *  without a fingerprint. */
+   *  `secretForChannel` enables the plaintext fallback for entries delivered
+   *  without a fingerprint: each entry is tried only with its own channel's
+   *  secret, so a copy on another channel that shares the one-byte channel
+   *  hash (and the same timestamp and text) is never credited to it. */
   matchObservation(
     obs: MeshObservation,
-    channelSecrets?: string | readonly string[] | null,
+    secretForChannel?: (channelKey: string) => string | null | undefined,
   ): DeliveredInboundChannelMessage | null {
     this.evict(obs.recordedAt);
     const candidates = this.buf.filter((e) => e.channelHash === obs.channelHash);
@@ -96,15 +98,14 @@ export class RecentInboundChannelMessages {
 
     // Entries with a known fingerprint that differs are a different packet.
     const unlocked = candidates.filter((e) => e.fingerprint === null);
-    if (unlocked.length === 0 || !obs.encryptedHex) return null;
-    const secrets = typeof channelSecrets === 'string' ? [channelSecrets] : (channelSecrets ?? []);
-    const plain = decryptObservation(obs, secrets);
-    if (!plain) return null;
-    const { timestampUnix, body } = plain;
+    if (unlocked.length === 0 || !obs.encryptedHex || !secretForChannel) return null;
     // Newest first, in case the same text was sent twice in one second.
     for (let i = unlocked.length - 1; i >= 0; i -= 1) {
       const entry = unlocked[i];
-      if (entry.timestampUnix === timestampUnix && entry.body === body) {
+      const secret = secretForChannel(entry.channelKey);
+      if (!secret) continue;
+      const plain = decryptObservation(obs, [secret]);
+      if (plain && entry.timestampUnix === plain.timestampUnix && entry.body === plain.body) {
         entry.fingerprint = obs.payloadFingerprint;
         return entry;
       }
@@ -122,7 +123,7 @@ export class RecentInboundChannelMessages {
    *  `timesHeard`. A copy over a path the message already has is absorbed
    *  silently. */
   attributeObservation(obs: MeshObservation, state: SessionState, events: MeshCoreEvents): boolean {
-    const match = this.matchObservation(obs, secretsForChannelHash(state, obs.channelHash));
+    const match = this.matchObservation(obs, (key) => state.getChannelByKey(key)?.secretHex);
     if (!match) return false;
     const owner = state.getOwner();
     const path = buildPath(obs.pathHex, obs.hashSize, obs.finalSnr, match.senderName, owner?.name);
