@@ -234,6 +234,15 @@ instead of answering the next command. You never see the tag. The firmware
 skips leading spaces before it looks for a prefix, so the session drops them
 too.
 
+A tag is never reused while its command is waiting. After a command gets no
+reply (a timeout, an abort after the write, or a dropped link), its tag is
+held back for 5 minutes (`Features.LOCAL_CLI_TAG_QUARANTINE_MS`) in case the
+reply still arrives. Each session starts at a random point among the 3844
+tags, so a new session on the same radio is unlikely to pick up a late reply
+meant for the previous one. Unlikely, not impossible: the reply carries only
+the tag, so a stale reply that happens to carry the new command's tag (about
+1 in 3844) can't be told apart.
+
 If a command already starts with its own prefix by the firmware's rule (more
 than 4 bytes, `|` as the third byte, e.g. `ab|get name`), the session writes
 its own tag over that prefix, matches the reply on the tag, and puts your
@@ -261,6 +270,130 @@ the radio still runs it, and its reply is dropped.
 Use `session.reboot()` rather than `runCli('reboot')`: the radio reboots
 without replying, so `runCli` rejects when the link drops.
 
+### Typed CLI helpers
+
+For the settings only the CLI reaches, mostly ones firmware 1.19 added, the
+session has typed helpers over `runCli`. They send the command, parse the
+reply, and reject `Errors.CompanionCliError` when the radio answers with an
+error (`Error, …`, `Error: …`, `Unknown command`) or a reply they can't
+parse. The error carries `command`, the firmware's `reply`, and
+`unknownCommand: true` when the firmware or board doesn't have the key: the
+1.19 keys on a 1.18 radio, or `buzzer` on a board without one.
+
+```ts
+import { Errors } from '@andyshinn/meshcore-ts';
+
+try {
+  await session.setCompanionBleName('Field Unit'); // { name: 'Field Unit', rebootRequired: true }
+} catch (err) {
+  if (err instanceof Errors.CompanionCliError && err.unknownCommand) {
+    // firmware older than 1.19
+  }
+}
+```
+
+| Method | Command | Notes |
+| --- | --- | --- |
+| `getCompanionTzOffset()` / `setCompanionTzOffset(hours)` | `get/set tz.offset` | -12 to +14. Fractions need 1.19; see below. |
+| `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. At most 31 UTF-8 bytes (`Features.MAX_COMPANION_BLE_NAME_BYTES`), none of `[ ] \ : , ? *`, no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. Resolves the configured name; an RP2040 board advertises at most 29 bytes of it in its scan response, so don't rediscover a 30- or 31-byte name there by exact match. |
+| `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on a board without an adjustable ADC. |
+| `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
+| `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
+| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | |
+| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on. |
+| `getCompanionGpsFirstFixTimeout()` / `setCompanionGpsFirstFixTimeout(s)` | `gps firstfix` | Seconds, 0 = no limit, at most 86400. |
+| `getCompanionGpsFix()` | `gps fix` | `{ current, latitude?, longitude?, satellites?, ageSec?, acquiringSec? }` |
+| `companionGpsOnce({ syncClock })` | `gps once [-s]` | Resolves the firmware's state text, e.g. `'waking gps'`. |
+| `companionGpsSync()` | `gps sync` | Asks the radio to set its clock from the next GPS time. `OK` means the sync was requested, not done: with GPS off or no fix the clock stays as it is. |
+| `getCompanionGpsFixStats()` | `gps fix_stats` | Time-to-first-fix stats in seconds. |
+| `getCompanionGpsDiag()` | `gps diag` | Driver-specific text, unparsed. |
+
+A build without GPS answers most `gps` commands with
+`Error, gps provider not found`, and `gps on` / `gps off` with
+`Error, gps toggle not found`. `gps period` still answers with the saved
+period, so `getCompanionGpsPeriod()` resolves even without GPS. The firmware prints ages and durations
+rounded down to one unit (`45s`, `12m`, `3h`), so a `lastFixAgeSec` of 720
+means 12 to 13 minutes.
+
+Firmware 1.18 stores `tz.offset` as whole hours: `set tz.offset 5.5` answers
+`OK` but stores 5. `setCompanionTzOffset` reads a fractional value back and
+rejects `CompanionCliError` when the radio didn't keep it (the radio then
+holds the truncated value). 1.19 stores the value as a 32-bit float and
+prints it to one decimal, two for odd quarter hours like 5.75, so
+`getCompanionTzOffset()` reads 5.125 back as 5.1, and 5.14999999 (5.15 as a
+float) as 5.2. The read-back must match the radio's print of the value you
+set; if it shows something else, another writer changed the offset in
+between, and the error says so. The session runs its own
+`setCompanionTzOffset` calls one at a time, each with its read-back.
+
+## Repeater and sensor login roles
+
+`repeaterLogin` resolves with the role the node granted (`role`: `'admin'`,
+`'readWrite'`, `'readOnly'` or `'guest'`), and the session keeps it in
+`session.admin.getSession(key)`. Gate admin-only UI on `role === 'admin'`,
+not on `role !== 'guest'`: a read-only or read-write login is neither.
+
+Firmware 1.19 repeaters and sensors accept a third password, `ro.password`,
+that logs in read-only, next to the admin and guest passwords. Each role
+has its own password, and the three must differ. The guest and read-only
+passwords are shared by every client that uses them, so the node keeps those
+logins in RAM only and never saves them to its ACL. A client already saved in the ACL keeps its
+saved role even when it logs in with a shared password. The firmware decides
+what each role may do, and a refused request gets no reply, so it times out:
+
+- **Repeater:** `GET_STATUS`, telemetry and neighbours answer any logged-in
+  client, though a guest's telemetry is base telemetry only (battery voltage
+  and MCU temperature). The ACL list answers admins only.
+- **Sensor:** a guest gets base telemetry only (battery voltage and MCU
+  temperature). A login with the shared read-only password gets every reading
+  except location (GPS), in replies and in telemetry pushes, and can't
+  subscribe to GPS movement. The GPS cut follows how the client logged in,
+  not its role: a client saved in the sensor's ACL with the read-only role
+  still gets location, so `role === 'readOnly'` alone doesn't tell you
+  whether GPS will come back.
+
+On 1.18 and older there is no `ro.password`: that password gets no reply,
+like any wrong password. On 1.19 setting one password to another's value
+answers `Error, must differ …`.
+
+### Remote CLI reply length
+
+A 1.19 repeater's CLI reply can be up to 162 bytes on the air, counting any
+reflected `XX|` prefix (1.18 allowed 160). The node's reply buffer holds a
+few bytes more, but a longer reply doesn't fit in a packet
+(`Mesh::createDatagram`), so the node sends nothing and `repeaterSendCli`
+times out. The companion also cuts each contact message to fit its 176-byte
+frame, which leaves 160 bytes of text, so the last bytes of a maximum-length
+reply never reach the app.
+
+### Status: error flags and dup counters
+
+The `Error events` status field is a set of bit flags. Test it with
+`Protocol.ERR_EVENT`:
+
+```ts
+import { Protocol } from '@andyshinn/meshcore-ts';
+
+session.events.on('repeaterStatus', (s) => {
+  const err = s.fields.find((f) => f.name === 'Error events')?.value as number;
+  if (err & Protocol.ERR_EVENT.DIAG1) console.warn('node dropped a malformed CLI / text message');
+});
+```
+
+| Flag | Set when |
+| --- | --- |
+| `FULL` (0x01) | the node's packet pool was empty when it needed a packet |
+| `CAD_TIMEOUT` (0x02) | the channel stayed busy past the CAD limit before a send |
+| `STARTRX_TIMEOUT` (0x04) | the radio was out of receive mode for over 8 s |
+| `DIAG1` (0x100) | 1.19+: the node dropped a CLI line or text message that isn't valid UTF-8, has a control character other than tab, LF or CR, or has non-zero padding |
+
+The flags stay set until the node reboots or an admin sends the `clear stats`
+CLI command.
+
+`Direct dups` and `Flood dups` are 16-bit fields. Firmware 1.19 caps them at
+65535, so 65535 means "65535 or more". Older firmware cuts the 32-bit count to
+16 bits, so a small value from a pre-1.19 node may have wrapped.
+
 ## What the session can do
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,
@@ -273,7 +406,8 @@ Beyond messaging, the session covers contacts & paths (`getContactByKey`,
 diagnostics & raw frames (`sendPathDiscoveryReq`, `sendRawData`, …), and
 repeater administration (`repeaterLogin`, `repeaterSendCli`, `repeaterTracePath`,
 `sendStatusReq`, `sendTelemetryReq`, `sendBinaryRequest`, …), and the radio's
-own telemetry (`requestSelfTelemetry`) and CLI (`runCli`).
+own telemetry (`requestSelfTelemetry`) and CLI (`runCli` and the typed
+`getCompanion…` / `setCompanion…` helpers).
 
 See the [API reference](../../api/readme/) for the complete, typed surface.
 

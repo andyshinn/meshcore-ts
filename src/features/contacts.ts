@@ -304,8 +304,22 @@ export interface ContactsIterRuntime {
    *  the source that scheduled it so a PUSH_ADVERT landing inside an already
    *  running PUSH_PATH_UPDATED debounce still reports as heard-live. */
   refreshTimers: Map<string, ContactRefreshEntry>;
-  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS. While set,
-   *  full-list snapshot emits are recorded as pending instead of fired. */
+  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS: an iteration
+   *  the radio started and has not yet terminated. Deliberately separate from
+   *  `bulk`: the idle watchdog force-closes the coalescing window but leaves
+   *  this set, so a late-but-legitimate END after a watchdog flush is still
+   *  honoured. Cleared only by END itself, the disconnect path and `stop()`. */
+  iterOpen: boolean;
+  /** The open iteration's CONTACTS_START count, or null when no START was
+   *  decoded (none seen, or truncated). Firmware reports `getNumContacts()` —
+   *  the unfiltered store size — and the library only issues unfiltered walks,
+   *  so an END that arrives before this many records is evidence the walk is
+   *  incomplete (a dropped frame, or a stale END from an earlier walk). See
+   *  {@link isCompleteIteration}. */
+  iterDeclared: number | null;
+  /** True between RESP_CONTACTS_START and RESP_END_OF_CONTACTS (or the idle
+   *  watchdog). While set, full-list snapshot emits are recorded as pending
+   *  instead of fired. */
   bulk: boolean;
   /** Snapshot emits requested while `bulk` was set, flushed on close. */
   pendingContacts: boolean;
@@ -322,6 +336,8 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     resyncTimer: null,
     pendingContactByKey: [],
     refreshTimers: new Map(),
+    iterOpen: false,
+    iterDeclared: null,
     bulk: false,
     pendingContacts: false,
     pendingDiscovered: false,
@@ -618,7 +634,12 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
   if (reconciling) {
     const moved = ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex);
     if (moved.length > 0) {
-      for (const m of moved) ctx.events.emit('messageUpserted', m);
+      for (const m of moved) {
+        // A listener may remove a later row while handling an earlier one;
+        // announce the row as stored now, and skip it if it's gone.
+        const current = ctx.state.getMessage(m.id);
+        if (current) ctx.events.emit('messageUpserted', current);
+      }
       ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
       ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
     }
@@ -712,9 +733,20 @@ export function ingestContact(
 
 // ---- Inbound feature ---------------------------------------------------
 
-/** Clear the iterator counters + any pending resync (called on disconnect). */
-export function resetContactsIter(ctx: FeatureContext): void {
+/** Abandon any in-flight GET_CONTACTS iteration: flush the coalescing window
+ *  and forget the walk, so an END_OF_CONTACTS arriving afterwards is treated as
+ *  an orphan rather than closing a walk that no longer exists. Firmware clears
+ *  its own iterator on CMD_APP_START, so a reconnect can never resume it. */
+export function abandonContactsIter(ctx: FeatureContext): void {
+  ctx.rt.contactsIter.iterOpen = false;
+  ctx.rt.contactsIter.iterDeclared = null;
+  ctx.rt.contactsIter.syncSeen = [];
   closeContactsBulk(ctx);
+}
+
+/** Clear the iterator counters + any pending resync (called on stop). */
+export function resetContactsIter(ctx: FeatureContext): void {
+  abandonContactsIter(ctx);
   ctx.rt.contactsIter.iterTotal = 0;
   ctx.rt.contactsIter.iterCount = 0;
   ctx.rt.contactsIter.syncSeen = [];
@@ -820,12 +852,17 @@ export const contactsFeature: Feature = {
   handle: (code, frame, ctx) => {
     if (code === RESP.CONTACTS_START) {
       const total = decodeContactsStart(frame);
+      // Any START begins a new walk on the radio, decodable or not.
+      ctx.rt.contactsIter.iterCount = 0;
+      ctx.rt.contactsIter.syncSeen = [];
       if (total !== null) {
         ctx.rt.contactsIter.iterTotal = total;
-        ctx.rt.contactsIter.iterCount = 0;
-        ctx.rt.contactsIter.syncSeen = [];
         ctx.log.debug(`contacts iterator starting: total=${total}`);
+      } else {
+        ctx.log.warn('truncated RESP_CONTACTS_START: this iteration will not prune');
       }
+      ctx.rt.contactsIter.iterOpen = true;
+      ctx.rt.contactsIter.iterDeclared = total;
       openContactsBulk(ctx);
       ctx.contactsSync({ phase: 'start', total });
       return;
@@ -866,16 +903,45 @@ export const contactsFeature: Feature = {
     }
     if (code === RESP.END_OF_CONTACTS) {
       const mostRecent = decodeEndOfContacts(frame);
-      ctx.log.debug(
-        `contacts iterator done: ${ctx.rt.contactsIter.iterCount}/${ctx.rt.contactsIter.iterTotal} most_recent_lastmod=${mostRecent}`,
-      );
-      const seen = ctx.rt.contactsIter.syncSeen;
-      ctx.state.discovered.reconcileOnRadio(seen);
-      const seenSet = new Set(seen.map((pk) => `c:${pk}`));
-      for (const c of ctx.state.getContacts()) {
-        if (!seenSet.has(c.key) && c.publicKeyHex.length >= 64) {
-          removeContact(ctx, c.key);
+      const it = ctx.rt.contactsIter;
+      // Stock firmware sends exactly one END per START, so everything below is
+      // defensive against duplicated/dropped frames (#7). Two separate
+      // questions: does this END finish a walk somebody is waiting on, and may
+      // it prune the store against `syncSeen`?
+      //
+      // Nothing open and nothing streamed: a pure duplicate. Ignore it — it
+      // would otherwise prune every full-key contact against an empty seen-set
+      // and report a `contactsSynced` whose cursor could skip what it dropped.
+      if (!it.iterOpen && it.iterCount === 0) {
+        ctx.log.warn(`ignoring RESP_END_OF_CONTACTS with no open iteration (most_recent_lastmod=${mostRecent})`);
+        return;
+      }
+      // Otherwise it ends the walk (even one whose START was lost), so waiters
+      // and the progress bar settle. But only a walk that is provably whole may
+      // reconcile: a decoded START, and at least as many records as it declared.
+      // START/END carry no iteration id, so a delayed END from an earlier walk
+      // landing mid-walk is indistinguishable from the real one except by this
+      // count; it then ends the walk early, unpruned, and the real END (with
+      // records streamed since) ends it again — also unpruned.
+      // Count distinct keys, not frames: a duplicated RESP_CONTACT must not
+      // stand in for a dropped one. Every key in `syncSeen` is one the radio
+      // proved it stores, so `declared` distinct keys account for the store.
+      const declared = it.iterOpen ? it.iterDeclared : null;
+      const complete = declared !== null && new Set(it.syncSeen).size >= declared;
+      it.iterOpen = false;
+      it.iterDeclared = null;
+      ctx.log.debug(`contacts iterator done: ${it.iterCount}/${it.iterTotal} most_recent_lastmod=${mostRecent}`);
+      if (complete) {
+        const seen = it.syncSeen;
+        ctx.state.discovered.reconcileOnRadio(seen);
+        const seenSet = new Set(seen.map((pk) => `c:${pk}`));
+        for (const c of ctx.state.getContacts()) {
+          if (!seenSet.has(c.key) && c.publicKeyHex.length >= 64) {
+            removeContact(ctx, c.key);
+          }
         }
+      } else {
+        ctx.log.warn(`contacts iteration incomplete (${it.iterCount}/${declared ?? '?'} records) — skipping reconcile`);
       }
       ctx.rt.contactsIter.syncSeen = [];
       // Flush unconditionally: reconcileOnRadio rewrote on_radio across the
@@ -890,7 +956,9 @@ export const contactsFeature: Feature = {
       ctx.rt.contactsIter.iterTotal = 0;
       ctx.rt.contactsIter.iterCount = 0;
       ctx.contactsSync({ phase: 'done', done });
-      ctx.events.emit('contactsSynced', { count: done, mostRecentLastmod: mostRecent });
+      // Only a whole walk reports a summary: an incomplete one's cursor could
+      // skip records that were lost in transit.
+      if (complete) ctx.events.emit('contactsSynced', { count: done, mostRecentLastmod: mostRecent });
       return;
     }
     if (code === PUSH.NEW_ADVERT) {

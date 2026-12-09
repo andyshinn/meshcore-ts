@@ -161,7 +161,7 @@ export function markChannelAbsent(ctx: FeatureContext, idx: number): void {
  *  rebuildIndexes may map it to the wrong one on the next launch. Returns the
  *  merged channel; the caller emits `'channels'`. */
 function persistSlotOccupant(ctx: FeatureContext, channel: Channel, idx: number): Channel {
-  const existing = ctx.state.getChannels().find((c) => c.key === channel.key);
+  const existing = ctx.state.getChannelByKey(channel.key);
   const defined = Object.fromEntries(Object.entries(channel).filter(([, v]) => v !== undefined));
   const merged = { ...existing, ...defined, idx } as Channel;
   releasePersistedSlot(ctx, idx, channel.key);

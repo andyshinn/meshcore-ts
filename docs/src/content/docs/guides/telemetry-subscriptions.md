@@ -40,8 +40,10 @@ const sub = await session.subscribeTelemetry(key, {
 smallest change that triggers a push, in the type's unit. The node accepts 3
 to 14 bytes of thresholds. Most types take 4 bytes, so you can watch three
 values; `subscribeTelemetry` throws `RangeError` before sending anything the
-node would refuse. Thresholds are rounded to the firmware's resolution
-(0.01 V, 0.1 °C, …). `timeoutSecs` must be at least 1: a node handed 0
+node would refuse. Thresholds are truncated to the firmware's resolution
+(0.01 V, 0.1 °C, …), as the firmware does, so a reading that moves by more
+than your threshold still pushes: a `delta` of 0.6 on a switch is sent as 0,
+and its 0 → 1 change pushes. `timeoutSecs` must be at least 1: a node handed 0
 replaces its subscription with one that has already expired, then answers as
 if it had refused.
 
@@ -76,7 +78,10 @@ values on channel 1 (`TELEM_CHANNEL_SELF`) come first and are not affected.
 Check the order with `sendTelemetryReq` before you rely on a threshold.
 
 The first push usually comes within a minute: the node compares against a
-zeroed snapshot at first. A push carries the whole telemetry reading, not
+zeroed snapshot at first. That first check is the same strict comparison as
+later ones, so a subscription whose watched values all stay within their
+thresholds of 0 (a switch that stays off) gets no push at all, and a renewal
+keeps the node's last snapshot rather than starting over. A push carries the whole telemetry reading, not
 just the watched values. Like `repeaterTelemetry`, `fields` is decoded
 CayenneLPP. On a 1.19 sensor, `LPP_TYPE.GPS` with a `delta` in metres asks
 for a push when the node moves further than that. Repeaters, and older
@@ -101,8 +106,10 @@ one's reply. Requests to different nodes don't wait for each other.
 - **`Errors.TelemetrySubscribeRefusedError`**: the node answered with a
   lifetime of 0. Pushes go out under a flood-scope region, so the node needs a
   default region (`region default <name>`) unless your request arrived with a
-  scope. A 1.19 sensor also refuses GPS movement alerts to a shared read-only
-  login.
+  scope. A 1.19 sensor also refuses GPS movement alerts to a login with its
+  shared read-only password, and leaves location out of that login's pushes.
+  A client saved in the sensor's ACL as read-only is not restricted this way
+  (see [login roles](../events-and-state/#repeater-and-sensor-login-roles)).
 - **A push or subscription reply lands as a login or status reply.** The
   companion matches a pending login or `GET_STATUS` reply by the node's
   4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by

@@ -32,6 +32,7 @@ describe('public surface — top-level', () => {
     expect(pkg.Ports.noopLogger).toBeDefined();
     expect(pkg.Features.MAX_CHANNEL_TEXT_BYTES).toBe(160);
     expect(pkg.Features.channelTextBudget('Node')).toBe(154);
+    expect(pkg.Features.channelMessageId('ch:Public', 1, 'Node: hi')).toMatch(/^chmsg2-ch:Public-1-[0-9a-f]{12}$/);
     expect(pkg.Features.MAX_DM_TEXT_BYTES).toBe(160);
     // Named-constant maps reachable via their namespaces.
     expect(pkg.Protocol.PayloadKind.GRP_TXT).toBe('grpTxt');
@@ -54,6 +55,19 @@ describe('public surface — top-level', () => {
     expect(pkg.Protocol.buildSubscribeReqData).toBeTypeOf('function');
     expect(pkg.Protocol.TELEM_SUBSCRIBE_MAX_SECS).toBe(3600);
     expect(pkg.MeshCoreSession.prototype.subscribeTelemetry).toBeTypeOf('function');
+  });
+
+  it('exposes the companion CLI helpers, CLI tag quarantine and ERR_EVENT', () => {
+    expect(pkg.Errors.CompanionCliError).toBeTypeOf('function');
+    expect(pkg.Features.MAX_COMPANION_BLE_NAME_BYTES).toBe(31);
+    expect(pkg.Features.LOCAL_CLI_TAG_QUARANTINE_MS).toBe(300_000);
+    expect(pkg.Protocol.ERR_EVENT.DIAG1).toBe(0x100);
+    expect(pkg.MeshCoreSession.prototype.getCompanionTzOffset).toBeTypeOf('function');
+    const status: import('../src/index').Features.CompanionGpsStatus = { enabled: false, periodSec: 0 };
+    const fix: import('../src/index').Features.CompanionGpsFix = { current: false };
+    const stats: import('../src/index').Features.CompanionGpsFixStats = { consecutiveFixes: 0, consecutiveMisses: 0 };
+    const ble: import('../src/index').Features.SetBleNameResult = { name: 'x', rebootRequired: true };
+    expect([status, fix, stats, ble]).toHaveLength(4);
   });
 
   it('registers the CLI event names', () => {

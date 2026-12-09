@@ -62,8 +62,36 @@ describe('encodeTelemetryMinDeltas', () => {
     }
   });
 
-  it('rounds to the type resolution rather than truncating float error', () => {
+  it('keeps a value already on the type resolution despite float error', () => {
+    // 0.29 × 100 = 28.999999999999996 in doubles
     expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.29 }]).toString('hex')).toBe('0174001d');
+  });
+
+  // Regression: deltas were rounded, so a SWITCH delta of 0.6 went out as 1
+  // and the node's strict `>` check (MyMesh.cpp:264) never pushed a 0 → 1
+  // change. The firmware truncates (LPPData::putFloat).
+  // Regression: a 1e-6 epsilon rounded a real sub-step threshold up, so a
+  // switch delta of 0.9999995 went out as 1 and 0 → 1 never pushed.
+  it('truncates a threshold just under a step, keeping only float noise on exact multiples', () => {
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.SWITCH, delta: 0.9999995 }]).toString('hex')).toBe(
+      '018e00',
+    );
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.0999999 }]).toString('hex')).toBe(
+      '01740009',
+    );
+    // 0.07 × 100 = 7.000000000000001 and 0.57 × 100 = 56.99999999999999 in doubles
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.07 }]).toString('hex')).toBe('01740007');
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.57 }]).toString('hex')).toBe('01740039');
+  });
+
+  it('truncates to the type resolution like the firmware', () => {
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.SWITCH, delta: 0.6 }]).toString('hex')).toBe('018e00');
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, delta: 0.056 }]).toString('hex')).toBe(
+      '01740005',
+    );
+    expect(encodeTelemetryMinDeltas([{ channel: 2, type: LPP_TYPE.TEMPERATURE, delta: 1.29 }]).toString('hex')).toBe(
+      '0267000c',
+    );
   });
 
   it('encodes a GPS movement threshold as an LPP_DISTANCE padded to the GPS size', () => {

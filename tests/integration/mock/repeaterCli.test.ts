@@ -1,7 +1,7 @@
 import type { RepeaterCliEvent } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
-import { Models, Protocol } from '../../../src/index.js';
+import { Errors, Models, Protocol } from '../../../src/index.js';
 import { connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
 
@@ -107,5 +107,23 @@ describe('repeater CLI, options and failure paths', () => {
 
     await expect(session.repeaterSendCli(`c:${'ab'.repeat(32)}`, 'ver')).rejects.toThrow(/unknown contact/);
     expect(radio).not.toHaveReceivedCommand('SEND_TXT_MSG');
+  });
+
+  // The radio answers a CLI_DATA send to a contact it doesn't hold with
+  // RESP_ERR NOT_FOUND (companion MyMesh.cpp CMD_SEND_TXT_MSG). The command
+  // rejects at once instead of waiting out its reply timeout (#4).
+  test('a repeater the radio does not hold rejects at once with NOT_FOUND', async ({ world, radio, transport }) => {
+    const hill = world.repeater({ name: 'Hilltop', password: 'hunter2' });
+    const { session } = await connect({ radio, transport });
+    const key = keyOf(hill);
+    // Known to the session but never added to the radio.
+    session.state.upsertContact({ key, publicKeyHex: key.slice(2), name: 'Hilltop', kind: 'repeater' });
+
+    const err = await untilSettled(session.repeaterSendCli(key, 'ver', { timeoutMs: 60_000 }), {
+      timeoutMs: 2_000,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.ProtocolError);
+    expect((err as InstanceType<typeof Errors.ProtocolError>).errorCode).toBe(Protocol.ERR_CODE.NOT_FOUND);
+    expect(radio).toHaveReceivedCommand('SEND_TXT_MSG', { text: 'ver', txtType: Protocol.TXT_TYPE.CLI_DATA });
   });
 });

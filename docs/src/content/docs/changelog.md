@@ -15,6 +15,14 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 
 ### Added
 
+- **`SessionState.getChannelByKey(key)`** — O(1) lookup by channel key,
+  returning `null` when absent. `SessionState` channels are now backed by a
+  `Map` with a memoized `getChannels()` array, mirroring contacts: ordering is
+  unchanged, and an array a caller already holds stays a valid snapshot across
+  later mutations. If `setChannels()` is given a repeated key, the first entry
+  is kept (the one the old `find`-based lookup used). Named `ByKey` to avoid confusion with
+  `session.getChannel(idx)`, which reads a radio slot. ([#9](https://github.com/andyshinn/meshcore-ts/issues/9))
+
 - **`session.runCli(command, opts?)` runs a command on the radio's own CLI.**
   Firmware v1.18+ (`FIRMWARE_VER_CODE` 14) answers `CMD_RUN_CLI_COMMAND` with
   `RESP_CODE_CLI_REPLY`, and `runCli` resolves that reply text verbatim, e.g.
@@ -70,8 +78,58 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   disconnect. A reply that lands as the link drops is not applied.
   `deviceCapabilities` is emitted when it changes. See
   [GPS availability](../guides/events-and-state/#gps-availability).
+- **Deleting a message from the session store now sticks.**
+  `session.state.removeMessage(id, { suppress? })` drops a message and, by
+  default, suppresses its id so a later delivery of the same message (channel
+  and inbound DM ids are deterministic) is neither stored nor announced on
+  `messageUpserted` / `messages`. `suppressMessageIds(ids)` seeds the set from
+  your own deletions at startup; `unsuppressMessageIds(ids)`,
+  `isMessageSuppressed(id)` and `suppressedMessageIds()` manage it.
+  `insertMessage` and `upsertMessage` now return whether they stored the
+  message. See [Deleting messages](../guides/messaging/#deleting-messages).
+
+- **Typed helpers for the radio's own CLI.** Over `runCli`, the session can
+  now read and change the settings firmware 1.19 added to the companion CLI:
+  `getCompanionTzOffset` / `setCompanionTzOffset` (fractional offsets),
+  `getCompanionBleName` / `setCompanionBleName`, `getCompanionAdcMultiplier` /
+  `setCompanionAdcMultiplier`, `getCompanionBuzzer` / `setCompanionBuzzer`,
+  and the GPS family (`getCompanionGpsStatus`, `setCompanionGpsEnabled`,
+  `getCompanionGpsPeriod` / `setCompanionGpsPeriod`,
+  `getCompanionGpsFirstFixTimeout` / `setCompanionGpsFirstFixTimeout`,
+  `getCompanionGpsFix`, `companionGpsOnce`, `companionGpsSync`,
+  `getCompanionGpsFixStats`, `getCompanionGpsDiag`). An error reply, or one a
+  helper can't parse, rejects the new `Errors.CompanionCliError`, with
+  `command`, the firmware's `reply`, and `unknownCommand: true` when the
+  firmware or board lacks the key (a 1.19 key on 1.18, `buzzer` on a board
+  without one). `setCompanionTzOffset` reads a fractional offset back and
+  rejects on 1.18, which keeps whole hours; on 1.19 the read-back must match
+  the radio's print of the float32 value (5.125 as 5.1, 5.14999999 as 5.2),
+  and the session runs its tz writes one at a time so one call's read-back
+  never sees another's value. `setCompanionBleName` resolves the configured
+  name (an RP2040 board advertises at most 29 bytes of it) and refuses `[ ] \ : , ? *`, control characters and names over 31 UTF-8 bytes
+  (`Features.MAX_COMPANION_BLE_NAME_BYTES`) before sending. Types:
+  `Features.CompanionGpsStatus`, `CompanionGpsFix`, `CompanionGpsFixStats`,
+  `SetBleNameResult`. See
+  [Typed CLI helpers](../guides/events-and-state/#typed-cli-helpers).
+- **`Protocol.ERR_EVENT`** names the bits of the status `Error events` field:
+  `FULL`, `CAD_TIMEOUT`, `STARTRX_TIMEOUT` and `DIAG1`. They stay set until
+  the node reboots or an admin runs `clear stats`.
 
 ### Changed
+
+- **Breaking: channel-message ids now include the sender.** The id hashed the
+  text with the `"<sender>: "` prefix stripped, so two senders posting the
+  same words on one channel in the same second shared an id. They were merged
+  into one row, and deleting one dropped the other. Inbound channel ids are
+  now `chmsg2-<channelKey>-<senderTs>-<hash>`, where the hash covers the full
+  display-name-prefixed text the firmware sends
+  (`BaseChatMesh::sendGroupMessage`). Two nodes with the same display name
+  can still share an id: a channel message carries no sender key. Every
+  inbound channel id changes, including ones without a sender prefix. The new
+  `chmsg2-` prefix means an old id can never stand for a different message:
+  `Alice: Bob: hi` used to hash `Bob: hi`, which is what Bob's `hi` hashes
+  now. The new `Features.channelMessageId(channelKey, timestampUnix, text)`
+  computes an id. See **For consumers** for migration.
 
 - **Text a v1.19 node would drop is refused up front.** Firmware v1.19 drops an
   inbound DM or remote-CLI text that contains a control character other than
@@ -100,6 +158,53 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   still deferred a microtask; a `stop()` in the same tick as `start()` now
   fails in-flight requests as it does for any connection.
 
+- **`runCli` reply tags start at random and are held back after a timeout.**
+  Every session started at tag `00`, and a tag was free again as soon as its
+  command timed out, so a late reply could answer a newer command that reused
+  the tag: the first commands of the next session on the same radio, or a
+  command after the counter wrapped. Each session now starts at a random tag,
+  and a tag whose command got no reply (timeout, abort after the write,
+  dropped link) is held back for 5 minutes of monotonic time
+  (`Features.LOCAL_CLI_TAG_QUARANTINE_MS`), so a wall-clock change can't
+  end it early. The reply carries only the tag, so
+  a stale reply from an earlier session can still match by chance (about 1 in
+  3844).
+- **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
+  and `encodeTelemetryMinDeltas` rounded each `delta` to the type's
+  resolution, so a switch `delta` of 0.6 went out as 1 and the node's strict
+  `>` check never pushed a 0 → 1 change. They now truncate, as the firmware's
+  `LPPData::putFloat` does, which pushes exactly when a reading moves by more
+  than `delta` (0.9999995 on a switch goes out as 0). Only a product within
+  float noise of a whole step counts as that step (0.29 V is 29, not 28).
+
+### Docs
+
+- Repeater and sensor login roles: what guest, read-only and admin logins may
+  request, and that a sensor withholds location from a login with its shared
+  read-only password, not from a client saved in its ACL as read-only, so
+  `role === 'readOnly'` alone doesn't say whether GPS comes back.
+- The 162-byte on-air limit on a 1.19 repeater's CLI reply (a longer one is
+  never sent, so `repeaterSendCli` times out), the `ERR_EVENT` flags, and
+  the dup counters saturating at 65535.
+- A subscription whose watched values stay within their thresholds of 0 gets
+  no initial push.
+
+### Fixed
+
+- **A reply-expecting `repeaterSendCli` rejects at once when the send fails.**
+  When the radio answered the command's send with `RESP_ERR`, the command
+  waited out the whole 30 s reply timeout and then rejected with
+  `CLI command timed out after 30000ms`, holding the repeater's CLI slot
+  all that time. It now rejects immediately with a `ProtocolError` carrying
+  the firmware's error byte, e.g. `CLI send failed: radio rejected send:
+  NOT_FOUND (0x02) (repeater is not in the radio contacts)`, or
+  `TABLE_FULL (0x03)` when the radio couldn't queue the packet. A disconnect
+  within the radio's 5 s confirmation wait now rejects with
+  `CLI send failed: <reason>`. A `RESP_ERR` arriving after that wait can't be
+  told apart from another command's late answer, so the command keeps
+  waiting for its reply as before. `RESP_SENT` still doesn't resolve the
+  command; only the repeater's reply does. (#4)
+
 ### For consumers
 
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
@@ -110,6 +215,22 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **The handshake sends one more command** (`CMD_GET_CUSTOM_VARS`), and a
   later `RESP_DEVICE_INFO` merges its flags into the existing capabilities
   instead of replacing them.
+- **Migrate stored channel-message ids.** This applies only to ids this
+  library generated for inbound channel messages, which start with `chmsg-`.
+  Leave ids your app made for its own outgoing messages alone.
+  - Rows: set each id to `Features.channelMessageId(row.key, row.ts / 1000,
+    text)`. `text` is `` `${sender}: ${row.body}` `` when `fromPublicKeyHex`
+    is `name:<sender>`, and `row.body` otherwise. If you skip this, a later
+    delivery of an old message arrives under its new id and becomes a second
+    row.
+  - Deleted ids: recompute tombstones the same way if you kept the body and
+    sender. An old `chmsg-` tombstone is harmless, because it never matches a
+    `chmsg2-` id, but it no longer suppresses anything. A message deleted
+    under its old id can come back if the radio delivers it again: after its
+    seen-packet table wraps, after a reboot, or from its offline queue on the
+    next connect.
+  - Rows that were merged under one old id can't be split.
+
 - **`runCli` resolves `'Unknown command'` rather than rejecting** when the
   radio's CLI doesn't know the command, and `''` when the command wrote no
   reply. It throws before sending on firmware older than v1.18 (as reported
@@ -129,7 +250,7 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
   `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
   count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
-  `Error events` (`ERR_EVENT_DIAG1`) means a v1.19 repeater dropped an inbound
+  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater dropped an inbound
   text that failed its UTF-8 check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
@@ -163,6 +284,9 @@ against v1.19.0 and v1.18.0. See **For consumers**._
 - **`subscribeTelemetry` and `unsubscribeTelemetry` reject when no radio is
   attached**, including after `stop()` with the transport still open, and
   send nothing.
+- **The typed CLI helpers reject on error replies; `runCli` still doesn't.**
+  Catch `Errors.CompanionCliError` and check `unknownCommand` to tell
+  firmware without the key from a refused value.
 - **`timeoutSecs` must be at least 1.** A node handed 0 replaces its
   subscription with one that has already expired, then answers as if it had
   refused.

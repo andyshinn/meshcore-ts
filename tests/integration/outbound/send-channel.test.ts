@@ -42,6 +42,19 @@ describe('outbound channel send', () => {
     expect(frame.subarray(7).toString('utf8')).toBe('hi there');
   });
 
+  it('uses the first persisted entry when restored state repeats a key (#9)', async () => {
+    const { session, transport } = makeSession();
+    // No live slot map yet, so the send falls back to the persisted idx.
+    session.state.setChannels([
+      { ...channel, idx: 1 },
+      { ...channel, idx: 2 },
+    ]);
+
+    const result = await sendAcked(session, transport, 'ch:Outbound', 'hi');
+    expect(result.ok).toBe(true);
+    expect(Buffer.from(transport.sent[0])[2]).toBe(1);
+  });
+
   it('fails cleanly when the channel slot is unknown', async () => {
     const { session, transport } = makeSession();
     session.state.setChannels([{ ...channel, key: 'ch:NoSlot', idx: undefined }]);

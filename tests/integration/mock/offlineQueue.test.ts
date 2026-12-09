@@ -1,5 +1,6 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, onTestFinished } from 'vitest';
-import { MeshCoreSession } from '../../../src/index.js';
+import { Features, MeshCoreSession } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // The radio's offline message queue: firmware puts every received message in
@@ -113,5 +114,42 @@ describe('a message that arrives during the handshake', () => {
     expect(radio).toHavePushed('MSG_WAITING');
     expect(bodies).toEqual(['mid-sync']);
     expect(radio.state.offlineQueue).toHaveLength(0);
+  });
+});
+
+describe('suppressed message ids seeded before start()', () => {
+  test('a queued suppressed channel post is skipped and the drain continues past it', async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+
+    await transport.close();
+    await world.play((s) =>
+      s
+        .channelPost({ from: alice, channel: 'Public', text: 'deleted last session' })
+        .wait('2s')
+        .channelPost({ from: alice, channel: 'Public', text: 'still here' })
+        .wait('2s'),
+    );
+    expect(radio.state.offlineQueue).toHaveLength(2);
+    // The sender timestamp is a u32 LE at offset 4 in RESP_CHANNEL_MSG_RECV
+    // (0x08, queued while no V3 client was attached) and 7 in the V3 frame.
+    const first = Buffer.from(radio.state.offlineQueue[0]);
+    const ts = first.readUInt32LE(first[0] === 0x11 ? 7 : 4);
+    const deletedId = Features.channelMessageId('ch:Public', ts, 'Alice: deleted last session');
+
+    const { session, events } = await connect(
+      { radio, transport: radio.connectInProcess() },
+      { beforeStart: (s) => s.state.suppressMessageIds(deletedId) },
+    );
+
+    expect(radio.state.offlineQueue).toHaveLength(0);
+    expect(events.of('messageUpserted').map(([m]) => m.body)).toEqual(['still here']);
+    expect(session.state.getMessagesForKey(publicKey(session)).map((m) => m.body)).toEqual(['still here']);
+    expect(session.state.suppressedMessageIds()).toEqual([deletedId]);
   });
 });

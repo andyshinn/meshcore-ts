@@ -977,7 +977,12 @@ export interface RepeaterCliOptions {
  *
  *  A command with a control character other than tab, LF or CR rejects before
  *  anything is written: firmware ≥ v1.19 drops it unanswered (see
- *  findRefusedTextChar). */
+ *  findRefusedTextChar).
+ *
+ *  A send the radio rejects (RESP_ERR) rejects the command at once with a
+ *  {@link ProtocolError} carrying the firmware's error byte — NOT_FOUND when
+ *  the repeater isn't in the radio's contacts, TABLE_FULL when the radio
+ *  couldn't queue it — rather than after the reply timeout. */
 export async function repeaterSendCli(
   ctx: FeatureContext,
   contactKey: string,
@@ -1002,8 +1007,9 @@ export async function repeaterSendCli(
   // Hoisted out of the executor (which runs synchronously) so the send path
   // below can settle the promise.
   let cleanup = (): void => {};
+  let answered = false;
   let failWait = (_err: Error): void => {};
-  let onSendState = (_state: CliSendPhase, _reason?: string): void => {};
+  let onSendState: NonNullable<directMessages.CliSendMeta['onState']> = () => {};
   const wait = new Promise<string>((resolve, reject) => {
     let entry: PendingCli | undefined;
     const timer = setTimeout(() => {
@@ -1035,20 +1041,24 @@ export async function repeaterSendCli(
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    // A fire-and-forget send settles on the DM send FIFO's own bookkeeping
-    // instead — it registers no awaiter, so the single per-repeater slot stays
-    // free for a command that does expect an answer. That also means nothing
-    // else can settle it: resetAdmin has no pendingCli entry to reject, so a
-    // definite failure has to arrive through here or the caller waits out the
-    // whole timeout and is told the send "was not confirmed" — which is both
-    // late and the wrong reason.
-    onSendState = (state: CliSendPhase, reason?: string): void => {
+    // The DM send FIFO reports the send's wire phases here. A definite
+    // failure (RESP_ERR, disconnect before RESP_SENT) settles every CLI send
+    // at once with the real reason, rather than letting it wait out the whole
+    // timeout and then blame a timeout (or, fire-and-forget, an unconfirmed
+    // send). A fire-and-forget send registers no awaiter, so nothing else can
+    // settle it: resetAdmin has no pendingCli entry to reject. 'sent' finishes
+    // only a fire-and-forget send — a reply-expecting command still has to wait
+    // for the repeater's answer. 'ack' never arrives for CLI_DATA (the firmware
+    // sends it with expected_ack 0); it is ignored either way.
+    onSendState = (state: CliSendPhase, reason?: string, error?: Error): void => {
       if (state === 'failed') {
-        failWait(new Error(reason ? `CLI send failed: ${reason}` : 'CLI send failed'));
+        // The send never left the radio, so no reply is owed: no
+        // noteStaleCliReplyOwed here, unlike timeout and abort.
+        failWait(cliSendFailure(reason, error));
         return;
       }
       // 'ack' may still follow the resolve; resolve() is a no-op by then.
-      if (state === 'sent') {
+      if (state === 'sent' && !expectReply) {
         cleanup();
         resolve('');
       }
@@ -1064,6 +1074,7 @@ export async function repeaterSendCli(
     entry = {
       pubKeyPrefixHex: prefix,
       resolve: (text) => {
+        answered = true;
         cleanup();
         resolve(text);
       },
@@ -1089,9 +1100,8 @@ export async function repeaterSendCli(
   const syntheticId = `cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   directMessages.enqueueCliSend(ctx, syntheticId, {
     contactKey,
-    // Only a fire-and-forget send settles on the wire state; a reply-expecting
-    // one must keep waiting for the repeater's answer.
-    onState: expectReply ? undefined : onSendState,
+    onState: onSendState,
+    isAnswered: () => answered,
   });
   // Fire the write off and hand `wait` straight back, the same shape
   // sendTaggedReq uses. Awaiting the write here would suspend before anything
@@ -1107,6 +1117,24 @@ export async function repeaterSendCli(
     failWait(err as Error);
   });
   return wait;
+}
+
+// What a RESP_ERR to a CLI_DATA send means (companion MyMesh.cpp,
+// CMD_SEND_TXT_MSG): the repeater isn't in the radio's contact table, or the
+// radio couldn't queue the packet.
+const CLI_SEND_ERR_HINTS: Record<number, string> = {
+  [ERR_CODE.NOT_FOUND]: 'repeater is not in the radio contacts',
+  [ERR_CODE.TABLE_FULL]: 'radio could not queue the send',
+};
+
+/** The rejection for a CLI send the DM send FIFO reported 'failed'. A radio
+ *  RESP_ERR stays a ProtocolError with its error byte, so a caller can tell
+ *  NOT_FOUND from TABLE_FULL without parsing the message. */
+function cliSendFailure(reason: string | undefined, error: Error | undefined): Error {
+  const text = reason ? `CLI send failed: ${reason}` : 'CLI send failed';
+  if (!(error instanceof ProtocolError)) return new Error(text);
+  const hint = error.errorCode === undefined ? undefined : CLI_SEND_ERR_HINTS[error.errorCode];
+  return new ProtocolError(error.errorCode, hint ? `${text} (${hint})` : text);
 }
 
 /** CMD_SEND_TRACE_PATH — diagnostic trace along a known path. Reply lands

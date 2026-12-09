@@ -9,7 +9,7 @@ import * as channels from '../features/channels';
 import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
-  closeContactsBulk,
+  abandonContactsIter,
   contactByKeyHeadSeq,
   contactRecordFlags,
   contactsFeature,
@@ -400,7 +400,7 @@ export class MeshCoreSession {
     if (kept.length !== all.length) {
       this.log.warn(`purging ${all.length - kept.length} channel(s) with non-printable names`);
       this.state.setChannels(kept);
-      this.events.emit('channels', kept);
+      this.events.emit('channels', this.state.getChannels());
     }
   }
 
@@ -823,7 +823,13 @@ export class MeshCoreSession {
     } else if (oldest === lookupSeq) {
       failPendingContactByKey(this.ctx);
     } else {
-      directMessages.failOldestDmSend(this.ctx, 'radio rejected send');
+      // Carry the error byte so a CLI send can say why: the firmware answers a
+      // CLI_DATA send NOT_FOUND when the repeater isn't in its contacts and
+      // TABLE_FULL when it couldn't queue the packet.
+      directMessages.failOldestDmSend(
+        this.ctx,
+        new ProtocolError(errorCode, `radio rejected send: ${repeaterAdmin.describeErrCode(errorCode)}`),
+      );
     }
   }
 
@@ -931,8 +937,10 @@ export class MeshCoreSession {
     this.resolveWaiter('contactsStartWaiter');
     this.resolveWaiter('contactsDoneWaiter');
     // A sync abandoned mid-iteration must not leave snapshot emits latched:
-    // flush the partial list, which is what the session actually holds.
-    closeContactsBulk(this.ctx);
+    // flush the partial list, which is what the session actually holds. The
+    // walk itself is gone too (firmware resets it on CMD_APP_START), so a
+    // stray END_OF_CONTACTS after reconnect must not prune against it.
+    abandonContactsIter(this.ctx);
   }
 
   /** Snapshot of channel keys currently present on the radio. Empty when the
@@ -1671,7 +1679,10 @@ export class MeshCoreSession {
     return this.state.getContacts().find((c) => c.publicKeyHex.toLowerCase().startsWith(p)) ?? null;
   }
 
-  /** Find a channel in current session state by exact name, or null. */
+  /** Find a channel in current session state by exact name, or null. Linear
+   *  on purpose (as is findChannelBySecret): channel counts are bounded by the
+   *  radio's slot count (MAX_GROUP_CHANNELS is at most 40), so a second index
+   *  isn't worth keeping in sync. Use SessionState.getChannelByKey for keys. */
   findChannelByName(name: string): Channel | null {
     return this.state.getChannels().find((c) => c.name === name) ?? null;
   }
@@ -2300,9 +2311,12 @@ export class MeshCoreSession {
    *
    *  The session tags the command with a rotating `XX|` prefix the firmware
    *  reflects, takes only the reply carrying it and strips it, so a late reply
-   *  to an earlier command is dropped. A command with its own `XX|` prefix is
-   *  sent as is and resolves with that prefix on the reply. Leading spaces are
-   *  dropped, as the firmware would.
+   *  to an earlier command is dropped. Tags start at a random point per
+   *  session, are never reused while a command awaits its reply, and are held
+   *  back for `Features.LOCAL_CLI_TAG_QUARANTINE_MS` after one got none. A
+   *  command with its own `XX|` prefix is sent with the session's tag in place
+   *  of it and resolves with the caller's prefix restored on the reply.
+   *  Leading spaces are dropped, as the firmware would.
    *
    *  Throws an Error before sending when the radio reported a firmware ver
    *  code below 14 on the current connection, and a RangeError when `command`
@@ -2315,6 +2329,142 @@ export class MeshCoreSession {
   async runCli(command: string, opts: companionCli.LocalCliOptions = {}): Promise<string> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.runCli(this.ctx, command, opts);
+  }
+
+  /** `get tz.offset` on the radio's own CLI: hours east of UTC, at the
+   *  precision the radio prints (1.19 keeps fractions: 5.125 reads back as
+   *  5.1; 1.18 keeps whole hours). The typed companion CLI helpers run over
+   *  `runCli` and reject `Errors.CompanionCliError` on an error reply
+   *  (`unknownCommand` when the firmware or board lacks the key) or one they
+   *  can't parse. */
+  async getCompanionTzOffset(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getTzOffset(this.ctx);
+  }
+
+  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). A fractional
+   *  offset is read back: 1.18 keeps whole hours, so it rejects
+   *  `Errors.CompanionCliError` there (the radio then holds the truncated
+   *  value). Fractional offsets need firmware 1.19+, which stores a float32
+   *  and prints it to one decimal (two for odd quarter hours); the read-back
+   *  must match that print. The session's calls run one at a time. */
+  async setCompanionTzOffset(hours: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setTzOffset(this.ctx, hours);
+  }
+
+  /** `get ble.name` (1.19+): the BLE name, or `MeshCore-<node name>` when none
+   *  is set. */
+  async getCompanionBleName(): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getBleName(this.ctx);
+  }
+
+  /** `set ble.name <name>` (1.19+); `null` or `''` resets to
+   *  `MeshCore-<node name>`. Applies after a reboot. Resolves the configured
+   *  name from the radio's reply; an RP2040 board advertises at most 29 bytes
+   *  of it in its scan response. Throws RangeError before
+   *  sending for `[ ] \\ : , ? *`, a control character, or more than
+   *  `Features.MAX_COMPANION_BLE_NAME_BYTES` (31) UTF-8 bytes. */
+  async setCompanionBleName(name: string | null): Promise<companionCli.SetBleNameResult> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setBleName(this.ctx, name);
+  }
+
+  /** `get adc.multiplier` (1.19+): the battery ADC multiplier. Rejects
+   *  `Errors.CompanionCliError` ("Error: unsupported") on a board without one. */
+  async getCompanionAdcMultiplier(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getAdcMultiplier(this.ctx);
+  }
+
+  /** `set adc.multiplier <value>` (1.19+), 0..10; 0 returns to the board
+   *  default. */
+  async setCompanionAdcMultiplier(value: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setAdcMultiplier(this.ctx, value);
+  }
+
+  /** `get buzzer` (1.19+, boards with a buzzer): true when on. */
+  async getCompanionBuzzer(): Promise<boolean> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getBuzzer(this.ctx);
+  }
+
+  /** `set buzzer on|off` (1.19+, boards with a buzzer). */
+  async setCompanionBuzzer(on: boolean): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setBuzzer(this.ctx, on);
+  }
+
+  /** `gps`: requested state, receiver activity, last fix and mode. Rejects
+   *  `Errors.CompanionCliError` ("Error, gps provider not found") on a build
+   *  without GPS. */
+  async getCompanionGpsStatus(): Promise<companionCli.CompanionGpsStatus> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsStatus(this.ctx);
+  }
+
+  /** `gps on` / `gps off`. */
+  async setCompanionGpsEnabled(on: boolean): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsEnabled(this.ctx, on);
+  }
+
+  /** `gps period`: acquisition period in seconds; 0 = continuous. */
+  async getCompanionGpsPeriod(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsPeriod(this.ctx);
+  }
+
+  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on. */
+  async setCompanionGpsPeriod(seconds: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsPeriod(this.ctx, seconds);
+  }
+
+  /** `gps firstfix`: first-fix timeout in seconds; 0 = no limit. */
+  async getCompanionGpsFirstFixTimeout(): Promise<number> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFirstFixTimeout(this.ctx);
+  }
+
+  /** `gps firstfix <seconds>`, 0..86400; 0 = no limit. */
+  async setCompanionGpsFirstFixTimeout(seconds: number): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.setGpsFirstFixTimeout(this.ctx, seconds);
+  }
+
+  /** `gps fix`: the current or last fix. */
+  async getCompanionGpsFix(): Promise<companionCli.CompanionGpsFix> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFix(this.ctx);
+  }
+
+  /** `gps once [-s]`: start an acquisition now (and with `syncClock` set the
+   *  clock from it). Resolves the firmware's state text, e.g. "waking gps". */
+  async companionGpsOnce(opts: { syncClock?: boolean } = {}): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.gpsOnce(this.ctx, opts);
+  }
+
+  /** `gps sync`: ask the radio to set its clock from the next GPS time.
+   *  Resolves once requested; with GPS off or no fix the clock is unchanged. */
+  async companionGpsSync(): Promise<void> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.gpsSync(this.ctx);
+  }
+
+  /** `gps fix_stats`: time-to-first-fix statistics. */
+  async getCompanionGpsFixStats(): Promise<companionCli.CompanionGpsFixStats> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsFixStats(this.ctx);
+  }
+
+  /** `gps diag`: the receiver's diagnostics line, unparsed. */
+  async getCompanionGpsDiag(): Promise<string> {
+    if (!this.isCommandable()) throw new Error('no radio attached');
+    return companionCli.getGpsDiag(this.ctx);
   }
 
   /** Login to a repeater via CMD_SEND_LOGIN — the radio routes it (direct when

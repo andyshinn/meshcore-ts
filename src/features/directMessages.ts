@@ -68,13 +68,22 @@ export interface DmSendSlot extends SentWaiter {
 export interface CliSendMeta {
   /** Contact the command was addressed to — carried on every `cliSendState`. */
   contactKey: string;
-  /** Fired for every wire phase this send reports, immediately after the
-   *  matching `cliSendState` event, with the failure text when one is known.
+  /** Fired for every wire phase this send reports, immediately before the
+   *  matching `cliSendState` event (so a listener that retries on 'failed'
+   *  finds the failed command already settled), with the failure text when
+   *  one is known.
    *  A fire-and-forget CLI send (`expectReply: false`) settles here: it
    *  resolves on 'sent' and rejects on 'failed', so a send the radio or the
    *  transport definitively killed doesn't sit until its timeout and then
-   *  report itself as merely unconfirmed. */
-  onState?: (state: CliSendPhase, reason?: string) => void;
+   *  report itself as merely unconfirmed. A reply-expecting send rejects on
+   *  'failed' too, but keeps waiting for the repeater's answer on 'sent'.
+   *  `error` is the failure itself when one exists — a {@link ProtocolError}
+   *  carrying the firmware's error byte when the radio answered RESP_ERR. */
+  onState?: (state: CliSendPhase, reason?: string, error?: Error) => void;
+  /** True once the repeater's reply arrived. The reply proves the send went
+   *  out, so a later 'failed' (a RESP_ERR or a disconnect reaching its FIFO
+   *  slot after a lost RESP_SENT) is not this send's and is not reported. */
+  isAnswered?: () => boolean;
 }
 
 /** Per-session DM send/ack state (was the module-level dmSendQueue /
@@ -313,7 +322,11 @@ export function enqueueDmSend(ctx: FeatureContext, id: string): void {
 function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
   // A CLI send's id is unique to this slot, and no reply will reach it now
-  // (a tombstone drops it), so free its tag here or it is never freed.
+  // (a tombstone drops it), so free its tag here or it is never freed. A
+  // reply-expecting command keeps waiting for the repeater's answer: a late
+  // RESP_ERR the tombstone drops can't be told apart from the late answer of
+  // another command (one that timed out and left no waiter), so it doesn't
+  // reject the command.
   ctx.rt.dm.cliSends.delete(slot.id);
   if (slot.replyMaybeTaken) {
     removeDmSlot(ctx, slot);
@@ -561,28 +574,46 @@ function awaitContactRefresh(ctx: FeatureContext, publicKeyHex: string, timeoutM
  *
  *  `reason` is the failure text for a 'failed' transition; it reaches the CLI
  *  send's own `onState` hook (never the event payload, whose shape is public). */
-function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, reason?: string): void {
+function emitSendState(ctx: FeatureContext, id: string, state: CliSendPhase, reason?: string, error?: Error): void {
   const cli = ctx.rt.dm.cliSends.get(id);
   if (cli) {
     // 'sent' is not terminal — an ACK may still follow. handleSent owns
     // freeing the entry once it knows whether one is coming.
     if (state !== 'sent') ctx.rt.dm.cliSends.delete(id);
-    ctx.events.emit('cliSendState', { id, contactKey: cli.contactKey, state });
-    // Held in `cli`, so the delete above doesn't stop a terminal phase from
-    // reaching the sender — a fire-and-forget send settles on it.
-    cli.onState?.(state, reason);
+    reportCliState(ctx, id, cli, state, reason, error);
     return;
   }
   ctx.state.setMessageState(id, state);
   ctx.events.emit('messageState', id, state);
 }
 
-/** Fail the oldest in-flight send (a RESP_ERR the DM queue owns, or disconnect). */
-export function failOldestDmSend(ctx: FeatureContext, reason: string): void {
+/** Settle a CLI send on its wire phase, then report it on `cliSendState`. The
+ *  hook runs first so the command is already settled — its per-repeater slot
+ *  free — when a listener reacts to the event, e.g. by retrying. */
+function reportCliState(
+  ctx: FeatureContext,
+  id: string,
+  cli: CliSendMeta,
+  state: CliSendPhase,
+  reason?: string,
+  error?: Error,
+): void {
+  if (state === 'failed' && cli.isAnswered?.()) return;
+  cli.onState?.(state, reason, error);
+  ctx.events.emit('cliSendState', { id, contactKey: cli.contactKey, state });
+}
+
+/** Fail the oldest in-flight send (a RESP_ERR the DM queue owns). Pass the
+ *  failure as an Error (the session passes a ProtocolError carrying the
+ *  firmware's error byte) so a CLI send can reject with it; a DM only records
+ *  the 'failed' state either way. */
+export function failOldestDmSend(ctx: FeatureContext, reason: string | Error): void {
+  const error = typeof reason === 'string' ? undefined : reason;
+  const text = error ? error.message : (reason as string);
   const messageId = takeDmSend(ctx)?.id;
   if (!messageId) return;
-  emitSendState(ctx, messageId, 'failed', reason);
-  ctx.log.warn(`send failed id=${messageId}: ${reason}`);
+  emitSendState(ctx, messageId, 'failed', text, error);
+  ctx.log.warn(`send failed id=${messageId}: ${text}`);
 }
 
 /** Tear down the DM send/ack state on disconnect so callers don't hang. */
@@ -686,17 +717,22 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
   // normally moves it first — see upsertOnRadioContact), the merge moves the
   // row to this contact's key.
   const previousKey = existing?.key;
-  ctx.state.upsertMessage(message);
-  const stored = ctx.state.getMessage(message.id) ?? message;
-  ctx.events.emit('messageUpserted', stored);
-  if (previousKey !== undefined && previousKey !== contact.key) {
-    ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+  if (ctx.state.upsertMessage(message)) {
+    const stored = ctx.state.getMessage(message.id) ?? message;
+    ctx.events.emit('messageUpserted', stored);
+    if (previousKey !== undefined && previousKey !== contact.key) {
+      ctx.events.emit('messages', previousKey, ctx.state.getMessagesForKey(previousKey));
+    }
+    ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
+    ctx.log.debug(
+      `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +
+        `body=${JSON.stringify(parsed.body.slice(0, 60))}`,
+    );
+  } else {
+    // The consumer removed this id (SessionState.removeMessage): a retry of a
+    // deleted DM is dropped, not stored or announced.
+    ctx.log.debug(`contact msg ${id} from=${prefix} suppressed`);
   }
-  ctx.events.emit('messages', contact.key, ctx.state.getMessagesForKey(contact.key));
-  ctx.log.debug(
-    `contact msg from=${prefix} → "${contact.name}" heard=${stored.meta?.timesHeard ?? 1} ` +
-      `body=${JSON.stringify(parsed.body.slice(0, 60))}`,
-  );
   // The radio only tickles PUSH_MSG_WAITING once per queue event; keep
   // pulling until NO_MORE_MESSAGES.
   if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
