@@ -9,8 +9,9 @@ import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAd
 // (simple_repeater/MyMesh.cpp handleRequest + loop) and a sensor
 // (simple_sensor/SensorMesh.cpp, since 1.18; GPS movement deltas since 1.19).
 // The node re-reads its telemetry every 60 s and pushes to each live
-// subscriber whose monitored values moved past their deltas. Its first read
-// after a SUBSCRIBE compares against an empty snapshot, so it always pushes.
+// subscriber whose monitored values moved past their deltas. A new client's
+// snapshot is all zeros, so the first read after subscribing pushes whenever
+// a watched value is further than its delta from zero (true for these tests).
 
 const { LPP_TYPE } = Protocol;
 const VOLTAGE_DELTA = [{ channel: 1, type: LPP_TYPE.VOLTAGE, minDelta: 0.05 }];
@@ -53,7 +54,7 @@ describe.each(REACHES)('fw-1.19 repeater telemetry subscription, %s', (reach) =>
     expect(res).toMatchObject({ granted: true, expirySecs: 3600, scope: '#west' });
     expect(session.getTelemetrySubscription(key)).toMatchObject({ contactKey: key, pushTag: res.pushTag, scope: '#west' });
 
-    // First read after subscribing: pushed (empty snapshot).
+    // First read after subscribing: pushed (4.02 V is past the delta from the zeroed snapshot).
     await settle(61_000);
     expect(voltages(events.of('telemetryPush'))).toEqual([4.02]);
     const [first] = events.of('telemetryPush')[0];
@@ -202,6 +203,35 @@ describe('fw-1.19 sensor telemetry subscription', () => {
     await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).resolves.toMatchObject({
       granted: true,
     });
+  });
+});
+
+describe('fw-1.19 sensor telemetry subscription, no initial push', () => {
+  test('a watched value still at zero is not pushed after subscribing', async ({ world, radio, transport }) => {
+    let door = 0;
+    const probe = world.sensor({
+      name: 'Door',
+      defaultRegion: '#west',
+      telemetry: (): readonly LppReading[] => [{ channel: 2, type: 'SWITCH', value: door }],
+    });
+    placeNode(world, radio, probe, 'direct');
+    radio.knows(probe);
+    const { session, events } = await connect({ radio, transport });
+    const key = keyOf(probe);
+    await untilSettled(session.repeaterLogin(key, 'password'));
+    await settle(1_000);
+    events.clear();
+
+    // 0.6 is stored as 0 (truncated), so the 0 → 1 step still pushes.
+    const deltas = [{ channel: 2, type: LPP_TYPE.SWITCH, minDelta: 0.6 }];
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: deltas }))).resolves.toMatchObject({
+      granted: true,
+    });
+    await settle(121_000);
+    expect(events.of('telemetryPush')).toEqual([]);
+    door = 1;
+    await settle(60_000);
+    expect(events.of('telemetryPush').map(([p]) => p.fields.find((f) => f.channel === 2)?.value)).toEqual([1]);
   });
 });
 

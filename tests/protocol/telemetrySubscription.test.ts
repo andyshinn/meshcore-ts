@@ -39,7 +39,17 @@ describe('encodeTelemetryMinDeltas', () => {
     );
   });
 
-  it('rounds to the field resolution instead of truncating float error', () => {
+  it('truncates like LPPData::putFloat, so a one-step change still pushes', () => {
+    // Firmware pushes when |change| > stored delta; 0.6 must store 0, not 1.
+    expect(encodeTelemetryMinDeltas([{ channel: 4, type: LPP_TYPE.SWITCH, minDelta: 0.6 }])).toEqual(
+      Buffer.from([4, 142, 0]),
+    );
+    expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.VOLTAGE, minDelta: 0.059 }])).toEqual(
+      Buffer.from([1, 116, 0, 5]),
+    );
+  });
+
+  it('absorbs double error when truncating', () => {
     // 0.29 × 1000 = 289.99999999999994 in doubles.
     expect(encodeTelemetryMinDeltas([{ channel: 1, type: LPP_TYPE.CURRENT, minDelta: 0.29 }])).toEqual(
       Buffer.from([1, 117, 0x01, 0x22]),
@@ -119,6 +129,8 @@ describe('parseSubscribeReply', () => {
 
   it('returns null for a too-short body', () => {
     expect(parseSubscribeReply(Buffer.from([1]))).toBeNull();
+    // Expiry without the reserved u16 the firmware always sends: not a grant.
+    expect(parseSubscribeReply(Buffer.from([0x3c, 0x00]))).toBeNull();
   });
 });
 
