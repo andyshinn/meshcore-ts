@@ -4,7 +4,12 @@
 // PUSH_LOGIN_SUCCESS / PUSH_LOGIN_FAIL frames carry the same tag back to us;
 // we use it to wake the original caller's awaiter.
 
+import type { AclRole } from '../protocol/repeater';
+
 export type AdminMode = 'local' | 'remote';
+/** Coarse admin-or-not label. Anything short of PERM_ACL_ADMIN (guest,
+ *  read-only, read-write) is `'guest'` here; read {@link AdminSessionState.aclRole}
+ *  for the exact role. */
 export type AdminRole = 'admin' | 'guest';
 
 export interface AdminSessionState {
@@ -12,6 +17,10 @@ export interface AdminSessionState {
   publicKeyHex: string;
   mode: AdminMode;
   role: AdminRole;
+  /** The exact ACL role the login was granted (`LoginSuccess.aclRole`): tells a
+   *  firmware ≥ 1.19 read-only password login (`'readOnly'`) apart from a guest.
+   *  Always set by `repeaterLogin`; optional only so hand-built states stay valid. */
+  aclRole?: AclRole;
   permissionsBits: number;
   aclPermissionsBits: number | null;
   firmwareVerLevel: number | null;

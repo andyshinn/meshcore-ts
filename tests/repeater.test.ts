@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
+import { ERR_EVENT } from '../src/protocol/codes';
 import {
   buildGetStats,
   buildLogout,
@@ -202,6 +203,22 @@ describe('repeater decoders: parseStatusResponse', () => {
     expect(f.get('RX airtime')).toEqual({ name: 'RX airtime', value: 4321, unit: 's' });
     expect(f.get('RX errors')).toEqual({ name: 'RX errors', value: 9, unit: undefined });
     expect(f.size).toBe(18);
+  });
+
+  it('reads a fw ≥ 1.19 saturated dup counter (0xFFFF) and the DIAG1 err flag', () => {
+    const f = byName(
+      parseStatusResponse(
+        statusFrame(
+          statsPayload({ ...busy, nDirectDups: 0xffff, nFloodDups: 0xffff, errEvents: ERR_EVENT.DIAG1 | ERR_EVENT.FULL }),
+        ),
+      ),
+    );
+    expect(f.get('Direct dups')?.value).toBe(65_535);
+    expect(f.get('Flood dups')?.value).toBe(65_535);
+    const err = f.get('Error events')?.value as number;
+    expect(err & ERR_EVENT.DIAG1).toBe(ERR_EVENT.DIAG1);
+    expect(err & ERR_EVENT.FULL).toBe(ERR_EVENT.FULL);
+    expect(err & ERR_EVENT.CAD_TIMEOUT).toBe(0);
   });
 
   it('keeps the battery correct when the TX queue is non-zero (the old u32 layout did not)', () => {
@@ -736,6 +753,33 @@ describe('parseLoginSuccess (FIX B — 14-byte new form)', () => {
 
   it('returns null for frames shorter than 8 bytes', () => {
     expect(parseLoginSuccess(Buffer.alloc(7))).toBeNull();
+  });
+
+  // Firmware 1.19 adds a read-only password (PERM_ACL_READ_ONLY). The repeater
+  // sends is_admin=0 at byte 1 and the ACL permissions byte at byte 12; aclRole
+  // decodes the low 2 bits of the latter.
+  it.each([
+    [0x00, 0x00, 'guest'],
+    [0x00, 0x01, 'readOnly'],
+    [0x00, 0x02, 'readWrite'],
+    [0x01, 0x03, 'admin'],
+    // Upper bits (sensor alert bits) don't affect the role.
+    [0x00, 0x01 | 0x40 | 0x80, 'readOnly'],
+    [0x01, 0x03 | 0x40 | 0x80, 'admin'],
+    // is_admin byte set: admin even if the ACL byte disagrees.
+    [0x01, 0x00, 'admin'],
+  ] as const)('aclRole for is_admin=%i acl=0x%s is %s', (permissions, aclPermissions, role) => {
+    const res = parseLoginSuccess(
+      buildLoginSuccessFrame({ permissions, pubKeyPrefix: 'aabbccddeeff', tag: 1, aclPermissions, firmwareVerLevel: 2 }),
+    );
+    expect(res?.aclRole).toBe(role);
+    expect(res?.isAdmin).toBe(role === 'admin');
+  });
+
+  it('legacy 8-byte form reads aclRole admin or guest', () => {
+    const prefix = Buffer.from('aabbccddeeff', 'hex');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x01]), prefix]))?.aclRole).toBe('admin');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x00]), prefix]))?.aclRole).toBe('guest');
   });
 });
 
