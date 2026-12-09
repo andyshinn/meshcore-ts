@@ -618,7 +618,12 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
   if (reconciling) {
     const moved = ctx.state.rekeyMessages(placeholderKey, fullKey, record.publicKeyHex);
     if (moved.length > 0) {
-      for (const m of moved) ctx.events.emit('messageUpserted', m);
+      for (const m of moved) {
+        // A listener may remove a later row while handling an earlier one;
+        // announce the row as stored now, and skip it if it's gone.
+        const current = ctx.state.getMessage(m.id);
+        if (current) ctx.events.emit('messageUpserted', current);
+      }
       ctx.events.emit('messages', placeholderKey, ctx.state.getMessagesForKey(placeholderKey));
       ctx.events.emit('messages', fullKey, ctx.state.getMessagesForKey(fullKey));
     }
