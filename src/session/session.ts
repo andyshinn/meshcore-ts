@@ -10,6 +10,7 @@ import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
   abandonContactsIter,
+  clearPendingContactByKey,
   contactByKeyHeadSeq,
   contactByKeyTakesErr,
   contactRecordFlags,
@@ -1030,7 +1031,7 @@ export class MeshCoreSession {
     resetTelemetrySubscriptions(this.ctx, reason);
     // Resolve in-flight getContactByKey lookups as misses. Left queued, their
     // pre-disconnect stamps would claim the first RESP_ERR after a reconnect.
-    while (failPendingContactByKey(this.ctx));
+    clearPendingContactByKey(this.ctx);
     // Fail any in-flight private-key export awaiter.
     deviceAdmin.resetDeviceAdmin(this.ctx, reason);
     // Fail any in-flight path-discovery awaiter.

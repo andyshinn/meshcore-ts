@@ -369,6 +369,9 @@ export interface PendingContactByKey {
    *  this lookup's (the tombstone's own answer was lost), so it leaves no
    *  tombstone behind if it times out. */
   replyMaybeTaken?: boolean;
+  /** Lookups for the same key waiting for this entry to leave the queue
+   *  (see getContactByKey). Called with false when the link went down. */
+  onLeave?: Array<(proceed: boolean) => void>;
 }
 
 /** A single-contact refresh, from the moment it is scheduled until its lookup
@@ -1058,13 +1061,7 @@ export function resetContactsIter(ctx: FeatureContext): void {
     clearTimeout(ctx.rt.contactsIter.resyncTimer);
     ctx.rt.contactsIter.resyncTimer = null;
   }
-  while (ctx.rt.contactsIter.pendingContactByKey.length > 0) {
-    const entry = ctx.rt.contactsIter.pendingContactByKey.shift();
-    if (entry) {
-      clearTimeout(entry.timer);
-      entry.resolve(null);
-    }
-  }
+  clearPendingContactByKey(ctx);
   for (const entry of ctx.rt.contactsIter.refreshTimers.values()) {
     clearTimeout(entry.timer);
   }
@@ -1073,10 +1070,19 @@ export function resetContactsIter(ctx: FeatureContext): void {
 
 // ---- getContactByKey correlation ---------------------------------------
 
+/** An entry has left the lookup queue: stop its timer and release the
+ *  same-key lookups waiting on it. */
+function leaveContactByKey(entry: PendingContactByKey, proceed = true): void {
+  clearTimeout(entry.timer);
+  const waiters = entry.onLeave ?? [];
+  entry.onLeave = undefined;
+  for (const w of waiters) w(proceed);
+}
+
 function removePendingContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
   const i = ctx.rt.contactsIter.pendingContactByKey.indexOf(entry);
   if (i !== -1) ctx.rt.contactsIter.pendingContactByKey.splice(i, 1);
-  clearTimeout(entry.timer);
+  leaveContactByKey(entry);
 }
 
 /** A lookup timed out. The firmware answers every CMD_GET_CONTACT_BY_KEY at
@@ -1101,22 +1107,17 @@ function retireContactByKey(ctx: FeatureContext, entry: PendingContactByKey): vo
  *  Returns true when the frame was consumed as a getContactByKey reply. */
 function resolvePendingContactByKey(ctx: FeatureContext, record: ContactRecord): boolean {
   const queue = ctx.rt.contactsIter.pendingContactByKey;
-  const sameKey = queue.filter((e) => e.publicKeyHex === record.publicKeyHex);
-  if (sameKey.length === 0) return false;
-  // The record answers the oldest lookup for this key: a tombstone's late
-  // answer, or (if the tombstone's was lost) the next lookup's. Either way
-  // the radio holds this record now, so a live lookup for the key takes it
-  // (a retry after a timeout is never starved by the tombstone ahead of it)
-  // and the tombstones ahead of that lookup are cleared: a tombstone's answer
-  // can't come after a later command's, so theirs is this one or was lost.
-  const entry = sameKey.find((e) => !e.tombstone);
-  if (!entry) {
-    removePendingContactByKey(ctx, sameKey[0]);
+  // Lookups for one key are written one at a time (see getContactByKey), so
+  // at most one entry matches and the record is its answer.
+  const entry = queue.find((e) => e.publicKeyHex === record.publicKeyHex);
+  if (!entry) return false;
+  removePendingContactByKey(ctx, entry);
+  // A tombstone's late answer only clears the tombstone. The record goes on
+  // as it would have with no lookup waiting.
+  if (entry.tombstone) {
     ctx.log.debug(`late RESP_CONTACT for ${record.publicKeyHex.slice(0, 12)}: its lookup already timed out`);
     return false;
   }
-  for (const e of sameKey.slice(0, sameKey.indexOf(entry))) removePendingContactByKey(ctx, e);
-  removePendingContactByKey(ctx, entry);
   entry.resolve(record);
 
   // The radio sends one RESP_CONTACT per request, and the waiter resolved above
@@ -1145,6 +1146,17 @@ export function contactByKeyHeadSeq(ctx: FeatureContext): number | undefined {
   return ctx.rt.contactsIter.pendingContactByKey[0]?.seq;
 }
 
+/** Resolve every in-flight getContactByKey as a miss and drop the tombstones,
+ *  on disconnect or stop. Lookups still waiting to be written resolve as
+ *  misses too, rather than being written to a link that has gone. */
+export function clearPendingContactByKey(ctx: FeatureContext): void {
+  const queue = ctx.rt.contactsIter.pendingContactByKey;
+  for (const entry of queue.splice(0)) {
+    leaveContactByKey(entry, false);
+    entry.resolve(null);
+  }
+}
+
 /** Whether a RESP_ERR with this error byte can answer a getContactByKey.
  *  The firmware answers a lookup it can't serve with ERR_CODE_NOT_FOUND only
  *  (CMD_GET_CONTACT_BY_KEY in examples/companion_radio/MyMesh.cpp), so any
@@ -1163,7 +1175,7 @@ export function contactByKeyTakesErr(errorCode: number | undefined): boolean {
 export function failPendingContactByKey(ctx: FeatureContext): 'answered' | 'dropped' | undefined {
   const entry = ctx.rt.contactsIter.pendingContactByKey.shift();
   if (!entry) return undefined;
-  clearTimeout(entry.timer);
+  leaveContactByKey(entry);
   if (entry.tombstone) {
     ctx.log.debug('late RESP_ERR dropped: its getContactByKey already timed out');
     return 'dropped';
@@ -1179,6 +1191,23 @@ export function getContactByKey(ctx: FeatureContext, destPublicKeyHex: string): 
   // encodeGetContactByKey already validated the key; normalise to lowercase hex
   // for the pending-lookup match (record.publicKeyHex is lowercase from decode).
   const publicKeyHex = parsePublicKey(destPublicKeyHex, 'get contact').toString('hex');
+  return lookupContactByKey(ctx, frame, publicKeyHex);
+}
+
+function lookupContactByKey(ctx: FeatureContext, frame: Buffer, publicKeyHex: string): Promise<ContactRecord | null> {
+  // A RESP_CONTACT names its key but not its request. While an earlier lookup
+  // for this key (or its tombstone) is queued, a record for the key can't be
+  // told apart from that lookup's answer: a late one would resolve this
+  // lookup with a stale record and leave this lookup's own answer to settle
+  // another command. So write this lookup only once the earlier entry has
+  // left the queue, and start its timeout then.
+  const ahead = ctx.rt.contactsIter.pendingContactByKey.find((e) => e.publicKeyHex === publicKeyHex);
+  if (ahead) {
+    return new Promise<boolean>((proceed) => {
+      ahead.onLeave ??= [];
+      ahead.onLeave.push(proceed);
+    }).then((proceed) => (proceed ? lookupContactByKey(ctx, frame, publicKeyHex) : null));
+  }
   return new Promise<ContactRecord | null>((resolve, reject) => {
     const entry: PendingContactByKey = {
       publicKeyHex,

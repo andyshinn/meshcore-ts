@@ -344,31 +344,65 @@ describe('getContactByKey tombstones', () => {
     expect((await d).ok).toBe(true);
   });
 
-  it("gives a same-key retry the record when the timed-out lookup's answer was lost", async () => {
-    await timedOutLookup(PK_A);
+  /** How many CMD_GET_CONTACT_BY_KEY frames have been written. */
+  const lookupsWritten = () => transport.sent.filter((f) => f[0] === 0x1e).length;
+
+  it('holds a same-key retry until the tombstone of a lost answer expires', async () => {
+    await timedOutLookup(PK_A); // A's answer was lost
 
     const retry = session.getContactByKey(PK_A);
     await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1); // not written while A's tombstone stands
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(lookupsWritten()).toBe(2);
     deliver(transport, contactFrame(PK_A, 'Alice')); // the retry's answer
     expect((await retry)?.publicKeyHex).toBe(PK_A);
 
-    // The tombstone is gone too: the next command gets its own NOT_FOUND.
     const { p: d } = await send('d');
     deliver(transport, NOT_FOUND);
     expect((await d).errorCode).toBe(0x02);
   });
 
-  it("gives a same-key retry the record when the timed-out lookup's answer is late", async () => {
+  it("writes a same-key retry once the timed-out lookup's late answer arrives", async () => {
+    await timedOutLookup(PK_A);
+
+    const retry = session.getContactByKey(PK_A);
+    const retryState = track(retry);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // A's late answer
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retryState.settled).toBe(false);
+    expect(lookupsWritten()).toBe(2);
+    deliver(transport, contactFrame(PK_A, 'Alice-2')); // the retry's own
+    expect((await retry)?.name).toBe('Alice-2');
+  });
+
+  it('does not give a same-key retry a stale record or let its NOT_FOUND fail another command', async () => {
+    session.state.upsertContact({ key: `c:${PK_A}`, publicKeyHex: PK_A, name: 'Alice', kind: 'chat' });
+    await timedOutLookup(PK_A);
+
+    const removal = session.removeContactFromRadio(PK_A);
+    const retry = session.getContactByKey(PK_A);
+    const { p: s } = await send('s');
+    // Replies in write order: A's late record, the removal's OK, the send's
+    // OK, then the retry's NOT_FOUND (it is written once A's record lands).
+    deliver(transport, contactFrame(PK_A, 'Alice'));
+    deliver(transport, RESP_OK);
+    deliver(transport, RESP_OK);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND);
+    await expect(removal).resolves.toBeUndefined();
+    expect((await s).ok).toBe(true);
+    await expect(retry).resolves.toBeNull();
+  });
+
+  it('resolves a held same-key lookup as a miss on disconnect, without writing it', async () => {
     await timedOutLookup(PK_A);
 
     const retry = session.getContactByKey(PK_A);
     await vi.advanceTimersByTimeAsync(0);
-    deliver(transport, contactFrame(PK_A, 'Alice')); // the first lookup's late answer
-    expect((await retry)?.publicKeyHex).toBe(PK_A);
-    deliver(transport, contactFrame(PK_A, 'Alice')); // the retry's own
-
-    const { p: d } = await send('d');
-    deliver(transport, NOT_FOUND);
-    expect((await d).errorCode).toBe(0x02);
+    transport.setState('idle');
+    await expect(retry).resolves.toBeNull();
+    expect(lookupsWritten()).toBe(1);
   });
 });
