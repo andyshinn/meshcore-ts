@@ -295,7 +295,7 @@ try {
 | Method | Command | Notes |
 | --- | --- | --- |
 | `getCompanionTzOffset()` / `setCompanionTzOffset(hours)` | `get/set tz.offset` | -12 to +14. Fractions need 1.19; see below. |
-| `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. At most 31 UTF-8 bytes (`Features.MAX_COMPANION_BLE_NAME_BYTES`), none of `[ ] \ : , ? *`, no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. |
+| `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. At most 31 UTF-8 bytes (`Features.MAX_COMPANION_BLE_NAME_BYTES`), none of `[ ] \ : , ? *`, no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. Resolves the configured name; an RP2040 board advertises at most 29 bytes of it in its scan response, so don't rediscover a 30- or 31-byte name there by exact match. |
 | `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on a board without an adjustable ADC. |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
@@ -304,12 +304,14 @@ try {
 | `getCompanionGpsFirstFixTimeout()` / `setCompanionGpsFirstFixTimeout(s)` | `gps firstfix` | Seconds, 0 = no limit, at most 86400. |
 | `getCompanionGpsFix()` | `gps fix` | `{ current, latitude?, longitude?, satellites?, ageSec?, acquiringSec? }` |
 | `companionGpsOnce({ syncClock })` | `gps once [-s]` | Resolves the firmware's state text, e.g. `'waking gps'`. |
-| `companionGpsSync()` | `gps sync` | Sets the radio's clock from GPS time. |
+| `companionGpsSync()` | `gps sync` | Asks the radio to set its clock from the next GPS time. `OK` means the sync was requested, not done: with GPS off or no fix the clock stays as it is. |
 | `getCompanionGpsFixStats()` | `gps fix_stats` | Time-to-first-fix stats in seconds. |
 | `getCompanionGpsDiag()` | `gps diag` | Driver-specific text, unparsed. |
 
-A build without GPS answers the `gps` commands with
-`Error, gps provider not found`. The firmware prints ages and durations
+A build without GPS answers most `gps` commands with
+`Error, gps provider not found`, and `gps on` / `gps off` with
+`Error, gps toggle not found`. `gps period` still answers with the saved
+period, so `getCompanionGpsPeriod()` resolves even without GPS. The firmware prints ages and durations
 rounded down to one unit (`45s`, `12m`, `3h`), so a `lastFixAgeSec` of 720
 means 12 to 13 minutes.
 
@@ -332,9 +334,10 @@ between, and the error says so. The session runs its own
 not on `role !== 'guest'`: a read-only or read-write login is neither.
 
 Firmware 1.19 repeaters and sensors accept a third password, `ro.password`,
-that logs in read-only, next to the admin and guest passwords. Guest and
-read-only logins share one password, so the node keeps them in RAM only and
-never saves them to its ACL. A client already saved in the ACL keeps its
+that logs in read-only, next to the admin and guest passwords. Each role
+has its own password, and the three must differ. The guest and read-only
+passwords are shared by every client that uses them, so the node keeps those
+logins in RAM only and never saves them to its ACL. A client already saved in the ACL keeps its
 saved role even when it logs in with a shared password. The firmware decides
 what each role may do, and a refused request gets no reply, so it times out:
 
@@ -350,8 +353,8 @@ what each role may do, and a refused request gets no reply, so it times out:
   whether GPS will come back.
 
 On 1.18 and older there is no `ro.password`: that password gets no reply,
-like any wrong password. On 1.19 the admin, guest and read-only passwords
-must differ; setting one to another's value answers `Error, must differ …`.
+like any wrong password. On 1.19 setting one password to another's value
+answers `Error, must differ …`.
 
 ### Remote CLI reply length
 
