@@ -65,6 +65,10 @@ export class SessionState {
   readonly discovered = new DiscoveredStore();
 
   private messages = new Map<string, Message>();
+  /** Ids the consumer deleted. Writes to these ids are dropped, so a
+   *  re-delivery of a deterministic id (a channel message, or a DM retry)
+   *  cannot resurrect a message the user removed. */
+  private suppressedMessages = new Set<string>();
 
   // ----- Channels -----
 
@@ -223,9 +227,53 @@ export class SessionState {
     return this.messages.get(id);
   }
 
-  /** Insert or replace a message by id (no merge). */
-  insertMessage(message: Message): void {
+  /** Insert or replace a message by id (no merge). A suppressed id is not
+   *  stored; returns whether the message was written. */
+  insertMessage(message: Message): boolean {
+    if (this.suppressedMessages.has(message.id)) return false;
     this.messages.set(message.id, message);
+    return true;
+  }
+
+  /** Drop a message from the store. Returns true if it existed.
+   *
+   *  `suppress` (default true) also records the id so later writes of it
+   *  (`insertMessage` / `upsertMessage`, and so `messageUpserted`) are
+   *  dropped: channel-message and inbound-DM ids are deterministic, so the
+   *  same message delivered again — after the radio's seen-table wraps, after
+   *  a radio reboot — would otherwise come back. The id is suppressed even
+   *  when it was not stored. Pass `{ suppress: false }` to only drop the row.
+   *  Emits nothing; the caller owns the removal. */
+  removeMessage(id: string, opts: { suppress?: boolean } = {}): boolean {
+    if (opts.suppress ?? true) this.suppressedMessages.add(id);
+    return this.messages.delete(id);
+  }
+
+  /** Suppress message ids without needing them stored — e.g. seed the set at
+   *  startup from the consumer's own record of deleted messages, before the
+   *  session delivers anything. A stored message with a suppressed id is
+   *  dropped. Emits nothing. */
+  suppressMessageIds(ids: Iterable<string>): void {
+    for (const id of ids) {
+      this.suppressedMessages.add(id);
+      this.messages.delete(id);
+    }
+  }
+
+  /** Lift suppression so the ids can be stored again (e.g. to GC entries the
+   *  consumer no longer expects to see re-delivered). */
+  unsuppressMessageIds(ids: Iterable<string>): void {
+    for (const id of ids) this.suppressedMessages.delete(id);
+  }
+
+  /** Whether writes of this message id are suppressed. */
+  isMessageSuppressed(id: string): boolean {
+    return this.suppressedMessages.has(id);
+  }
+
+  /** Every suppressed message id, in the order it was first suppressed. */
+  suppressedMessageIds(): string[] {
+    return [...this.suppressedMessages];
   }
 
   /** Insert a new Message, or merge into the existing row when the id collides
@@ -239,8 +287,11 @@ export class SessionState {
    *    - paths are unioned by MessagePath.id (keep existing first, then add new)
    *    - timesHeard increments by 1 (a DM retry counts as another hearing)
    *    - ts keeps the earliest receipt
-   *    - state only moves forward, never backward */
-  upsertMessage(message: Message): void {
+   *    - state only moves forward, never backward
+   *  A suppressed id (see `removeMessage`) is not stored; returns whether the
+   *  message was written. */
+  upsertMessage(message: Message): boolean {
+    if (this.suppressedMessages.has(message.id)) return false;
     const existing = this.messages.get(message.id);
     if (!existing) {
       const meta = message.meta ? { ...message.meta } : undefined;
@@ -251,7 +302,7 @@ export class SessionState {
         meta.timesHeard = meta.paths.length;
       }
       this.messages.set(message.id, { ...message, meta });
-      return;
+      return true;
     }
 
     const existingPaths = existing.meta?.paths ?? [];
@@ -277,6 +328,7 @@ export class SessionState {
       },
     };
     this.messages.set(merged.id, merged);
+    return true;
   }
 
   /** Move every message keyed `fromKey` to `toKey`. Used when a placeholder

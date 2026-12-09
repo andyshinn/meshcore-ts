@@ -405,6 +405,64 @@ describe('SessionState contacts: Map-backed with a memoized array', () => {
   });
 });
 
+describe('SessionState messages: removeMessage and suppression', () => {
+  it('removeMessage drops the row and reports whether it existed', () => {
+    const s = new SessionState();
+    s.upsertMessage(msg());
+    expect(s.removeMessage('m1')).toBe(true);
+    expect(s.getMessage('m1')).toBeUndefined();
+    expect(s.getRecentMessages()).toEqual([]);
+    expect(s.removeMessage('m1')).toBe(false);
+  });
+
+  it('suppresses the id by default: insert and upsert of it are dropped', () => {
+    const s = new SessionState();
+    s.upsertMessage(msg());
+    s.removeMessage('m1');
+    expect(s.isMessageSuppressed('m1')).toBe(true);
+    expect(s.upsertMessage(msg())).toBe(false);
+    expect(s.insertMessage(msg())).toBe(false);
+    expect(s.getMessage('m1')).toBeUndefined();
+    // Other ids are unaffected.
+    expect(s.upsertMessage(msg({ id: 'm2' }))).toBe(true);
+    expect(s.getMessage('m2')).toBeDefined();
+  });
+
+  it('suppresses even an id that was never stored', () => {
+    const s = new SessionState();
+    expect(s.removeMessage('ghost')).toBe(false);
+    expect(s.suppressedMessageIds()).toEqual(['ghost']);
+  });
+
+  it('suppress: false only drops the row', () => {
+    const s = new SessionState();
+    s.upsertMessage(msg());
+    expect(s.removeMessage('m1', { suppress: false })).toBe(true);
+    expect(s.isMessageSuppressed('m1')).toBe(false);
+    expect(s.upsertMessage(msg())).toBe(true);
+    expect(s.getMessage('m1')?.meta?.timesHeard).toBeUndefined(); // a fresh row, not a merge
+  });
+
+  it('suppressMessageIds seeds the set and drops any stored row; unsuppress lifts it', () => {
+    const s = new SessionState();
+    s.upsertMessage(msg({ id: 'a' }));
+    s.suppressMessageIds(new Set(['a', 'b']));
+    expect(s.getMessage('a')).toBeUndefined();
+    expect(s.suppressedMessageIds()).toEqual(['a', 'b']);
+    expect(s.upsertMessage(msg({ id: 'b' }))).toBe(false);
+
+    s.unsuppressMessageIds(['b']);
+    expect(s.suppressedMessageIds()).toEqual(['a']);
+    expect(s.upsertMessage(msg({ id: 'b' }))).toBe(true);
+  });
+
+  it('upsertMessage and insertMessage return true when they write', () => {
+    const s = new SessionState();
+    expect(s.insertMessage(msg())).toBe(true);
+    expect(s.upsertMessage(msg())).toBe(true);
+  });
+});
+
 describe('SessionState channels: Map-backed with a memoized array', () => {
   const ch = (key: string, name = key, idx?: number): Channel => ({ key, name, kind: 'public', idx });
 
