@@ -12,7 +12,7 @@ import {
   subscribeTelemetry,
   unsubscribeTelemetry,
 } from '../../src/features/repeaterAdmin';
-import { resetTelemetrySubscriptions } from '../../src/features/telemetrySubscriptions';
+import { newPushTag, resetTelemetrySubscriptions } from '../../src/features/telemetrySubscriptions';
 import { ADMIN_REPLY_TIMEOUT_MS, TELEMETRY_PUSH_GRACE_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { PUSH } from '../../src/protocol/codes';
@@ -226,6 +226,19 @@ describe('subscribeTelemetry', () => {
     await expect(subscribeTelemetry(ctx, KEY2, { minDeltas: DELTAS, pushTag: 0x90000000 })).rejects.toThrow(
       /another contact/,
     );
+  });
+
+  it('reserves push tag 0 (the radio reads it as a telemetry reply)', async () => {
+    const { ctx, writes } = setup();
+    await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, pushTag: 0 })).rejects.toThrow(/push tag 0 is reserved/);
+    expect(writes).toEqual([]);
+    // Default allocation never yields 0, even when the random draw lands on it.
+    const clock = Math.floor(Date.now() / 1000);
+    const zeroDraw = (2 ** 32 - ((clock + 2 ** 31 - 2 ** 30) % 2 ** 32)) / 2 ** 31;
+    const rand = vi.spyOn(Math, 'random').mockReturnValueOnce(zeroDraw).mockReturnValueOnce(0.25);
+    expect(newPushTag(ctx)).not.toBe(0);
+    expect(rand).toHaveBeenCalledTimes(2);
+    rand.mockRestore();
   });
 
   it('rejects a push tag in the range of the radio clock-based request tags', async () => {

@@ -113,7 +113,8 @@ export function newPushTag(ctx: FeatureContext): number {
   const opposite = radioClockEstimate(ctx) + 2 ** 31;
   for (;;) {
     const tag = (opposite - 2 ** 30 + Math.floor(Math.random() * 2 ** 31)) % U32;
-    if (!ctx.rt.telemSubs.byTag.has(tag)) return tag;
+    // 0 is reserved (the companion's idle pending_telemetry; see subscribeTelemetry).
+    if (tag !== 0 && !ctx.rt.telemSubs.byTag.has(tag)) return tag;
   }
 }
 

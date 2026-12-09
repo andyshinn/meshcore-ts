@@ -146,7 +146,7 @@ Subscriptions survive a transport disconnect. The node keeps pushing while
 you're away, but the radio can't hand you those pushes until you reconnect, so
 the ones sent in the meantime are lost.
 
-## Logging in to a subscribed node
+## Logging in to, or asking the status of, a subscribed node
 
 The companion firmware checks whether a reply is the answer to a pending
 login by the sender alone, before it looks at the tag. So if a node you're
@@ -158,6 +158,20 @@ can't see or undo this. If a login to a subscribed node fails, retry it; to
 avoid it, log in before subscribing, or right after a push (the node reads
 once a minute).
 
+`sendStatusReq` has the same problem. The companion also matches a status
+reply by the sender alone (the legacy scheme), right after the login check.
+A push that arrives while a status request to that node is pending is
+reported as a `repeaterStatus` event whose fields are the push's telemetry
+bytes read as status, and the subscription never sees that push. The real
+status reply then arrives unmatched; the library still matches it by its
+request tag and emits a second, correct `repeaterStatus`. To avoid the bogus one, request
+status right after a push.
+
+Push tag `0` is reserved: the companion compares every reply's tag with its
+idle telemetry-request slot, which is `0`, so a push tagged `0` would surface
+as a `repeaterTelemetry` reply instead. `subscribeTelemetry` rejects it and
+never picks it.
+
 ## Low-level pieces
 
 `Protocol.buildSubscribeReqData`, `buildUnsubscribeReqData`,
@@ -167,8 +181,8 @@ methods above handle the bookkeeping for you. Pushes reach the app as
 unmatched `PUSH_BINARY_RESPONSE` frames, and their push tag is the only way to
 tell which node sent one.
 
-The radio tags its own requests (binary, status, anon) with its clock time, and
-those replies arrive with the same opcode. To keep the two apart, the library
+The radio tags its own requests with its clock time, and binary and anon
+replies arrive with the same opcode as pushes. To keep the two apart, the library
 picks push tags on the far side of the 32-bit space from the radio's clock
 (read from the tags of its recent requests, else the host clock), and
 `subscribeTelemetry` rejects a custom `pushTag` within 2^29 seconds (about 17

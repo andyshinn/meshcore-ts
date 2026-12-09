@@ -961,6 +961,10 @@ export async function subscribeTelemetry(
   opts: SubscribeTelemetryOptions,
 ): Promise<SubscribeTelemetryResult> {
   const pushTag = opts.pushTag ?? telemetrySubscriptions.newPushTag(ctx);
+  // The companion compares every reply's tag with pending_telemetry before
+  // anything else, and that is 0 when idle: a 0-tagged push would surface as
+  // PUSH_TELEMETRY_RESPONSE (companion MyMesh.cpp:726-736), not as a push.
+  if (pushTag === 0) throw new RangeError('push tag 0 is reserved: the radio would report its pushes as telemetry replies');
   if (!telemetrySubscriptions.pushTagClearOfClock(ctx, pushTag)) {
     throw new RangeError(
       `push tag ${pushTag} is within 2^29 of the radio's clock (${telemetrySubscriptions.radioClockEstimate(ctx)}): ` +
