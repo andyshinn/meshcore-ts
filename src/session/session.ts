@@ -9,7 +9,7 @@ import * as channels from '../features/channels';
 import * as companionCli from '../features/companionCli';
 import * as contactInterop from '../features/contactInterop';
 import {
-  closeContactsBulk,
+  abandonContactsIter,
   contactByKeyHeadSeq,
   contactRecordFlags,
   contactsFeature,
@@ -934,8 +934,10 @@ export class MeshCoreSession {
     this.resolveWaiter('contactsStartWaiter');
     this.resolveWaiter('contactsDoneWaiter');
     // A sync abandoned mid-iteration must not leave snapshot emits latched:
-    // flush the partial list, which is what the session actually holds.
-    closeContactsBulk(this.ctx);
+    // flush the partial list, which is what the session actually holds. The
+    // walk itself is gone too (firmware resets it on CMD_APP_START), so a
+    // stray END_OF_CONTACTS after reconnect must not prune against it.
+    abandonContactsIter(this.ctx);
   }
 
   /** Snapshot of channel keys currently present on the radio. Empty when the

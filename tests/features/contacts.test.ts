@@ -728,6 +728,108 @@ describe('contacts bulk sync: the window always closes', () => {
   });
 });
 
+function endOfContacts(lastmod = 0): Buffer {
+  const eoc = Buffer.alloc(5);
+  eoc[0] = 0x04; // RESP_END_OF_CONTACTS
+  eoc.writeUInt32LE(lastmod, 1);
+  return eoc;
+}
+
+describe('contacts sync: an orphan RESP_END_OF_CONTACTS is ignored (#7)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  function track(session: ReturnType<typeof makeSession>['session']) {
+    const t = { removed: [] as string[], synced: [] as Models.ContactsSyncedSummary[], contacts: 0 };
+    session.events.on('contactRemoved', (k) => t.removed.push(k));
+    session.events.on('contactsSynced', (s) => t.synced.push(s));
+    session.events.on('contacts', () => {
+      t.contacts += 1;
+    });
+    return t;
+  }
+
+  it('START → CONTACT → END → END: the duplicate END does not wipe the store', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+    driveSync(transport, 1, 100);
+    expect(session.state.getContacts()).toHaveLength(1);
+    const onRadioBefore = session.state.discovered.list().map((d) => d.onRadio);
+
+    deliver(transport, endOfContacts(999));
+
+    expect(session.state.getContacts()).toHaveLength(1);
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 100 }]); // only the real one
+    expect(t.contacts).toBe(1); // no extra snapshot
+    expect(session.state.discovered.list().map((d) => d.onRadio)).toEqual(onRadioBefore);
+  });
+
+  it('an END with no preceding START is ignored', () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    deliver(transport, endOfContacts(5));
+
+    expect(session.state.getContacts()).toHaveLength(1);
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+  });
+
+  it('a late END after the idle watchdog force-closed the window is still honoured', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const stale = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${stale}`, publicKeyHex: stale, name: 'Stale', kind: 'chat' });
+    const t = track(session);
+
+    const start = Buffer.alloc(5);
+    start[0] = 0x02;
+    start.writeUInt32LE(1, 1);
+    deliver(transport, start);
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    await vi.advanceTimersByTimeAsync(11_000); // watchdog flushes the window
+    expect(t.synced).toEqual([]);
+
+    deliver(transport, endOfContacts(7));
+
+    expect(t.synced).toEqual([{ count: 1, mostRecentLastmod: 7 }]);
+    expect(t.removed).toEqual([`c:${stale}`]); // reconciled against the real walk
+    expect(session.state.getContacts().map((c) => c.name)).toEqual(['Alice']);
+  });
+
+  it('an END arriving after a transport drop does not prune against the abandoned walk', () => {
+    const { session, transport } = makeSession();
+    const kept = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${kept}`, publicKeyHex: kept, name: 'Kept', kind: 'chat' });
+    const t = track(session);
+
+    transport.setState('connected');
+    const start = Buffer.alloc(5);
+    start[0] = 0x02;
+    start.writeUInt32LE(2, 1);
+    deliver(transport, start);
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    transport.setState('error'); // disconnect abandons the walk
+
+    deliver(transport, endOfContacts(3));
+
+    expect(t.removed).toEqual([]);
+    expect(t.synced).toEqual([]);
+    expect(session.state.getContact(`c:${kept}`)).not.toBeNull();
+  });
+
+  it('a fresh START after an orphan END still completes normally', () => {
+    const { session, transport } = makeSession();
+    const t = track(session);
+    deliver(transport, endOfContacts(1)); // orphan, ignored
+    driveSync(transport, 2, 50);
+    expect(t.synced).toEqual([{ count: 2, mostRecentLastmod: 50 }]);
+    expect(session.state.getContacts()).toHaveLength(2);
+  });
+});
+
 describe('shouldAutoAdd', () => {
   // `manualAddContacts` bit 0 is the only master switch: it is the firmware's
   // own `_prefs.manual_add_contacts`, mirrored from RESP_SELF_INFO byte 47.
