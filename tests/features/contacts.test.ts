@@ -1423,6 +1423,23 @@ describe('contacts sync: one walk at a time (#107, #108)', () => {
     expect(gets(writes)).toBe(2);
   });
 
+  it('a failed GET_CONTACTS write rejects getContacts and leaves no timer running', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const send = transport.send.bind(transport);
+    transport.send = async () => {
+      throw new Error('write failed');
+    };
+
+    await expect(session.getContacts()).rejects.toThrow('write failed');
+    expect(vi.getTimerCount()).toBe(0);
+    // The gate is free: the next walk goes out.
+    transport.send = send;
+    void session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentGets(transport)).toBe(1);
+  });
+
   it('a walk gone silent after START is given up, so the next one is not stuck behind it', async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();
