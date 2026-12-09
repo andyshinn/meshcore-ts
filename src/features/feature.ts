@@ -73,11 +73,18 @@ export interface FeatureContext {
    *  frame the predicate accepts is this request's reply; others go on to
    *  their feature handler as usual. `onReply` runs synchronously in the turn
    *  the reply is handled, before the promise settles — for bookkeeping that
-   *  must happen in wire order. Rejects ProtocolTimeoutError on timeout. */
+   *  must happen in wire order. `onWriteSettled` runs once the transport write
+   *  completes or fails, which may be after the request has settled (a timeout
+   *  does not wait for the write). Rejects ProtocolTimeoutError on timeout. */
   requestOrError(
     frame: Buffer,
     expect: number,
-    opts?: { timeoutMs?: number; match?: (frame: Buffer) => boolean; onReply?: (frame: Buffer) => void },
+    opts?: {
+      timeoutMs?: number;
+      match?: (frame: Buffer) => boolean;
+      onReply?: (frame: Buffer) => void;
+      onWriteSettled?: () => void;
+    },
   ): Promise<Buffer>;
   /** Event bus the feature broadcasts on (was the module-level `emit`). */
   readonly events: MeshCoreEvents;

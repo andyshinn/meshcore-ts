@@ -435,6 +435,90 @@ describe('session.runCli', () => {
       await p;
     });
 
+    it('refuses a command without sending once a real wrap leaves every tag held back', async () => {
+      const { session, transport } = connected();
+      // The radio stalls: the counter runs through all 3844 tags for real and
+      // every command times out, so every tag is held back.
+      const start = performance.now();
+      const stalled = Array.from({ length: 62 * 62 }, () => session.runCli('ver', { timeoutMs: 1 }));
+      const outcomes = await Promise.allSettled(stalled);
+      const end = performance.now();
+      expect(outcomes.every((o) => o.status === 'rejected' && o.reason instanceof Errors.ProtocolTimeoutError)).toBe(true);
+      expect(new Set(cliTexts(transport)).size).toBe(62 * 62);
+
+      await expect(session.runCli('board')).rejects.toThrow(/all 3844 reply tags/);
+      expect(cliFrames(transport)).toHaveLength(62 * 62);
+
+      // The radio recovers: its late reply to the first command finds no
+      // waiter. Once the hold-back ends the counter, back at its start,
+      // reuses that tag, and the new command takes only its own reply.
+      deliver(transport, replyTo(transport, 0, '> Node'));
+      // Every hold-back began after `start`, so just short of 5 minutes from
+      // it all still hold.
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(start + Features.LOCAL_CLI_TAG_QUARANTINE_MS - 1);
+      await expect(session.runCli('board')).rejects.toThrow(/all 3844 reply tags/);
+      expect(cliFrames(transport)).toHaveLength(62 * 62);
+      clock.mockReturnValue(end + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
+      const p = session.runCli('board');
+      await flush();
+      const sent = cliFrames(transport);
+      expect(sent).toHaveLength(62 * 62 + 1);
+      expect(sent[62 * 62].subarray(1, 4)).toEqual(sent[0].subarray(1, 4));
+      deliver(transport, replyTo(transport, 62 * 62, 'Heltec V3'));
+      await expect(p).resolves.toBe('Heltec V3');
+    });
+
+    // Regression: the hold-back started when the reply wait timed out, even
+    // with the write still pending in the transport. A write stalled past the
+    // hold-back reaches the radio after its tag was reused, and its reply
+    // answered the newer command.
+    it('holds back a timed-out tag while its write is pending, and for 5 minutes after it completes', async () => {
+      const { session, transport } = connected();
+      const send = transport.send.bind(transport);
+      let finishWrite = () => {};
+      transport.send = (bytes: Uint8Array) => {
+        const sent = send(bytes);
+        if (cliFrames(transport).length !== 1) return sent;
+        return new Promise<void>((resolve) => {
+          finishWrite = () => void sent.then(resolve);
+        });
+      };
+      const stuck = session.runCli('ver', { timeoutMs: 10 });
+      await expect(stuck).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+      expect(cliTexts(transport)).toEqual(['00|ver']);
+
+      // Past the hold-back, but the write has not finished.
+      const start = performance.now();
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(start + Features.LOCAL_CLI_TAG_QUARANTINE_MS + 1);
+      cliRt(session).nextTag = 0;
+      const p = session.runCli('board');
+      await flush();
+      expect(cliTexts(transport)[1]).toBe('01|board');
+      deliver(transport, cliReply('00|v1.19.0'));
+      expect(await settled(p)).toBe(false);
+      deliver(transport, cliReply('01|Heltec V3'));
+      await expect(p).resolves.toBe('Heltec V3');
+
+      // The write completes: the hold-back runs from now.
+      finishWrite();
+      await flush();
+      clock.mockReturnValue(start + 2 * Features.LOCAL_CLI_TAG_QUARANTINE_MS);
+      cliRt(session).nextTag = 0;
+      const q = session.runCli('get name');
+      await flush();
+      expect(cliTexts(transport)[2]).toBe('01|get name');
+      deliver(transport, cliReply('01|> Node'));
+      await q;
+
+      clock.mockReturnValue(start + 2 * Features.LOCAL_CLI_TAG_QUARANTINE_MS + 2);
+      cliRt(session).nextTag = 0;
+      const r = session.runCli('ver');
+      await flush();
+      expect(cliTexts(transport)[3]).toBe('00|ver');
+      deliver(transport, cliReply('00|v1.19.0'));
+      await expect(r).resolves.toBe('v1.19.0');
+    });
+
     it('frees an answered tag at once', async () => {
       const { session, transport } = connected();
       const p = session.runCli('ver');

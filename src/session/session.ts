@@ -532,7 +532,12 @@ export class MeshCoreSession {
   private async requestOrError(
     frame: Buffer,
     expect: number,
-    opts: { timeoutMs?: number; match?: (frame: Buffer) => boolean; onReply?: (frame: Buffer) => void } = {},
+    opts: {
+      timeoutMs?: number;
+      match?: (frame: Buffer) => boolean;
+      onReply?: (frame: Buffer) => void;
+      onWriteSettled?: () => void;
+    } = {},
   ): Promise<Buffer> {
     if (expect === RESP.OK || expect === RESP.ERR) {
       throw new Error('requestOrError cannot expect RESP_OK/RESP_ERR — omit `expect` and use request()');
@@ -543,6 +548,7 @@ export class MeshCoreSession {
       opts.timeoutMs ?? REQUEST_TIMEOUT_MS,
       opts.match,
       opts.onReply,
+      opts.onWriteSettled,
     );
     if ('frame' in reply) return reply.frame;
     throw new ProtocolError(reply.ack.errorCode);
@@ -555,13 +561,16 @@ export class MeshCoreSession {
    *  answered RESP_OK, so the ack waiter is `errOnly`: a RESP_OK passes it by
    *  for the next ack waiter. The two waiters share one write-order stamp, a
    *  timer and a settle guard; whichever fires first removes the other.
-   *  Rejects ProtocolTimeoutError on timeout, or the write error. */
+   *  Rejects ProtocolTimeoutError on timeout, or the write error.
+   *  `onWriteSettled` runs when the write completes or fails, even after the
+   *  promise has settled. */
   private requestTypedOrAck(
     frame: Buffer,
     expect: number,
     timeoutMs: number,
     match?: (frame: Buffer) => boolean,
     onReply?: (frame: Buffer) => void,
+    onWriteSettled?: () => void,
   ): Promise<TypedOrAck> {
     return new Promise<TypedOrAck>((resolve, reject) => {
       let settled = false;
@@ -631,16 +640,24 @@ export class MeshCoreSession {
       const queue = this.pendingTyped.get(expect) ?? [];
       queue.push(typedEntry);
       this.pendingTyped.set(expect, queue);
-      this.writeFrame(frame).catch((err) => {
-        // A write that fails after the timeout never reached the radio, so no
-        // answer is coming for its tombstone.
-        this.popPendingAck(ackEntry);
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        removeTyped();
-        reject(err as Error);
-      });
+      this.writeFrame(frame)
+        .catch((err) => {
+          // A write that fails after the timeout never reached the radio, so no
+          // answer is coming for its tombstone.
+          this.popPendingAck(ackEntry);
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          removeTyped();
+          reject(err as Error);
+        })
+        .finally(() => {
+          try {
+            onWriteSettled?.();
+          } catch (err) {
+            this.log.warn(`onWriteSettled threw: ${(err as Error).message}`);
+          }
+        });
     });
   }
 

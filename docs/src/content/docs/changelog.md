@@ -169,6 +169,11 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   end it early. The reply carries only the tag, so
   a stale reply from an earlier session can still match by chance (about 1 in
   3844).
+- **A `runCli` tag stays held while its write is still pending.** The reply
+  wait times out without waiting for the transport, and the 5-minute hold-back
+  started then. A write stalled past it (a blocked BLE or serial write)
+  reached the radio after its tag was reused, and the late reply answered the
+  newer command. The hold-back now starts once the write completes or fails.
 - **Telemetry thresholds are truncated, not rounded.** `subscribeTelemetry`
   and `encodeTelemetryMinDeltas` rounded each `delta` to the type's
   resolution, so a switch `delta` of 0.6 went out as 1 and the node's strict
