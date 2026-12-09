@@ -250,8 +250,16 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
     throw err;
   }
   // The command was answered (its reply, or RESP_ERR): no late reply can
-  // follow, so its tag is free at once. Otherwise it is quarantined.
+  // follow, so its tag is free at once. Otherwise it is quarantined, but only
+  // once the write has finished: a timeout does not wait for the transport, and
+  // a write still pending may reach the radio long after, so the hold-back
+  // must run from then.
   let answered = false;
+  let done = false;
+  let written = false;
+  const release = () => {
+    if (done && written) releaseTag(rt, key, answered);
+  };
   const matchesTag = (f: Buffer) => f.length >= 4 && f[1] === tag[0] && f[2] === tag[1] && f[3] === PIPE;
 
   return new Promise<string>((resolve, reject) => {
@@ -263,6 +271,10 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
       .requestOrError(frame, RESP.CLI_REPLY, {
         timeoutMs: opts.timeoutMs ?? LOCAL_CLI_TIMEOUT_MS,
         match: matchesTag,
+        onWriteSettled: () => {
+          written = true;
+          release();
+        },
       })
       .then(
         (f) => {
@@ -282,7 +294,8 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
       )
       .then(resolve, reject)
       .finally(() => {
-        releaseTag(rt, key, answered);
+        done = true;
+        release();
         signal?.removeEventListener('abort', onAbort);
       });
   });
