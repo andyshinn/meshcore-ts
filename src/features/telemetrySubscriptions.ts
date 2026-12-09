@@ -117,6 +117,14 @@ async function sendTelemetryReq(
   }
 }
 
+/** Whether `err`, from a telemetry request, is the radio's RESP_ERR: the
+ *  request never went on the air. A ProtocolError otherwise only comes from
+ *  the reply wait, and an abort rejects with the caller's reason, which may
+ *  be anything. */
+function radioRefusedSend(err: unknown, signal: AbortSignal | undefined): boolean {
+  return err instanceof ProtocolError && !signal?.aborted;
+}
+
 /** Send one SUBSCRIBE for `contactKey` with `pushTag`; resolve the grant and
  *  when the request was written. The node starts its lease when it applies
  *  the request, which is after that, so a lease counted from `sentAt` never
@@ -130,8 +138,27 @@ async function requestSubscription(
   opts: { replyTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<{ grantedSecs: number; scopeName: string; sentAt: number }> {
   const reqData = buildSubscribeReqData({ pushTag, timeoutSecs, minDeltas });
+  const rt = ctx.rt.telemetrySubs;
+  const generation = rt.generation;
+  const leaseMs = timeoutSecs * 1000; // a node grants at most this (MyMesh.cpp:478)
+  // Until this operation commits, the node may hold a lease from this
+  // request that no entry records (see whileSubscribing, which clears it).
+  rt.inFlightLeaseMs.set(contactKey, leaseMs);
   const sentAt = Date.now();
-  const body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
+  let body: Buffer;
+  try {
+    body = await sendTelemetryReq(ctx, contactKey, 'subscribe', reqData, opts);
+  } catch (err) {
+    // Unless the radio refused to send it, the request may reach the node,
+    // now or later: it may push for up to the time asked from about now (a
+    // request still crossing the mesh is covered by the reset's
+    // TELEMETRY_TAG_GUARD_MS on top).
+    if (!radioRefusedSend(err, opts.signal) && rt.generation === generation) {
+      const prior = rt.unansweredLeaseEnd.get(contactKey) ?? 0;
+      rt.unansweredLeaseEnd.set(contactKey, Math.max(prior, Date.now() + leaseMs));
+    }
+    throw err;
+  }
   const resp = parseSubscribeResponse(body);
   if (!resp || resp.grantedSecs === 0) throw new TelemetrySubscribeRefusedError(contactKey);
   return { ...resp, sentAt };
@@ -152,6 +179,8 @@ async function whileSubscribing<T>(ctx: FeatureContext, contactKey: string, op: 
     // Not ours after a reset (the connection it belonged to is gone).
     if (rt.subscribing.get(contactKey) === token) {
       rt.subscribing.delete(contactKey);
+      // Answered and committed, refused, or recorded as unanswered by now.
+      rt.inFlightLeaseMs.delete(contactKey);
       const entry = rt.byContact.get(contactKey);
       if (entry && Date.now() >= entry.sub.expiresAt) endSubscription(ctx, entry, 'expired');
     }
@@ -294,8 +323,10 @@ async function subscribeNow(
     // The node holds no subscription under a tag minted just now when it
     // refused it, or the radio refused to send (RESP_ERR), so don't keep
     // routing it. (A timeout keeps the route: the node may have accepted
-    // and only the reply was lost.)
-    const definitive = err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError;
+    // and only the reply was lost. So does an abort, whatever its reason:
+    // the caller's reason may be either of these error types.)
+    const definitive =
+      !opts.signal?.aborted && (err instanceof TelemetrySubscribeRefusedError || err instanceof ProtocolError);
     if (definitive && existingTag === undefined && rt.generation === generation) {
       dropRouting(ctx, contactKey);
     }
@@ -435,6 +466,8 @@ export function unsubscribeTelemetry(
     }
     await sendTelemetryReq(ctx, contactKey, 'unsubscribe', buildUnsubscribeReqData(), opts);
     assertGeneration(ctx, generation);
+    // The node has dropped whatever lease it held for us.
+    rt.unansweredLeaseEnd.delete(contactKey);
     const current = rt.byContact.get(contactKey);
     if (current) endSubscription(ctx, current, 'unsubscribed', { dropRouting: true });
     else dropRouting(ctx, contactKey);

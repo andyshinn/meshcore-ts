@@ -642,6 +642,126 @@ describe('push tags in other replies', () => {
     expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
   });
 
+  // A SUBSCRIBE whose grant never reached us may still have been applied: the
+  // node then pushes for up to the time asked for (capped at
+  // TELEM_SUBSCRIBE_MAX_SECS), so a reset must guard the tag that long.
+  it('after a disconnect, a subscribe whose grant was lost keeps its tag guarded for the lease it asked for', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch((e: unknown) => e);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(await p).toBeInstanceOf(Error);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await vi.advanceTimersByTimeAsync(3_000_000);
+    const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
+  });
+
+  it('a subscribe still awaiting its grant when the link drops keeps its tag guarded for the lease it asked for', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch((e: unknown) => e);
+    sentOnly(ctx);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await vi.advanceTimersByTimeAsync(3_000_000);
+    expect(await p).toBeInstanceOf(Error);
+    const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
+  });
+
+  it('after a disconnect, a renewal whose grant was lost keeps the tag guarded past the old lease', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 600, autoRenew: true });
+    answer(ctx, grant(600));
+    const sub = await p;
+    // Renewal goes out at 480 s; the node applies it (lease to ~1080 s) but
+    // its reply is lost.
+    await vi.advanceTimersByTimeAsync(480_000);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    // Past the old lease plus the guard (600 + 300 s), inside the new one.
+    await vi.advanceTimersByTimeAsync(1_000_000 - 500_000);
+    const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(sub.pushTagHex), ctx);
+    expect(await login).toBeInstanceOf(TelemetryPushAsLoginError);
+  });
+
+  it('a disconnect while a grant is between its reply and its commit still guards the tag', async () => {
+    vi.useFakeTimers();
+    // Reset after each number of microtask turns, so one of them lands after
+    // the reply resolves but before the subscription is recorded.
+    for (let turns = 0; turns < 12; turns++) {
+      const { ctx } = setup();
+      const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch((e: unknown) => e);
+      answer(ctx, grant(3600));
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+      const tagHex =
+        [...ctx.rt.telemetrySubs.contactByTag.keys()][0] ?? pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
+      resetTelemetrySubscriptions(ctx, 'link lost');
+      await p;
+      const guard = ctx.rt.telemetrySubs.guardTags.get(tagHex);
+      expect(guard?.until, `reset after ${turns} turns`).toBeGreaterThanOrEqual(Date.now() + 3_600_000);
+    }
+  });
+
+  it('a lost grant is bounded from when the wait gave up, not from the write', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const t0 = Date.now();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600, replyTimeoutMs: 1000 }).catch(
+      (e: unknown) => e,
+    );
+    // The radio is slow to confirm the send; the reply wait only starts then.
+    await vi.advanceTimersByTimeAsync(4_000);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await p).toBeInstanceOf(Error);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(
+      t0 + 5_000 + 3_600_000 + TELEMETRY_TAG_GUARD_MS,
+    );
+  });
+
+  it.each([
+    ['ProtocolError', () => new ProtocolError(ERR_CODE.BAD_STATE, 'caller gave up')],
+    ['TelemetrySubscribeRefusedError', () => new TelemetrySubscribeRefusedError(KEY)],
+  ])('an abort after the request went out keeps the route and lease bound, even with a %s reason', async (_name, reason) => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const ac = new AbortController();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600, signal: ac.signal }).catch(
+      (e: unknown) => e,
+    );
+    sentOnly(ctx);
+    const [tagHex] = [...ctx.rt.telemetrySubs.contactByTag.keys()];
+    ac.abort(reason());
+    expect(await p).toBe(ac.signal.reason);
+    expect(ctx.rt.telemetrySubs.contactByTag.get(tagHex)).toBe(KEY);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(ctx.rt.telemetrySubs.guardTags.get(tagHex)?.until).toBeGreaterThanOrEqual(Date.now() + 3_600_000);
+  });
+
+  it('a grant shorter than asked for bounds the guard after a disconnect by the grant', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 });
+    answer(ctx, grant(600));
+    const sub = await p;
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await vi.advanceTimersByTimeAsync(600_000 + TELEMETRY_TAG_GUARD_MS);
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(sub.pushTagHex), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
   /** PUSH_LOGIN_SUCCESS as the companion builds it from a node reply whose
    *  byte after the tag is 0 (RESP_SERVER_LOGIN_OK): `body` is the reply
    *  after its 4-byte request tag. */
