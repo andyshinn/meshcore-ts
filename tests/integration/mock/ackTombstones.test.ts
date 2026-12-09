@@ -250,14 +250,17 @@ describe('disconnect with a tombstone outstanding', () => {
 });
 
 describe('a handshake whose first replies are lost', () => {
-  // The first four replies are dropped, which in the handshake's fixed order
-  // are DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START (asserted
-  // against the frame log; `replyTo('GET_CONTACTS', { drop })` would also drop
-  // the streamed CONTACT/END_OF_CONTACTS). The lost START costs its
-  // 3 s wait; the CONTACT and END_OF_CONTACTS that follow still finish the
-  // contact sync well inside the 10 s watchdog. With no START the walk cannot
-  // be shown complete, so it reports no `contactsSynced` and prunes nothing.
-  test('DEVICE_INFO, SELF_INFO, AUTOADD_CONFIG and CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
+  // Every reply up to and including CONTACTS_START is dropped: DEVICE_INFO,
+  // SELF_INFO and whatever else the handshake asks for before GET_CONTACTS.
+  // The cut-off is found from the frame log rather than a fixed count, so a
+  // command added to the handshake doesn't silently move the drop off
+  // CONTACTS_START. (`replyTo('GET_CONTACTS', { drop })` would also drop the
+  // streamed CONTACT/END_OF_CONTACTS; meshcore-mock-radio#75 asks for a
+  // drop-by-reply-type fault.) The lost START costs its 3 s wait; the CONTACT
+  // and END_OF_CONTACTS that follow still finish the contact sync well inside
+  // the 10 s watchdog. With no START the walk cannot be shown complete, so it
+  // reports no `contactsSynced` and prunes nothing.
+  test('every reply through CONTACTS_START lost: END_OF_CONTACTS still ends the contact sync', async ({
     world,
     radio,
     transport,
@@ -266,12 +269,25 @@ describe('a handshake whose first replies are lost', () => {
     world.link(radio, alice, { snr: 8, rssi: -80 });
     radio.knows(alice);
 
-    transport.faults.dropNext = 4;
+    // `dropNext` is taken when the radio writes a frame, before the frame log
+    // records it, so CONTACTS_START is already dropped when it is logged.
+    transport.faults.dropNext = Number.MAX_SAFE_INTEGER;
+    const stopAtStart = (entry: { dir: string; type: string }) => {
+      if (entry.dir !== 'out' || entry.type !== 'CONTACTS_START') return;
+      transport.faults.dropNext = 0;
+      radio.frameLog.off('frame', stopAtStart);
+    };
+    radio.frameLog.on('frame', stopAtStart);
     const startedAt = Date.now();
     const { session, events } = await connect({ radio, transport }, { until: 'done' });
     expect(Date.now() - startedAt).toBeLessThan(10_000);
-    const dropped = radio.frames.filter((f) => f.dir === 'out' && f.dropped?.length).map((f) => f.type);
-    expect(dropped).toEqual(['DEVICE_INFO', 'SELF_INFO', 'AUTOADD_CONFIG', 'CONTACTS_START']);
+    const out = radio.frames.filter((f) => f.dir === 'out').map((f) => ({ type: f.type, dropped: !!f.dropped?.length }));
+    const startAt = out.findIndex((f) => f.type === 'CONTACTS_START');
+    expect(startAt).toBeGreaterThan(-1);
+    // Exactly the replies through CONTACTS_START were lost, and they include
+    // the two this test checks below.
+    expect(out.map((f) => f.dropped)).toEqual(out.map((_, i) => i <= startAt));
+    expect(out.slice(0, startAt).map((f) => f.type)).toEqual(expect.arrayContaining(['DEVICE_INFO', 'SELF_INFO']));
 
     expect(session.getSyncProgress()).toMatchObject({ phase: 'done', contacts: { done: 1, total: 1 } });
     expect(events.of('contactsSynced')).toEqual([]);
