@@ -5,6 +5,7 @@ import { deliver, makeSession } from '../../support/harness';
 describe('RESP_CUSTOM_VARS handled via the feature registry', () => {
   it('folds gps + gps_interval into GpsConfig and emits gpsConfig', async () => {
     const { session, transport } = makeSession();
+    transport.setState('connected');
     const seen: { enabled?: boolean; intervalSec?: number }[] = [];
     const onGps = (c: { enabled?: boolean; intervalSec?: number }) => seen.push(c);
     session.events.on('gpsConfig', onGps);

@@ -253,6 +253,11 @@ export class MeshCoreSession {
   /** Resolved when RESP_CONTACTS_START arrives during the handshake, so the
    *  channel-enumeration loop can wait for the contact total and avoid the
    *  progress bar jumping backwards when total grows mid-sync. */
+  /** The handshake's GET_CUSTOM_VARS probe, until RESP_CONTACTS_START shows
+   *  its reply was lost or the link goes: `abort` gives up its reply slots
+   *  (tombstone included), `settled` resolves once it has its answer or gave
+   *  up. */
+  private gpsProbe: { abort: (reason: Error) => void; settled: Promise<void> } | null = null;
   private contactsStartWaiter: {
     resolve: () => void;
     timer: ReturnType<typeof setTimeout>;
@@ -470,12 +475,13 @@ export class MeshCoreSession {
     return this.started && this.transport.getState() === 'connected';
   }
 
-  /** A check that stays true while this session is started and no teardown
-   *  has run since connection `gen` (default: the current one). For state a
-   *  reply applies across event callbacks, any of which may tear the link
-   *  down, and for a reply that arrives after stop(). */
+  /** A check that stays true while this session is started on a connected
+   *  transport and no teardown has run since connection `gen` (default: the
+   *  current one). For state a reply applies across event callbacks, any of
+   *  which may tear the link down, and for a reply that arrives after stop()
+   *  or a disconnect. */
   private liveGuard(gen = this.connectionGen): () => boolean {
-    return () => gen === this.connectionGen && this.started;
+    return () => gen === this.connectionGen && this.isCommandable();
   }
 
   private async writeFrame(frame: Buffer): Promise<void> {
@@ -933,6 +939,8 @@ export class MeshCoreSession {
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
     setGpsCapability(this.ctx, undefined);
+    // The teardown below settles the probe; nothing is left to free.
+    this.gpsProbe = null;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -1299,7 +1307,7 @@ export class MeshCoreSession {
       const probeWrite = new Promise<void>((resolve) => {
         probeWritten = resolve;
       });
-      this.requestTypedOrAck(
+      const probeSettled = this.requestTypedOrAck(
         encodeGetCustomVar(),
         RESP.CUSTOM_VARS,
         REQUEST_TIMEOUT_MS,
@@ -1317,6 +1325,8 @@ export class MeshCoreSession {
           if (!probe.signal.aborted) this.log.debug(`handshake GET_CUSTOM_VARS: ${(err as Error).message}`);
         },
       );
+      // Kept after it settles: a probe that timed out still holds a tombstone.
+      this.gpsProbe = { abort: (reason: Error) => probe.abort(reason), settled: probeSettled };
       await probeWrite;
       await sleep(WRITE_GAP_MS);
       live();
@@ -1330,10 +1340,9 @@ export class MeshCoreSession {
       await this.ctx.writeExpectingReply(encodeGetContacts(), RESP.CONTACTS_START, (ack) => {
         this.log.warn(`handshake GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
-      // The radio answers in order: once GET_CONTACTS is answered, a probe
-      // still waiting lost its reply. Free its slot (and any tombstone) so it
-      // can't take the RESP_ERR meant for a later command.
-      if (await contactsStart) probe.abort(new Error('GET_CUSTOM_VARS reply lost'));
+      // A probe still waiting when GET_CONTACTS is answered lost its reply;
+      // contactsSync frees its slot as RESP_CONTACTS_START is dispatched.
+      await contactsStart;
       await sleep(WRITE_GAP_MS);
       live();
       // Enumerate channels. Empty slots return RESP_ERR or an all-zero key
@@ -1423,6 +1432,13 @@ export class MeshCoreSession {
    *  matches the old inline `updateSyncProgress` / `resolveWaiter` calls. */
   private contactsSync(s: ContactsSyncSignal): void {
     if (s.phase === 'start') {
+      // The radio answers in order, so a GPS probe still waiting when
+      // RESP_CONTACTS_START (to a GET_CONTACTS written after it) arrives lost
+      // its reply. Free its slot (and any tombstone) now, in this frame's
+      // turn, so it can't take the RESP_ERR meant for a later command even
+      // when that frame is dispatched from the same transport read.
+      this.gpsProbe?.abort(new Error('GET_CUSTOM_VARS reply lost'));
+      this.gpsProbe = null;
       if (s.total !== null) this.updateSyncProgress({ contacts: { done: 0, total: s.total } });
       this.resolveWaiter('contactsStartWaiter');
     } else if (s.phase === 'progress') {
@@ -2141,6 +2157,13 @@ export class MeshCoreSession {
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
+    // While the handshake's probe waits for its reply, a second read can't be
+    // told apart from it: if the probe's reply is lost, the probe would take
+    // this one's. Write after it settles.
+    if (this.gpsProbe) {
+      await this.gpsProbe.settled;
+      if (!this.isCommandable()) throw new Error('no radio attached');
+    }
     const gen = this.connectionGen;
     const frame = await this.requestOrError(encodeGetCustomVar(key), RESP.CUSTOM_VARS);
     // The link dropped between the reply and here, or a listener drops it

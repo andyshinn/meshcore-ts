@@ -52,6 +52,17 @@ const CMD_GET_CONTACTS = 0x04;
 const gpsOff = (): Buffer => Buffer.concat([Buffer.from([RESP_CUSTOM_VARS]), Buffer.from('gps:0', 'utf8')]);
 
 const CMD_GET_AUTO_ADD_CONFIG = 0x3b;
+const CMD_SET_CUSTOM_VAR = 0x29;
+const RESP_CONTACTS_START = 0x02;
+/** RESP_CONTACTS_START announcing an empty contact table. */
+const contactsStart = (): Buffer => Buffer.from([RESP_CONTACTS_START, 0, 0, 0, 0]);
+
+async function untilSent(transport: ReturnType<typeof makeSession>['transport'], code: number): Promise<void> {
+  for (let i = 0; i < 100 && !transport.sent.some((f) => f[0] === code); i++) {
+    await vi.advanceTimersByTimeAsync(10);
+  }
+  expect(transport.sent.some((f) => f[0] === code)).toBe(true);
+}
 const RESP_AUTOADD_CONFIG = 0x19;
 
 /** Connect and advance fake time until the handshake has written its
@@ -84,9 +95,58 @@ describe('the handshake GPS probe', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     deliver(transport, gpsOff()); // the probe's reply
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
     deliver(transport, gpsOn()); // the caller's
 
     await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it('a requestCustomVars() waits to write until the probe has its answer', async () => {
+    const { session, transport } = await untilProbeSent();
+    const vars = session.requestCustomVars();
+    await vi.advanceTimersByTimeAsync(0);
+    // Written now, its reply would be the probe's if the probe's were lost.
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+
+    // The probe's reply is lost; RESP_CONTACTS_START shows it.
+    await untilSent(transport, CMD_GET_CONTACTS);
+    deliver(transport, contactsStart());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
+    deliver(transport, gpsOn());
+
+    await expect(vars).resolves.toEqual({ gps: '1' });
+    expect(session.state.getDeviceCapabilities().gps).toBe(true);
+  });
+
+  it('frees a lost probe slot in the same read as RESP_CONTACTS_START', async () => {
+    const { session, transport } = await untilProbeSent();
+    await untilSent(transport, CMD_GET_CONTACTS);
+    let result: boolean | undefined;
+    void session.setCustomVar('gps', '1').then((ok) => {
+      result = ok;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.some((f) => f[0] === CMD_SET_CUSTOM_VAR)).toBe(true);
+
+    // One transport read carrying both: the handshake hasn't resumed between.
+    deliver(transport, contactsStart());
+    deliver(transport, Buffer.from([RESP_ERR, 0x06]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(result).toBe(false);
+  });
+
+  it('a probe reply delivered after a transport disconnect leaves gps undefined', async () => {
+    const { session, transport } = await untilProbeSent();
+    transport.setState('idle');
+
+    deliver(transport, gpsOn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(session.state.getDeviceCapabilities().gps).toBeUndefined();
+    expect(session.state.getGpsConfig().enabled).toBe(false);
   });
 
   it('a refusal of a requestCustomVars() written after the probe reaches that caller', async () => {
@@ -96,6 +156,7 @@ describe('the handshake GPS probe', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     deliver(transport, gpsOn()); // the probe's reply
+    await vi.advanceTimersByTimeAsync(0);
     deliver(transport, Buffer.from([RESP_ERR, 0x06])); // the caller's
 
     await expect(vars).rejects.toMatchObject({ name: 'ProtocolError' });

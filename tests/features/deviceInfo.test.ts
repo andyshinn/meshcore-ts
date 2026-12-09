@@ -102,6 +102,7 @@ describe('deviceInfoFeature', () => {
 
   it('keeps a known gps capability when DEVICE_INFO arrives again', () => {
     const { session, transport } = makeSession();
+    transport.setState('connected');
     deliver(transport, Buffer.from([0x15, ...Buffer.from('gps:1')])); // RESP_CUSTOM_VARS
     expect(session.state.getDeviceCapabilities().gps).toBe(true);
     deliver(transport, DEVICE_INFO_HEX);
