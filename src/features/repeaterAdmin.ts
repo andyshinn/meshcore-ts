@@ -69,6 +69,9 @@ interface PendingAdminSent extends SentWaiter {
   label: string;
   /** RESP_SENT arrived for this send. */
   onSent: (sent: SentAck) => void;
+  /** RESP_SENT arrived after this send's wait timed out, and its tombstone
+   *  dropped it. The request is on the air even so. */
+  onLateSent?: (sent: SentAck) => void;
   /** The send failed: ProtocolError on RESP_ERR, a plain Error on the
    *  RESP_SENT timeout or teardown. */
   fail: (err: Error) => void;
@@ -180,7 +183,17 @@ function payStaleCliReply(ctx: FeatureContext, prefix: string, entry: StaleCliRe
 export function registerAdminHooks(ctx: FeatureContext): void {
   directMessages.setAdminHooks(ctx, {
     sentHeadSeq: () => adminSentHeadSeq(ctx),
-    onSent: (sent) => takeAdminSent(ctx)?.onSent(sent),
+    onSent: (sent) => {
+      const head = ctx.rt.adminCorr.adminSentQueue[0];
+      if (head?.tombstone && !head.replyMaybeTaken) {
+        try {
+          head.onLateSent?.(sent);
+        } catch (err) {
+          ctx.log.warn(`${head.label}: onLateSent callback threw: ${(err as Error).message}`);
+        }
+      }
+      takeAdminSent(ctx)?.onSent(sent);
+    },
     sentWaiters: () => ctx.rt.adminCorr.adminSentQueue,
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
@@ -300,12 +313,13 @@ function retireAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
 function parkAdminSent(
   ctx: FeatureContext,
   label: string,
-  handlers: { onSent: (sent: SentAck) => void; fail: (err: Error) => void },
+  handlers: { onSent: (sent: SentAck) => void; onLateSent?: (sent: SentAck) => void; fail: (err: Error) => void },
 ): PendingAdminSent {
   const entry: PendingAdminSent = {
     seq: nextReplySeq(ctx),
     label,
     onSent: handlers.onSent,
+    onLateSent: handlers.onLateSent,
     fail: handlers.fail,
     timer: setTimeout(() => {
       retireAdminSent(ctx, entry);
@@ -391,8 +405,9 @@ export interface BinaryRequestOptions {
 export interface InternalBinaryRequestOptions extends BinaryRequestOptions {
   /** Fires with the request tag (wire byte order hex) in the RESP_SENT
    *  turn, before the node's reply can arrive. Unlike `onSent` it also fires
-   *  when the wait was aborted before RESP_SENT: the request is on the air
-   *  all the same, and the node's reply will carry this tag. */
+   *  when the wait was aborted before RESP_SENT, or when RESP_SENT came after
+   *  the wait for it timed out: the request is on the air all the same, and
+   *  the node's reply will carry this tag. */
   onTag?: (tagHex: string) => void;
 }
 
@@ -473,6 +488,10 @@ function sendTaggedReq(
           ctx.log.warn(`${label}: onSent callback threw: ${(err as Error).message}`);
         }
       },
+      // RESP_SENT came after its own timeout: the request is on the air, so
+      // the caller still learns its tag. The slot is not claimed: the
+      // tombstone drops this RESP_SENT as it always has.
+      onLateSent: (sent) => opts.onTag?.(sent.expectedAckHex),
       fail: (err) => settle(() => reject(err)),
     });
     signal?.addEventListener('abort', onAbort, { once: true });

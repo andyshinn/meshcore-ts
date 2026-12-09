@@ -18,7 +18,7 @@ import {
   unsubscribeTelemetry,
 } from '../../src/features/telemetrySubscriptions';
 import { ProtocolError, TelemetryPushAsLoginError, TelemetrySubscribeRefusedError } from '../../src/model/errors';
-import { ADMIN_REPLY_TIMEOUT_MS } from '../../src/model/timeouts';
+import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
@@ -741,6 +741,22 @@ describe('push tags in other replies', () => {
     expect(await login).toMatchObject({ name: 'TelemetryPushAsLoginError', tagHex: reqTag, kind: 'subscribe' });
     expect(admin.getSession(KEY)).toBeNull();
     resetTelemetrySubscriptions(ctx);
+  });
+
+  it('an UNSUBSCRIBE whose RESP_SENT came after its timeout still cannot log in with its reply', async () => {
+    vi.useFakeTimers();
+    const { ctx, admin } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await u).toBeInstanceOf(Error);
+    const login = repeaterLogin(ctx, KEY, '').catch((e: unknown) => e);
+    // The late RESP_SENT for the unsubscribe (dropped by its tombstone), then
+    // the login's own; then the node's unsubscribe reply lands on the login.
+    const reqTag = sentOnly(ctx);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromReply(reqTag, Buffer.alloc(10)), ctx);
+    expect(await login).toMatchObject({ name: 'TelemetryPushAsLoginError', tagHex: reqTag, kind: 'unsubscribe' });
+    expect(admin.getSession(KEY)).toBeNull();
   });
 
   it('a login reply whose server clock is not our push tag still logs in', async () => {
