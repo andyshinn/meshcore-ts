@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  abandonContactsIter,
   contactsFeature,
   decodeAdvert,
   decodeContact,
@@ -1266,26 +1267,193 @@ describe('shouldAutoAdd', () => {
   });
 });
 
-describe('contacts sync: GET_CONTACTS requests owed a START', () => {
-  it('finishing one walk keeps a later request’s lost START covered', async () => {
-    const { ctx, events } = makeFeatureCtx();
+describe('contacts sync: one walk at a time (#107, #108)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const GET_CONTACTS = 0x04;
+  const gets = (writes: Buffer[]) => writes.filter((f) => f[0] === GET_CONTACTS).length;
+  const sentGets = (transport: Transports.Loopback) =>
+    transport.sent.filter((f) => Buffer.from(f)[0] === GET_CONTACTS).length;
+
+  // PUSH_NEW_ADVERT (0x8a) for a node the radio refused: with auto-add on (the
+  // default mirror), the session schedules a background re-sync walk.
+  function refusedAdvert(pubkeyHex: string): Buffer {
+    const frame = contactFrame(pubkeyHex, 'Rita');
+    frame[0] = 0x8a;
+    return frame;
+  }
+
+  function radioErr(code: number): Buffer {
+    return Buffer.from([0x01, code]); // RESP_ERR
+  }
+
+  it('queues a request behind the walk in flight, and coalesces those that wait', async () => {
+    const { ctx, writes } = makeFeatureCtx();
     const phases: string[] = [];
     ctx.contactsSync = (sig) => phases.push(sig.phase);
-    const synced: unknown[] = [];
-    events.on('contactsSynced', (summary) => synced.push(summary));
 
-    await requestContacts(ctx); // walk 1 (e.g. a background resync)
-    await requestContacts(ctx); // walk 2, written before walk 1's START arrived
+    const first = await requestContacts(ctx);
+    const second = requestContacts(ctx);
+    const third = requestContacts(ctx);
+    await Promise.resolve();
+    expect(gets(writes)).toBe(1); // nothing else goes while walk 1 runs
+
+    let firstDone = false;
+    void first.done.then(() => {
+      firstDone = true;
+    });
     contactsFeature.handle(0x02, contactsStart(0), ctx);
-    contactsFeature.handle(0x04, endOfContacts(0), ctx); // walk 1 ends
-    // Walk 2's START is lost; its END must still end it.
     contactsFeature.handle(0x04, endOfContacts(0), ctx);
+    await Promise.resolve();
+    expect(firstDone).toBe(true);
 
-    expect(phases).toEqual(['start', 'done', 'done']);
-    expect(synced).toHaveLength(1);
-
-    // Both owed STARTs are settled: a further END is an orphan.
+    // One walk serves both waiting requests.
+    const [h2, h3] = await Promise.all([second, third]);
+    expect(gets(writes)).toBe(2);
+    contactsFeature.handle(0x02, contactsStart(0), ctx);
     contactsFeature.handle(0x04, endOfContacts(0), ctx);
-    expect(phases).toHaveLength(3);
+    await Promise.all([h2.done, h3.done]);
+    expect(phases).toEqual(['start', 'done', 'start', 'done']);
+    expect(gets(writes)).toBe(2);
+  });
+
+  it('getContacts waits out a background walk instead of taking its END (#108)', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const synced: Models.ContactsSyncedSummary[] = [];
+    session.events.on('contactsSynced', (s) => synced.push(s));
+
+    deliver(transport, refusedAdvert('ee'.repeat(32)));
+    await vi.advanceTimersByTimeAsync(1_600); // the re-sync walk is written
+    expect(sentGets(transport)).toBe(1);
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 10));
+
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentGets(transport)).toBe(1); // queued, not sent mid-walk
+
+    // The background walk ends. That END is not getContacts' walk's.
+    deliver(transport, contactFrame('ee'.repeat(32), 'Rita', 0xff, 10));
+    deliver(transport, endOfContacts(10));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toBeUndefined();
+    expect(sentGets(transport)).toBe(2); // now getContacts' own walk goes
+
+    // The radio stored one more contact in between; the result has it.
+    deliver(transport, contactsStart(3));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 10));
+    deliver(transport, contactFrame('ee'.repeat(32), 'Rita', 0xff, 10));
+    deliver(transport, contactFrame('ff'.repeat(32), 'Fred', 0xff, 20));
+    deliver(transport, endOfContacts(20));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(result?.map((c) => c.name).sort()).toEqual(['Alice', 'Fred', 'Rita']);
+    expect(synced).toEqual([
+      { count: 2, mostRecentLastmod: 10 },
+      { count: 3, mostRecentLastmod: 20 },
+    ]);
+  });
+
+  it('a stale END ahead of the walk’s START does not end it early (#107)', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const gone = 'cc'.repeat(32);
+    session.state.upsertContact({ key: `c:${gone}`, publicKeyHex: gone, name: 'Gone', kind: 'chat' });
+    const synced: Models.ContactsSyncedSummary[] = [];
+    session.events.on('contactsSynced', (s) => synced.push(s));
+
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // An earlier walk's END, written by the radio before our START.
+    deliver(transport, endOfContacts(5));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(result).toBeUndefined();
+
+    deliver(transport, contactsStart(2));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice', 0xff, 30));
+    await vi.advanceTimersByTimeAsync(2_000); // well past the grace: that END is gone
+    expect(result).toBeUndefined();
+    deliver(transport, contactFrame('bb'.repeat(32), 'Bob', 0xff, 40));
+    deliver(transport, endOfContacts(40));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The whole walk landed, so it reconciled and reported its own cursor.
+    expect(result?.map((c) => c.name).sort()).toEqual(['Alice', 'Bob']);
+    expect(synced).toEqual([{ count: 2, mostRecentLastmod: 40 }]);
+  });
+
+  it('a refused walk ends at once, runs its handlers, and lets the next one go', async () => {
+    const { ctx, writes } = makeFeatureCtx();
+    const onErrs: ((ack: { ok: boolean; errorCode?: number }) => void)[] = [];
+    ctx.writeExpectingReply = async (frame, _code, onErr) => {
+      writes.push(frame);
+      if (onErr) onErrs.push(onErr);
+    };
+    const refused: number[] = [];
+
+    const first = await requestContacts(ctx, (ack) => refused.push(ack.errorCode ?? -1));
+    const second = requestContacts(ctx);
+    onErrs[0]({ ok: false, errorCode: 4 });
+    await first.started;
+    await first.done;
+    expect(refused).toEqual([4]);
+    await second;
+    expect(gets(writes)).toBe(2);
+  });
+
+  it('a request still queued when the link drops rejects; the walk in flight resolves', async () => {
+    const { ctx, writes } = makeFeatureCtx();
+    const first = await requestContacts(ctx);
+    const queued = requestContacts(ctx);
+
+    abandonContactsIter(ctx); // the session's teardown
+
+    await first.done;
+    await expect(queued).rejects.toThrow(/connection closed/);
+    expect(gets(writes)).toBe(1);
+    // The gate is free for the next connection's walk.
+    await requestContacts(ctx);
+    expect(gets(writes)).toBe(2);
+  });
+
+  it('a walk gone silent after START is given up, so the next one is not stuck behind it', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    deliver(transport, refusedAdvert('ee'.repeat(32)));
+    await vi.advanceTimersByTimeAsync(1_600);
+    deliver(transport, contactsStart(3));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(10_500); // the idle watchdog gives walk 1 up
+    expect(sentGets(transport)).toBe(2);
+    expect(result).toBeUndefined();
+
+    driveSync(transport, 1, 5);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result?.map((c) => c.name)).toEqual(['Contact0']);
+  });
+
+  it('a RESP_ERR from the radio settles the queued getContacts walk too', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    let result: Models.Contact[] | undefined;
+    void session.getContacts().then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, radioErr(4)); // BAD_STATE
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toEqual([]);
   });
 });

@@ -106,11 +106,6 @@ const { CHANNEL_SLOT_COUNT } = channels; // enumerate idx 0..39 on connect (matc
 // a misbehaving device.
 const CONTACTS_START_WAIT_MS = 3000;
 
-// Cap on how long the handshake waits for RESP_END_OF_CONTACTS after the
-// channel-enumeration loop completes. Without this, a dropped end-frame leaves
-// the UI stuck in 'syncing' forever.
-const CONTACTS_DONE_WAIT_MS = 10_000;
-
 // Small delay between consecutive cmd writes so the BLE link doesn't queue too
 // many frames the radio can't ack in time. Empirical on Heltec/RAK hardware.
 const WRITE_GAP_MS = 50;
@@ -272,17 +267,6 @@ export class MeshCoreSession {
     abort: (reason: Error) => void;
     settled: Promise<boolean>;
     gaveUp: boolean;
-  } | null = null;
-  private contactsStartWaiter: {
-    resolve: () => void;
-    timer: ReturnType<typeof setTimeout>;
-  } | null = null;
-  /** Resolved when RESP_END_OF_CONTACTS arrives. The handshake awaits this
-   *  after the channel loop so we can flip phase to 'done' inline rather than
-   *  juggling completion flags across two async streams. */
-  private contactsDoneWaiter: {
-    resolve: () => void;
-    timer: ReturnType<typeof setTimeout>;
   } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
@@ -1038,14 +1022,12 @@ export class MeshCoreSession {
     deviceAdmin.resetDeviceAdmin(this.ctx, reason);
     // Fail any in-flight path-discovery awaiter.
     pathDiagnostics.resetPathDiagnostics(this.ctx, reason);
-    // Resolve any in-flight contact-stream waiters (getContacts / handshake) so
-    // they return promptly on disconnect instead of riding out the watchdog.
-    this.resolveWaiter('contactsStartWaiter');
-    this.resolveWaiter('contactsDoneWaiter');
     // A sync abandoned mid-iteration must not leave snapshot emits latched:
     // flush the partial list, which is what the session actually holds. The
     // walk itself is gone too (firmware resets it on CMD_APP_START), so a
-    // stray END_OF_CONTACTS after reconnect must not prune against it.
+    // stray END_OF_CONTACTS after reconnect must not prune against it. Its
+    // waiters (getContacts / handshake) resolve now instead of riding out
+    // the watchdog, and a walk still queued fails like a write on a dead link.
     abandonContactsIter(this.ctx);
   }
 
@@ -1280,26 +1262,8 @@ export class MeshCoreSession {
     }
   }
 
-  /** Arm a one-shot waiter resolved by a future response handler (or a
-   *  timeout). Returns the promise; stores the slot so the handler can find
-   *  and resolve it. The slot is single-use — re-arming overwrites. */
-  /** Resolves true when the awaited signal arrives (resolveWaiter), false when
-   *  `timeoutMs` passes first. */
-  private armWaiter(slot: 'contactsStartWaiter' | 'contactsDoneWaiter', timeoutMs: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this[slot]) {
-          this[slot] = null;
-          resolve(false);
-        }
-      }, timeoutMs);
-      this[slot] = { resolve: () => resolve(true), timer };
-    });
-  }
-
   /** Run `fn` once the previous sync operation settles, so concurrent
-   *  handshake/getContacts/getChannels/getSelfInfo calls don't clobber the
-   *  shared waiter slots. Errors propagate to the caller but never poison the
+   *  handshake/getContacts/getChannels/getSelfInfo calls don't interleave. Errors propagate to the caller but never poison the
    *  lock for the next operation. */
   private withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
     this.syncOps++;
@@ -1317,7 +1281,7 @@ export class MeshCoreSession {
   private async handshake(): Promise<void> {
     // Hold the sync lock for the duration of the handshake so user-facing
     // getters (getSelfInfo / getContacts / getChannels) queue behind us instead
-    // of racing on the shared armWaiter slots. We do the lock-chain setup here
+    // of interleaving with it. We do the lock-chain setup here
     // synchronously (before the first `await handshakeInner()`) so the very
     // first handshake write (DEVICE_QUERY) still fires in the same synchronous
     // turn as the `void this.handshake()` call — preserving existing test
@@ -1436,16 +1400,14 @@ export class MeshCoreSession {
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
-      // runs below. We arm contactsDone *before* writing GET_CONTACTS so a
-      // very fast END_OF_CONTACTS can't race past us.
-      const contactsStart = this.armWaiter('contactsStartWaiter', CONTACTS_START_WAIT_MS);
-      const contactsDone = this.armWaiter('contactsDoneWaiter', CONTACTS_DONE_WAIT_MS);
-      await requestContacts(this.ctx, (ack) => {
+      // runs below. The walk's handle tracks this walk alone, so no other
+      // walk's START or END can stand in for it.
+      const contacts = await requestContacts(this.ctx, (ack) => {
         this.log.warn(`handshake GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
       // A probe still waiting when GET_CONTACTS is answered lost its reply;
       // onPacket frees its slots as RESP_CONTACTS_START is dispatched.
-      await contactsStart;
+      await waitAtMost(contacts.started, CONTACTS_START_WAIT_MS);
       await sleep(WRITE_GAP_MS);
       live();
       // Enumerate channels. Empty slots return RESP_ERR or an all-zero key
@@ -1465,8 +1427,8 @@ export class MeshCoreSession {
       }
       // Wait for the contact stream to finish (or its watchdog to fire)
       // before flipping phase, so the UI doesn't show 'done' while contacts
-      // are still ticking in.
-      await contactsDone;
+      // are still ticking in. Every way a walk can stall ends it on a timer.
+      await contacts.done;
       live();
       this.updateSyncProgress({
         phase: 'done',
@@ -1520,14 +1482,6 @@ export class MeshCoreSession {
     }
   }
 
-  private resolveWaiter(slot: 'contactsStartWaiter' | 'contactsDoneWaiter'): void {
-    const w = this[slot];
-    if (!w) return;
-    clearTimeout(w.timer);
-    this[slot] = null;
-    w.resolve();
-  }
-
   /** Bridge the contacts feature's iterator signals into the handshake's
    *  progress bar + start/done waiters. The feature owns the iterator state;
    *  the session owns the composite SyncProgress and the handshake coordination.
@@ -1536,12 +1490,10 @@ export class MeshCoreSession {
   private contactsSync(s: ContactsSyncSignal): void {
     if (s.phase === 'start') {
       if (s.total !== null) this.updateSyncProgress({ contacts: { done: 0, total: s.total } });
-      this.resolveWaiter('contactsStartWaiter');
     } else if (s.phase === 'progress') {
       this.updateSyncProgress({ contacts: { done: s.done, total: s.total } });
     } else {
       this.updateSyncProgress({ contacts: { done: s.done, total: s.done } });
-      this.resolveWaiter('contactsDoneWaiter');
     }
   }
 
@@ -1896,17 +1848,15 @@ export class MeshCoreSession {
   }
 
   /** Actively re-enumerate the radio's contact store (GET_CONTACTS) and resolve
-   *  the fresh list. Reuses the handshake's contact-stream waiters. Intended for
-   *  use while connected; on a dead link it resolves only after the watchdog/request timeout. */
+   *  the fresh list once that walk ends. A walk already in flight (a background
+   *  re-sync) is waited out first, then a fresh one runs. Intended for use while
+   *  connected; on a dead link it resolves only after the watchdog/request timeout. */
   async getContacts(): Promise<Contact[]> {
     return this.withSyncLock(async () => {
-      const start = this.armWaiter('contactsStartWaiter', CONTACTS_START_WAIT_MS);
-      const done = this.armWaiter('contactsDoneWaiter', CONTACTS_DONE_WAIT_MS);
-      await requestContacts(this.ctx, (ack) => {
+      const walk = await requestContacts(this.ctx, (ack) => {
         this.log.warn(`GET_CONTACTS refused: ${repeaterAdmin.describeErrCode(ack.errorCode)}`);
       });
-      await start;
-      await done;
+      await walk.done;
       return this.state.getContacts();
     });
   }
@@ -2831,6 +2781,14 @@ export class MeshCoreSession {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Wait for `p`, but no longer than `ms`. */
+function waitAtMost(p: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]).finally(() =>
+    clearTimeout(timer),
+  );
 }
 
 /** Unwinds a handshake whose connection was torn down while it awaited. */

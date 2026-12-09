@@ -269,6 +269,27 @@ against v1.19.0 and v1.18.0. See **For consumers**._
   affects the queued request or later renewals.
   ([#101](https://github.com/andyshinn/meshcore-ts/issues/101))
 
+- **Contact walks run one at a time, and `getContacts()` waits for its own.**
+  `RESP_CONTACTS_START` and `RESP_END_OF_CONTACTS` carry no walk id, so with
+  two `GET_CONTACTS` walks outstanding (say a background re-sync after an
+  advert and an app's `getContacts()`), the first walk's END ended the second
+  caller's wait and it returned the other walk's list. The session now sends
+  one `GET_CONTACTS` at a time: a request made while a walk is running waits
+  for it to end, and every request made in that time shares the one fresh walk
+  that follows. `getContacts()` resolves when that walk ends, however long a
+  healthy walk streams, rather than after a fixed 10 s. A walk gone silent for
+  10 s is given up so the next one isn't stuck behind it, and a `getContacts()`
+  still queued when the link drops rejects with `connection closed before
+  GET_CONTACTS was sent`. ([#108](https://github.com/andyshinn/meshcore-ts/issues/108))
+
+- **A stale END ahead of a walk's START no longer ends that walk early.** The
+  radio writes a walk's END before the next walk's START, so an END that
+  arrives while this walk's START is owed and before any of its records may
+  be an earlier walk's. It is now held for 1 s: a START in that time shows it
+  was stale and the walk runs to its real END; silence means this walk's
+  START was lost, and the END ends it unpruned, as before.
+  ([#107](https://github.com/andyshinn/meshcore-ts/issues/107))
+
 ### For consumers
 
 - **Treat `deviceCapabilities.gps === undefined` as "allow".** Only `false`
