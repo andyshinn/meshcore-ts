@@ -7,20 +7,18 @@
 import type { AclRole } from '../protocol/repeater';
 
 export type AdminMode = 'local' | 'remote';
-/** Coarse admin-or-not label. Anything short of PERM_ACL_ADMIN (guest,
- *  read-only, read-write) is `'guest'` here; read {@link AdminSessionState.aclRole}
- *  for the exact role. */
-export type AdminRole = 'admin' | 'guest';
+/** The ACL role a repeater / sensor login was granted: the low 2 bits of the
+ *  login reply's ACL permissions byte (firmware helpers/ClientACL.h
+ *  PERM_ACL_GUEST / READ_ONLY / READ_WRITE / ADMIN). Firmware ≥ 1.19 grants
+ *  `'readOnly'` to an `ro.password` login. Same values as `AclRole`. */
+export type AdminRole = AclRole;
 
 export interface AdminSessionState {
   contactKey: string;
   publicKeyHex: string;
   mode: AdminMode;
+  /** The role the login was granted (`LoginSuccess.role`). */
   role: AdminRole;
-  /** The exact ACL role the login was granted (`LoginSuccess.aclRole`): tells a
-   *  firmware ≥ 1.19 read-only password login (`'readOnly'`) apart from a guest.
-   *  Always set by `repeaterLogin`; optional only so hand-built states stay valid. */
-  aclRole?: AclRole;
   permissionsBits: number;
   aclPermissionsBits: number | null;
   firmwareVerLevel: number | null;

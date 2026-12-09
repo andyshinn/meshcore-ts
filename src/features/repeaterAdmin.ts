@@ -42,7 +42,7 @@ import {
   parseTraceData,
   type TraceData,
 } from '../protocol/repeater';
-import type { AdminMode, AdminRole } from './adminSessions';
+import type { AdminMode } from './adminSessions';
 import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite, encodeResetPath } from './contacts';
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
@@ -802,13 +802,11 @@ export async function repeaterLogin(
     throw err;
   }
   const result = await wait;
-  const role: AdminRole = result.isAdmin ? 'admin' : 'guest';
   ctx.admin.setSession({
     contactKey,
     publicKeyHex: lookup.publicKeyHex,
     mode,
-    role,
-    aclRole: result.aclRole,
+    role: result.role,
     permissionsBits: result.permissions,
     aclPermissionsBits: result.aclPermissions,
     firmwareVerLevel: result.firmwareVerLevel,

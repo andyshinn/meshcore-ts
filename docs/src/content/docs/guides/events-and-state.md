@@ -210,14 +210,14 @@ it in `session.admin.getSession(key)`:
 
 ```ts
 const login = await session.repeaterLogin(key, password);
-login.aclRole; // 'admin' | 'readWrite' | 'readOnly' | 'guest'
-login.isAdmin; // aclRole === 'admin'
-session.admin.getSession(key)?.aclRole; // same value
+login.role; // 'admin' | 'readWrite' | 'readOnly' | 'guest'
+login.isAdmin; // role === 'admin'
+session.admin.getSession(key)?.role; // same value
 ```
 
-The older `role` field on the session is only admin-or-not: every role short
-of admin reads `'guest'` there. Use `aclRole` to tell a read-only login apart
-from a guest.
+Gate admin-only UI on `role === 'admin'` (or `isAdmin`), not on
+`role !== 'guest'`: a read-only or read-write login is neither a guest nor an
+admin.
 
 Firmware 1.19 repeaters and sensors accept a third password, `ro.password`,
 that logs in read-only. Sensors also gain a guest password. Guest and

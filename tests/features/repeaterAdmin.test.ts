@@ -168,6 +168,17 @@ describe('repeaterAdmin: login round-trip', () => {
     expect(admin.getSession(`c:${PK}`)?.role).toBe('guest');
   });
 
+  it('read-only login (fw ≥ 1.19 ro.password: is_admin 0, acl PERM_ACL_READ_ONLY) resolves with role readOnly', async () => {
+    const { ctx, state, admin } = makeCtx();
+    addContact(state);
+
+    const p = repeaterLogin(ctx, `c:${PK}`, 'viewer');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFrame(PREFIX, 0, 0x01, 2), ctx);
+    const result = await p;
+    expect(result).toMatchObject({ isAdmin: false, role: 'readOnly' });
+    expect(admin.getSession(`c:${PK}`)?.role).toBe('readOnly');
+  });
+
   it('reports effective=path when the contact has a known multi-hop out_path', async () => {
     const { ctx, state } = makeCtx();
     addContact(state, { outPathHex: '0102', hops: 2 });

@@ -756,7 +756,7 @@ describe('parseLoginSuccess (FIX B — 14-byte new form)', () => {
   });
 
   // Firmware 1.19 adds a read-only password (PERM_ACL_READ_ONLY). The repeater
-  // sends is_admin=0 at byte 1 and the ACL permissions byte at byte 12; aclRole
+  // sends is_admin=0 at byte 1 and the ACL permissions byte at byte 12; role
   // decodes the low 2 bits of the latter.
   it.each([
     [0x00, 0x00, 'guest'],
@@ -768,18 +768,18 @@ describe('parseLoginSuccess (FIX B — 14-byte new form)', () => {
     [0x01, 0x03 | 0x40 | 0x80, 'admin'],
     // is_admin byte set: admin even if the ACL byte disagrees.
     [0x01, 0x00, 'admin'],
-  ] as const)('aclRole for is_admin=%i acl=0x%s is %s', (permissions, aclPermissions, role) => {
+  ] as const)('role for is_admin=%i acl=0x%s is %s', (permissions, aclPermissions, role) => {
     const res = parseLoginSuccess(
       buildLoginSuccessFrame({ permissions, pubKeyPrefix: 'aabbccddeeff', tag: 1, aclPermissions, firmwareVerLevel: 2 }),
     );
-    expect(res?.aclRole).toBe(role);
+    expect(res?.role).toBe(role);
     expect(res?.isAdmin).toBe(role === 'admin');
   });
 
-  it('legacy 8-byte form reads aclRole admin or guest', () => {
+  it('legacy 8-byte form reads role admin or guest', () => {
     const prefix = Buffer.from('aabbccddeeff', 'hex');
-    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x01]), prefix]))?.aclRole).toBe('admin');
-    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x00]), prefix]))?.aclRole).toBe('guest');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x01]), prefix]))?.role).toBe('admin');
+    expect(parseLoginSuccess(Buffer.concat([Buffer.from([0x85, 0x00]), prefix]))?.role).toBe('guest');
   });
 });
 
