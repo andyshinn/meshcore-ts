@@ -29,7 +29,12 @@ carry behaviour changes.
   at once for the same contact could put back a bit the other had just changed,
   for example re-granting a revoked remote CLI permission on the radio while
   the app showed it revoked. Calls for the same contact now run one after
-  another; calls for different contacts are not held up.
+  another, and so does the temporary zero-hop path an anonymous request to a
+  flood contact (`repeaterRequestOwnerInfo` and friends) writes; calls for
+  different contacts are not held up. A call still queued when the session is
+  stopped and started again does not run on the new session:
+  `setContactRemoteCli` / `setContactTelemetryPerms` resolve false and the
+  others reject.
   ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
 
 ## 0.12.0

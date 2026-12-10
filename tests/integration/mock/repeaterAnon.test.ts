@@ -79,6 +79,26 @@ describe('anonymous requests, routing and failure paths', () => {
     expect(radioContact(radio, hill)).toMatchObject({ outPathLen: 0xff, name: 'Hilltop' });
   });
 
+  test('the zero-hop shim waits for an in-flight flags write and keeps it', async ({ world, radio, transport }) => {
+    const hill = world.repeater({ name: 'Hilltop', owner: 'Ops' });
+    placeNode(world, radio, hill, 'direct');
+    radio.knows(hill);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(hill), true);
+
+    // The shim rewrites the whole record. Started while the revoke awaits its
+    // OK, it must carry the revoked flags, not the 0x10 it saw on entry.
+    transport.faults.replyTo('ADD_UPDATE_CONTACT', { delay: 1_000 });
+    const revoke = session.setContactRemoteCli(keyOf(hill), false);
+    const owner = session.repeaterRequestOwnerInfo(keyOf(hill));
+    await expect(untilSettled(revoke)).resolves.toBe(true);
+    await untilSettled(owner);
+    await settle(1_000);
+
+    expect(radioContact(radio, hill)).toMatchObject({ flags: 0, outPathLen: 0xff });
+    expect(session.state.getContact(keyOf(hill))?.remoteCliAllowed).toBe(false);
+  });
+
   test('a known path is used as is and left alone', async ({ world, radio, transport }) => {
     const hill = world.repeater({ name: 'Hilltop' });
     placeNode(world, radio, hill, 'relayed');

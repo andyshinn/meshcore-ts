@@ -363,6 +363,7 @@ export class MeshCoreSession {
       rt: this.rt,
       getTransportState: () => this.getTransportState(),
       contactsSync: (signal) => this.contactsSync(signal),
+      withContactRecordLock: (contactKey, fn) => this.withContactRecordLock(contactKey, fn),
     };
   }
 
@@ -1912,8 +1913,13 @@ export class MeshCoreSession {
     patchFlags: (flags: number) => number,
     patchContact: (contact: Contact) => Contact,
   ): Promise<boolean> {
-    return this.withContactRecordLock(contactKey, () =>
-      this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
+    return this.withContactRecordLock(
+      contactKey,
+      () => this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
+      async () => {
+        this.log.warn(`${op} dropped: the session was restarted while it waited`);
+        return false;
+      },
     );
   }
 
@@ -1958,9 +1964,19 @@ export class MeshCoreSession {
    *  discovered row as it was when the write started, and local state catches
    *  up only on the radio's OK. Two overlapping rewrites would each carry the
    *  other's old bits, so a revoked permission (remote CLI, say) could come
-   *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key. */
-  private async withContactRecordLock<T>(contactKey: string, fn: () => Promise<T>): Promise<T> {
+   *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  A call queued before a stop() that is followed by a start() belongs to the
+   *  stopped session: when its turn comes it runs `stale` instead of `fn`
+   *  (default: reject SESSION_NOT_STARTED), so it can't write on the new one.
+   *  Without a restart, `fn` runs and sees the stopped session as usual. */
+  private async withContactRecordLock<T>(
+    contactKey: string,
+    fn: () => Promise<T>,
+    stale: () => Promise<T> = () => Promise.reject(new Error(SESSION_NOT_STARTED)),
+  ): Promise<T> {
     const key = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
+    const startGen = this.startGen;
     const prev = this.contactRecordLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => {
@@ -1970,7 +1986,7 @@ export class MeshCoreSession {
     this.contactRecordLocks.set(key, tail);
     await prev;
     try {
-      return await fn();
+      return await (startGen === this.startGen ? fn() : stale());
     } finally {
       release();
       if (this.contactRecordLocks.get(key) === tail) this.contactRecordLocks.delete(key);

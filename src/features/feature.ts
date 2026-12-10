@@ -111,6 +111,11 @@ export interface FeatureContext {
    *  `emit.contactsSync`). The session implements this to drive the handshake's
    *  syncProgress + start/done waiters; it is NOT a public event. */
   contactsSync(signal: ContactsSyncSignal): void;
+  /** Run `fn` with the contact's full-record rewrites serialized: after every
+   *  earlier CMD_ADD_UPDATE_CONTACT for that contact (from the session's
+   *  contact setters or another holder) has settled. Read the discovered row
+   *  inside `fn`, not before, so the rewrite carries the latest flags. */
+  withContactRecordLock<T>(contactKey: string, fn: () => Promise<T>): Promise<T>;
 }
 
 /** A protocol feature: owns the inbound wire codes it reacts to. Feature

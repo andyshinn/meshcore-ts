@@ -350,6 +350,28 @@ describe('setContactRemoteCli', () => {
     ]);
   });
 
+  test('a change queued before a restart does not run on the new session', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+    const granted = radio.frameLog.mark('granted');
+
+    transport.faults.replyTo('ADD_UPDATE_CONTACT', { delay: 1_000 });
+    const revoke = session.setContactRemoteCli(keyOf(alice), false);
+    const regrant = session.setContactRemoteCli(keyOf(alice), true); // queued behind the revoke
+    await settle(10);
+    session.stop();
+    session.start();
+
+    await expect(revoke).resolves.toBe(false);
+    await expect(regrant).resolves.toBe(false);
+    await settle(3_000);
+    // Only the revoke reached the radio.
+    expect(radio.frameLog.since(granted).filter((f) => f.type === 'ADD_UPDATE_CONTACT' && f.dir === 'in')).toHaveLength(1);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+  });
+
   test('a radio refusal resolves false and leaves state alone', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     radio.knows(alice);
