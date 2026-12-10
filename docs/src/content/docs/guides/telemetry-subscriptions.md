@@ -157,7 +157,9 @@ one's reply. Requests to different nodes don't wait for each other.
   - The session keeps recognising a push tag for 5 minutes after it stops
     routing it (after an unsubscribe), and until the node's lease ends plus
     5 minutes after a disconnect. It recognises a request's tag while it
-    waits for the reply, and for 5 minutes after the wait gives up.
+    waits for the reply, and for 5 minutes after the wait gives up. After
+    the app restarts, it recognises the old push tags only if you carry
+    them over (see [across an app restart](#across-an-app-restart)).
   - The session learns a request's tag from the radio's `RESP_SENT`, which
     it matches to requests by order alone. When that `RESP_SENT` is lost or
     late, or may have been matched to the wrong request, the session can't
@@ -173,7 +175,8 @@ one's reply. Requests to different nodes don't wait for each other.
     command's, even an older one's that came late. A disconnect or
     `stop()` while it waits rejects the login.
   - The session can't catch every case. A push or reply that arrives after
-    those windows, or after the app restarts, isn't recognised. Neither is a
+    those windows, or after the app restarts without the saved leases,
+    isn't recognised. Neither is a
     reply to a request of uncertain tag that arrives once the login has
     stopped waiting, nor one whose `RESP_SENT` was matched wrongly without
     the session noticing (another command's very late `RESP_SENT`). A few
@@ -282,6 +285,43 @@ tag, so log in and subscribe again after reconnecting.
 
 After `stop()`, or while no radio is connected, `subscribeTelemetry` and
 `unsubscribeTelemetry` reject with an Error before sending anything.
+
+### Across an app restart
+
+The node keeps a lease (up to 1 hour on a repeater) after your app exits,
+and keeps pushing under its push tag. A new process doesn't know that tag,
+so it can't recognise such a push when the radio delivers it as a login
+reply (see [when it fails](#when-it-fails)): a login with the wrong password
+can even succeed. To carry the tags over, save
+`session.getTelemetryPushLeases()` before exiting and hand it to
+`guardTelemetryPushLeases` in the next session, before logging in:
+
+```ts
+// On exit (after stop() works too):
+await db.saveTelemetryLeases(session.getTelemetryPushLeases());
+
+// At startup:
+session.guardTelemetryPushLeases(await db.loadTelemetryLeases());
+session.start();
+```
+
+Each lease is plain JSON: `{ contactKey, pushTagHex, leaseEndsAt }`, with
+`leaseEndsAt` when (wall-clock ms) the node's lease on the tag ends. It
+lists live subscriptions, ones that expired in the last 5 minutes, leases a
+subscribe may have started without its grant arriving, and tags the session
+still guards (after a disconnect, an unsubscribe, or an earlier
+`guardTelemetryPushLeases`), so saving and loading on every run carries a
+lease across several restarts.
+
+The new session guards each tag until its lease ends, plus 5 minutes, as it
+does its own after a disconnect, and skips leases already over. It doesn't
+route them, so the old lease's pushes don't fire `telemetryPush`; subscribe
+again for that. A new subscription never picks a guarded tag. To stop the
+old lease instead, log in and call `unsubscribeTelemetry`: the node keeps
+one subscription per client, so that ends the old lease too, and the session
+then guards its tag for only 5 more minutes. `guardTelemetryPushLeases`
+throws `RangeError`, applying nothing, when an entry is malformed (a
+`pushTagHex` must be a push tag: 8 hex digits, bit 31 set).
 
 `session.getTelemetrySubscription(key)` and `session.getTelemetrySubscriptions()`
 return what the session is tracking.

@@ -64,6 +64,7 @@ import {
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
+import * as telemetryPushes from '../features/telemetryPushes';
 import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
 import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
@@ -86,6 +87,7 @@ import type {
   RawPacket,
   SyncProgress,
   TelemetryPerms,
+  TelemetryPushLease,
   TelemetrySubscription,
   TransportState,
 } from '../model/types';
@@ -3042,9 +3044,11 @@ export class MeshCoreSession {
 
   /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
    *  when the session tracks none, after any request to the node still
-   *  awaiting its reply. Rejects with RangeError for a bad `replyTimeoutMs`
-   *  (as subscribeTelemetry), with `Errors.TelemetryNoReplyError` when the
-   *  node doesn't answer, and with an
+   *  awaiting its reply. Once acknowledged, it also ends leases an earlier
+   *  connection or process left on the node (see `guardTelemetryPushLeases`).
+   *  Rejects with RangeError for a bad `replyTimeoutMs` (as
+   *  subscribeTelemetry), with `Errors.TelemetryNoReplyError` when the node
+   *  doesn't answer, and with an
    *  Error, before sending, when no radio is attached (including after
    *  `stop()`); an abort before the request goes out changes nothing. */
   async unsubscribeTelemetry(
@@ -3063,6 +3067,32 @@ export class MeshCoreSession {
   /** Every live telemetry subscription. */
   getTelemetrySubscriptions(): TelemetrySubscription[] {
     return telemetrySubscriptions.listTelemetrySubscriptions(this.ctx);
+  }
+
+  /** Every push tag a node may still be pushing under: live subscriptions,
+   *  leases a subscribe may have started without its grant arriving, and
+   *  tags kept guarded after an unsubscribe, a disconnect or
+   *  {@link guardTelemetryPushLeases}, each with when its lease ends. A node
+   *  keeps its lease (up to 1 h on a repeater) after the app exits, so save
+   *  this before exiting and hand it to `guardTelemetryPushLeases` in the
+   *  next session. Works with no radio attached, and after `stop()`. */
+  getTelemetryPushLeases(): TelemetryPushLease[] {
+    return telemetryPushes.listTelemetryPushLeases(this.ctx);
+  }
+
+  /** Guard push tags an earlier session handed out (as saved from
+   *  {@link getTelemetryPushLeases}), e.g. at startup before logging in: until
+   *  each lease ends, plus 5 min, a push under one that the radio reports as
+   *  a login reply rejects that login with `Errors.TelemetryPushAsLoginError`
+   *  instead of passing as one, as for this session's own tags after a
+   *  disconnect. A new subscription never picks one of them as its tag, and
+   *  an acknowledged `unsubscribeTelemetry` to the node ends their leases.
+   *  Pushes under them are not routed: subscribe again to get
+   *  `telemetryPush` events. Leases already over are skipped. Throws
+   *  RangeError, applying nothing, when an entry is malformed. Needs no
+   *  radio; emits nothing. */
+  guardTelemetryPushLeases(leases: Iterable<TelemetryPushLease>): void {
+    telemetryPushes.guardTelemetryPushLeases(this.ctx, leases);
   }
 }
 

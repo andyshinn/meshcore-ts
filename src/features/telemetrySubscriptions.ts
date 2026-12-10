@@ -20,6 +20,7 @@ import {
   type AcquireRenewal,
   clearEntryTimers,
   dropRouting,
+  endGuardedPushLeases,
   endSubscription,
   guardTag,
   markTelemetryReqUnresolved,
@@ -689,7 +690,9 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
  *  behind any subscribe or renewal to the same contact still awaiting its
  *  reply. Auto-renewal stops when the request goes out; once the node
  *  acknowledges, the subscription is dropped, its push tag forgotten, and
- *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`. Rejects with
+ *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`; push tags still
+ *  guarded for the node (an earlier connection's or process's) are then
+ *  guarded only for TELEMETRY_TAG_GUARD_MS more. Rejects with
  *  RangeError, before anything is queued, for a bad `replyTimeoutMs` (as
  *  subscribeTelemetry). Rejects with TelemetryNoReplyError (and keeps the
  *  subscription until it expires) when the node doesn't answer. Not gated
@@ -720,8 +723,9 @@ export function unsubscribeTelemetry(
     }
     await sendTelemetryReq(ctx, contactKey, 'unsubscribe', buildUnsubscribeReqData(), opts);
     assertGeneration(ctx, generation);
-    // The node has dropped whatever lease it held for us.
+    // The node has dropped whatever lease it held for us, under any tag.
     rt.unansweredLeaseEnd.delete(contactKey);
+    endGuardedPushLeases(ctx, contactKey);
     const current = rt.byContact.get(contactKey);
     if (current) endSubscription(ctx, current, 'unsubscribed', { dropRouting: true });
     else dropRouting(ctx, contactKey);
