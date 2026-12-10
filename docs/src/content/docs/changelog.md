@@ -7,6 +7,20 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **A lost `RESP_SENT` no longer leaves a path discovery able to swallow the
+  next command's error.** When a timed-out DM or repeater-admin send's
+  `RESP_SENT` was lost, the send's tombstone dropped the next `RESP_SENT`,
+  which could be a `sendPathDiscoveryReq`'s. The discovery then timed out and
+  left a tombstone of its own, which dropped the next command's `RESP_ERR`:
+  that command timed out instead of rejecting with the radio's error code.
+  Every tombstone kind (acks, admin sends, DM sends, lookups) now flags the
+  same waiters when it drops a reply, so the discovery leaves no tombstone.
+  ([#119](https://github.com/andyshinn/meshcore-ts/issues/119))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

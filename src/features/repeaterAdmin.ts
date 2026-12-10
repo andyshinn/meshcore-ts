@@ -48,14 +48,7 @@ import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite,
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
-import {
-  errorKeepsQueuesInStep,
-  markNextReplyMaybeTaken,
-  nextReplySeq,
-  noteSentDisturbance,
-  notifySentQueues,
-  type SentWaiter,
-} from './replyOrder';
+import { errorKeepsQueuesInStep, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
 import {
   hasUnresolvedTelemetryReq,
   routeTelemetryPush,
@@ -210,7 +203,6 @@ export function registerAdminHooks(ctx: FeatureContext): void {
       }
       takeAdminSent(ctx)?.onSent(sent);
     },
-    sentWaiters: () => ctx.rt.adminCorr.adminSentQueue,
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
       const now = Date.now();
@@ -297,10 +289,10 @@ export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | und
 /** Remove the oldest admin slot for the RESP_SENT / RESP_ERR in hand and
  *  return it. A tombstone drops the reply instead (returns undefined); the
  *  next live waiter in write order would have received it otherwise, so that
- *  waiter is marked `replyMaybeTaken`. DM sends answer with RESP_SENT too, so
- *  that waiter may be a DM slot rather than the next admin send. `onDropped`
- *  replaces that marking: a RESP_ERR can also answer the ack FIFO or a
- *  lookup, so the session marks across those queues. */
+ *  waiter is marked `replyMaybeTaken`. It may sit on another queue: a DM send
+ *  or a path discovery for a RESP_SENT, and also an ack waiter or a lookup
+ *  for a RESP_ERR. `onDropped` does that marking for a RESP_ERR, and a
+ *  dropped RESP_SENT is reported to ctx.noteReplyDropped. */
 function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdminSent | undefined {
   const queue = ctx.rt.adminCorr.adminSentQueue;
   const head = queue.shift();
@@ -310,7 +302,7 @@ function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdmi
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
   noteSentDisturbance(ctx);
   if (onDropped) onDropped();
-  else markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
+  else ctx.noteReplyDropped(RESP.SENT);
   return undefined;
 }
 

@@ -111,6 +111,12 @@ export interface FeatureContext {
    *  `emit.contactsSync`). The session implements this to drive the handshake's
    *  syncProgress + start/done waiters; it is NOT a public event. */
   contactsSync(signal: ContactsSyncSignal): void;
+  /** A tombstone dropped a reply with this code (RESP_OK, RESP_ERR with its
+   *  `errorCode`, or RESP_SENT). The session marks the next waiter in write
+   *  order that could have taken it, on any queue, `replyMaybeTaken` (see
+   *  replyOrder.markNextReplyMaybeTaken), so every tombstone kind flags the
+   *  same waiters. */
+  noteReplyDropped(code: number, errorCode?: number): void;
 }
 
 /** A protocol feature: owns the inbound wire codes it reacts to. Feature
