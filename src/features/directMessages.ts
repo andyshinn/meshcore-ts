@@ -110,13 +110,23 @@ export interface DmRuntime {
   // DM state before the `messageState` event, so a listener on that event
   // can't act (stop the session, say) before the retry has seen it.
   retryWatchers: Map<string, Set<RetryWatcher>>;
+  // Per sendDmTextWithRetry call in flight: fails its message once its
+  // signal has aborted. See failStoppedDmRetries.
+  retryStops: Set<() => void>;
 }
 
 /** A sendDmTextWithRetry call's hook on its message's states. */
 export type RetryWatcher = (state: MessageState) => void;
 
 export function createDmRuntime(): DmRuntime {
-  return { dmSendQueue: [], pendingDmAcks: new Map(), cliSends: new Map(), adminHooks: {}, retryWatchers: new Map() };
+  return {
+    dmSendQueue: [],
+    pendingDmAcks: new Map(),
+    cliSends: new Map(),
+    adminHooks: {},
+    retryWatchers: new Map(),
+    retryStops: new Set(),
+  };
 }
 
 // ---- Encoder -----------------------------------------------------------
@@ -455,9 +465,9 @@ export async function sendDmText(
  *
  *  Aborting `opts.signal` (the session does at the end of stop()) ends the
  *  retries: no further attempt or path reset is written, a pending attempt
- *  stops waiting, the message is marked 'failed' during the abort unless
- *  something already failed it, and the send resolves `ok: false` with the
- *  abort reason's message. An ACK that arrived before the abort still wins;
+ *  stops waiting, and the send resolves `ok: false` with the abort reason's
+ *  message. {@link failStoppedDmRetries}, called after the abort, marks the
+ *  message 'failed' unless something already failed it. An ACK that arrived before the abort still wins;
  *  one after it (on a later session) is not this call's. */
 export async function sendDmTextWithRetry(
   ctx: FeatureContext,
@@ -503,18 +513,22 @@ export async function sendDmTextWithRetry(
     outcome ??= state;
     wake?.();
   };
-  // The session aborts after its stop() teardown, still inside stop(), so
-  // the message is failed there, synchronously, before anything a later
-  // start() sends under the same id. Not when an ACK was already recorded,
-  // nor when the teardown failed it already (a send still waiting for
-  // RESP_SENT): it would be failed twice. The ACK of an attempt already
+  // Run by failStoppedDmRetries, which the session's stop() calls right after
+  // aborting the signal, so the message is failed inside stop(), before
+  // anything a later start() sends under the same id. Called directly, not
+  // from the abort event, so a throwing `messageState` listener throws out of
+  // stop() rather than becoming an uncaught exception. Not when an ACK was
+  // already recorded, nor when the message was failed already (by the
+  // teardown, for a send still waiting for RESP_SENT, or by this retry
+  // giving up): it would be failed twice. The ACK of an attempt already
   // written can't be matched any more (the stop dropped the pending ACKs).
   const onStop = () => {
-    if (outcome === 'ack' || lastState === 'failed') return;
+    if (!signal?.aborted || outcome === 'ack' || lastState === 'failed') return;
+    lastState = 'failed';
     ctx.state.setMessageState(messageId, 'failed');
     ctx.events.emit('messageState', messageId, 'failed');
   };
-  signal?.addEventListener('abort', onStop);
+  ctx.rt.dm.retryStops.add(onStop);
   const watchers = ctx.rt.dm.retryWatchers;
   const mine = watchers.get(messageId) ?? new Set<RetryWatcher>();
   watchers.set(messageId, mine);
@@ -605,14 +619,33 @@ export async function sendDmTextWithRetry(
 
     // All attempts timed out — surface as 'failed' for the UI.
     if (signal?.aborted) return abandon();
+    // Before the emit: a listener that stops the session must not see it
+    // failed again by onStop.
+    lastState = 'failed';
     ctx.state.setMessageState(messageId, 'failed');
     ctx.events.emit('messageState', messageId, 'failed');
     return { ok: false, error: 'all retry attempts failed' };
   } finally {
-    signal?.removeEventListener('abort', onStop);
+    ctx.rt.dm.retryStops.delete(onStop);
     mine.delete(watcher);
     if (mine.size === 0 && watchers.get(messageId) === mine) watchers.delete(messageId);
   }
+}
+
+/** Fail the message of every sendDmTextWithRetry call whose signal has
+ *  aborted (unless acked, or already failed). The session calls it in stop(),
+ *  after aborting the retries' signal. Every call is run even if a
+ *  `messageState` listener throws; the first error is rethrown after. */
+export function failStoppedDmRetries(ctx: FeatureContext): void {
+  let first: { err: unknown } | undefined;
+  for (const stop of [...ctx.rt.dm.retryStops]) {
+    try {
+      stop();
+    } catch (err) {
+      first ??= { err };
+    }
+  }
+  if (first) throw first.err;
 }
 
 /** The error text a retry ended by `signal` resolves with. */

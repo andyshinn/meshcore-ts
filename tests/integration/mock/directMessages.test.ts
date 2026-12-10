@@ -419,6 +419,36 @@ describe('sendDmTextWithRetry', () => {
     session.stop();
   });
 
+  test("a 'failed' listener that throws during stop() throws out of stop(), and the session can start again", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice', ack: false });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    const boom = (_id: string, state: string) => {
+      if (state === 'failed') throw new Error('listener failed');
+    };
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'anyone?', 'm1');
+    await advanceUntil(() => events.of('messageState').some(([, s]) => s === 'sent'), { what: 'RESP_SENT' });
+    session.events.on('messageState', boom);
+    expect(() => session.stop()).toThrow('listener failed');
+    session.events.off('messageState', boom);
+
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    session.start();
+    await settle(1_000);
+    await expect(session.sendDmText(keyOf(alice), 'again', 'm2')).resolves.toEqual({ ok: true });
+    session.stop();
+  });
+
   test('refuses oversize text up front', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, alice, { snr: 8, rssi: -80 });

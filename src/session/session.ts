@@ -477,8 +477,15 @@ export class MeshCoreSession {
       // sees the 'failed' the teardown gives a send still waiting for
       // RESP_SENT, and before `stopping` clears, so the 'failed' a retry
       // reports for its message can't trigger a start() that outruns it.
+      // The abort only wakes the retries (no consumer code runs in it); their
+      // messages are failed by a direct call, so a listener that throws
+      // throws out of stop().
       this.runAbort.abort(new Error('session stopped'));
-      this.stopping = false;
+      try {
+        directMessages.failStoppedDmRetries(this.ctx);
+      } finally {
+        this.stopping = false;
+      }
     }
   }
 
