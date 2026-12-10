@@ -117,26 +117,13 @@ one's reply. Requests to different nodes don't wait for each other.
   shared read-only password, and leaves location out of that login's pushes.
   A client saved in the sensor's ACL as read-only is not restricted this way
   (see [login roles](../events-and-state/#repeater-and-sensor-login-roles)).
-- **A push or subscription reply lands as a login or status reply.** The
-  companion matches a pending login or `GET_STATUS` reply by the node's
-  4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by
-  tag. If the node sends a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while
-  one of those replies is pending, the companion delivers it as that reply.
-  The radio then stops waiting for the real reply, so that request fails:
-  - Usually it becomes a failed login, or a status response holding the
-    push bytes.
-  - The session catches a push taken as a status reply. The companion
-    strips its push tag, but every push starts with the node's voltage on
-    channel 1, which a status reply can't. When the node has a push route,
-    the session emits it as `telemetryPush` (under the node's push tag)
-    rather than `repeaterStatus`. A push under a tag the session has
-    stopped routing (after an unsubscribe or a disconnect, for the windows
-    below) is dropped. The real status reply then reaches the radio as an
-    unmatched reply under the request's tag, and the session still reports
-    it as `repeaterStatus` if it arrives within 20 s
-    (`Models.ADMIN_REPLY_TIMEOUT_MS`) and the radio's `RESP_SENT` for the
-    request gave the session its tag. A SUBSCRIBE or UNSUBSCRIBE reply
-    taken as a status reply is still reported as a status.
+- **A push or subscription reply lands as a login reply.** The companion
+  matches a pending login reply by the node's 4-byte key prefix only
+  (companion `MyMesh.cpp` `onContactResponse`), not by tag. If the node sends
+  a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while a login to it is
+  pending, the companion delivers it as the login reply. The radio then stops
+  waiting for the real reply, so the login fails:
+  - Usually it becomes a failed login.
   - When the byte after its tag is 0, it becomes a *successful* login. That
     happens when a push timestamp's low byte is 0, when a granted lifetime's
     low byte is 0 (256 s, 512 s, …), and on every UNSUBSCRIBE reply. Its
@@ -175,8 +162,13 @@ one's reply. Requests to different nodes don't wait for each other.
     is rejected; log in again.
 
   Avoid logging in again on a node while it is pushing or a subscribe or
-  unsubscribe to it is in flight, and avoid polling its status while a
-  subscribe or unsubscribe is in flight.
+  unsubscribe to it is in flight.
+
+  Status requests aren't affected. The companion has the same key-prefix
+  match for `CMD_SEND_STATUS_REQ`, so `sendStatusReq` sends `GET_STATUS` as a
+  binary request instead (the same bytes on the air), whose reply the
+  companion matches by tag. A push that arrives first still reaches
+  `telemetryPush`.
 
 ## Expiry and renewal
 

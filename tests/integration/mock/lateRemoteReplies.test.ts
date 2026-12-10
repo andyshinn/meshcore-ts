@@ -25,7 +25,9 @@ import { advanceUntil, type Connected, connect, keyOf, settle, test } from './su
 // - status and login responses are matched by the repeater's key only
 //   (`memcmp(&pending_status, contact.id.pub_key, 4)`, "legacy matching
 //   scheme"), so a late one is pushed as the newer request's
-//   STATUS_RESPONSE / LOGIN_SUCCESS;
+//   STATUS_RESPONSE / LOGIN_SUCCESS. The session sends status requests as
+//   binary requests instead (#124), so their replies take the tagged path;
+//   logins still go by key;
 // - CLI replies are plain contact messages with nothing to match.
 
 const ADMIN_REPLY_TIMEOUT_MS = 20_000;
@@ -179,6 +181,40 @@ describe('tag-matched responses', () => {
   });
 });
 
+// #124: every mesh request clears the radio's pending ones, so with a status
+// request sent as CMD_SEND_STATUS_REQ, an earlier request's reply from the
+// same node that landed while the status was pending was key-matched as the
+// status, its tag stripped: the earlier request timed out and the status
+// carried its bytes. As a binary request, the status is matched by tag and the
+// earlier reply comes over unmatched under its own tag.
+describe('a reply that lands while a status request is pending (#124)', () => {
+  test('still answers its own request, and the status is its own', async ({ world, radio, transport }) => {
+    const { session, key, hill, events } = await loggedIn({ world, radio, transport });
+    scriptRequests(hill, REQ_TYPE.GET_OWNER_INFO, ['owner'], [6_000]);
+    const built: string[] = [];
+    hill.requestHandlers.set(REQ_TYPE.GET_STATUS, (req, node) => {
+      const reply = handleStatusReq(req, node);
+      if (!reply) throw new Error('no status reply');
+      built.push(toHex(reply));
+      return { reply, delay: 9_000 };
+    });
+
+    const owner = track(session.sendBinaryRequest(key, Buffer.from([REQ_TYPE.GET_OWNER_INFO])));
+    await settle(1_000);
+    await expect(session.sendStatusReq(key)).resolves.toEqual({ ok: true });
+    await advanceUntil(() => owner.settled && events.of('repeaterStatus').length > 0, {
+      what: 'both replies',
+      timeoutMs: ADMIN_REPLY_TIMEOUT_MS,
+    });
+
+    expect(text(owner.value)).toBe('owner');
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
+    const reported = events.of('repeaterStatus').map(([s]) => s.payloadHex);
+    expect(reported).toHaveLength(1);
+    expect(reported[0].startsWith(built[0])).toBe(true);
+  });
+});
+
 describe('key-matched responses', () => {
   /** A status request whose snapshot the repeater builds now (its uptime included) and sends `delayMs` late. */
   function scriptStatus(hill: RepeaterNode, delayMs: number[]): string[] {
@@ -200,38 +236,23 @@ describe('key-matched responses', () => {
     await settle(10_000);
   }
 
-  // Recorded behaviour. Firmware matches the first request's late snapshot to
-  // the second request by key and pushes it as STATUS_RESPONSE; the session
-  // cannot tell, and reports the older snapshot as the second request's. Not a
-  // session bug: nothing in the push says which request it answers. The second
-  // request's own snapshot follows (see the next test).
-  test("a late status snapshot is reported as the newer request's", async ({ world, radio, transport }) => {
+  // Status requests go out as CMD_SEND_BINARY_REQ (#124), so the companion
+  // matches their replies by tag, not by key. The first request's late
+  // snapshot comes over unmatched under its own tag, which the session dropped
+  // when the second request superseded it, so only the newer snapshot is
+  // reported. (Sent as CMD_SEND_STATUS_REQ, the late snapshot was key-matched
+  // to the second request and reported as its reply.)
+  test("a late status snapshot is not reported as the newer request's", async ({ world, radio, transport }) => {
     const { session, key, hill, events } = await loggedIn({ world, radio, transport });
     const built = scriptStatus(hill, [10_000, 5_000]);
 
     await twoStatusRequests(session, key);
 
     expect(built).toHaveLength(2);
-    const reported = events.of('repeaterStatus').map(([s]) => s);
-    expect(reported).toHaveLength(2);
-    expect(reported[0].payloadHex.startsWith(built[0])).toBe(true);
-  });
-
-  // Regression (minor). The second request's own snapshot then reaches the
-  // session too, as the unmatched PUSH_BINARY_RESPONSE at the end of
-  // `onContactResponse`, carrying the tag the radio returned in that
-  // request's RESP_SENT ("app needs to match this to RESP_CODE_SENT.tag").
-  // The session used to drop it, so the newest snapshot was lost and the
-  // stale one stood. It now matches the status request's RESP_SENT tag.
-  test("the newer status request's own snapshot is reported too", async ({ world, radio, transport }) => {
-    const { session, key, hill, events } = await loggedIn({ world, radio, transport });
-    const built = scriptStatus(hill, [10_000, 5_000]);
-
-    await twoStatusRequests(session, key);
-
-    expect(radio).toHavePushed('BINARY_RESPONSE');
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
     const reported = events.of('repeaterStatus').map(([s]) => s.payloadHex);
-    expect(reported.at(-1)?.startsWith(built[1])).toBe(true);
+    expect(reported).toHaveLength(1);
+    expect(reported[0].startsWith(built[1])).toBe(true);
   });
 
   // Recorded behaviour. The admin login's success arrives after the session

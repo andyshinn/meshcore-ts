@@ -423,15 +423,16 @@ describe('sensor telemetry subscription (fw-1.18)', () => {
   });
 });
 
-// #124: the companion matches a pending GET_STATUS by the node's 4-byte key
-// prefix only and strips the first 4 bytes of whatever that node sends next
-// (companion MyMesh.cpp onContactResponse). A push that arrives first becomes
-// the STATUS_RESPONSE, without its push tag; the real status reply then comes
-// as an unmatched PUSH_BINARY_RESPONSE under the request's tag.
-describe('a push that arrives in place of a status reply (#124)', () => {
+// #124: sent as CMD_SEND_STATUS_REQ, a status request is matched by the node's
+// 4-byte key prefix only, and the companion strips the first 4 bytes of
+// whatever that node sends next (companion MyMesh.cpp onContactResponse), so a
+// push that arrived first became the STATUS_RESPONSE, without its push tag.
+// The session sends it as CMD_SEND_BINARY_REQ, matched by tag, so the push
+// comes over unmatched under its push tag.
+describe('a push that arrives while a status request is pending (#124)', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
 
-  test('is emitted as telemetryPush, and the real status is still reported', async ({ world, radio, transport }) => {
+  test('is emitted as telemetryPush, and the status is reported', async ({ world, radio, transport }) => {
     const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
     // The status reply leaves 15 s late, so the next push overtakes it.
     const built: string[] = [];
@@ -449,15 +450,15 @@ describe('a push that arrives in place of a status reply (#124)', () => {
     hill.state.battMv = 3900;
     await settle(50_000);
     expect(await session.sendStatusReq(key)).toEqual({ ok: true });
+    await advanceUntil(() => pushes().length === 2, { what: 'the second push', timeoutMs: 15_000, stepMs: 100 });
+    expect(events.of('repeaterStatus')).toEqual([]);
     await advanceUntil(() => events.of('repeaterStatus').length > 0, {
       what: 'the status reply',
       timeoutMs: 20_000,
       stepMs: 100,
     });
 
-    expect(radio).toHavePushed('STATUS_RESPONSE');
-    expect(radio).toHavePushed('BINARY_RESPONSE');
-    expect(pushes()).toHaveLength(2);
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
     expect(pushes()[1]).toMatchObject({ contactKey: key, pushTagHex: sub.pushTagHex });
     expect(pushes()[1].fields[0]).toMatchObject({ channel: 1, name: 'Voltage', value: 3.9 });
     const statuses = events.of('repeaterStatus').map(([s]) => s);
@@ -465,5 +466,6 @@ describe('a push that arrives in place of a status reply (#124)', () => {
     expect(statuses).toHaveLength(1);
     expect(statuses[0].payloadHex.startsWith(built[0])).toBe(true);
     expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 3.9 });
+    expect(pushes()).toHaveLength(2);
   });
 });

@@ -11,15 +11,20 @@ carry behaviour changes.
 
 ### Fixed
 
-- **A telemetry push taken as a status reply is no longer reported as
-  `repeaterStatus`.** The companion matches a pending `GET_STATUS` by the
-  node's key prefix only and strips the push tag, so a push that arrived
-  while a status request to the same node was pending came back as a status
-  snapshot decoded from push bytes. The session now recognises the push by
-  its shape (every push starts with the node's voltage on channel 1) and
-  emits it as `telemetryPush` under the node's push tag, or drops it when
-  the tag is no longer routed. The real status reply still arrives under the
-  request's tag and is reported as before.
+- **A telemetry push, or another reply from the node, no longer takes a
+  status reply's place.** `sendStatusReq` now sends `GET_STATUS` with
+  `CMD_SEND_BINARY_REQ` instead of `CMD_SEND_STATUS_REQ`. The request on the
+  air is byte for byte the same, but the companion now matches the reply by
+  its tag rather than by the node's key prefix. Before, whatever the node
+  sent next while a status request was pending was handed over as the status,
+  its first 4 bytes stripped: a push from a subscribed node (reported as a
+  `repeaterStatus` decoded from push bytes), or a late reply to an earlier
+  request (which then timed out). Pushes now reach `telemetryPush` and
+  earlier requests get their replies. The `repeaterStatus` event is
+  unchanged, and a `PUSH_STATUS_RESPONSE` from another app's
+  `CMD_SEND_STATUS_REQ` is still reported. An older status request's late
+  snapshot is no longer reported as a newer request's.
+  `Protocol.buildStatusReqData` builds the request body.
   ([#124](https://github.com/andyshinn/meshcore-ts/issues/124))
 
 ## 0.12.0
