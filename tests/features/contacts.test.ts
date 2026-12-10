@@ -722,6 +722,26 @@ describe('contacts bulk sync: the window always closes', () => {
     expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
   });
 
+  it('does not settle a new iteration a snapshot listener started during the flush', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    let restarted = false;
+    session.events.on('contacts', () => {
+      if (restarted) return;
+      restarted = true;
+      // A replayed START, then one record: same walk, same count as before.
+      deliver(transport, contactsStart(4));
+      deliver(transport, contactFrame('bb'.repeat(32), 'Bob'));
+    });
+    deliver(transport, contactsStart(3));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    await vi.advanceTimersByTimeAsync(10_500);
+
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 4 });
+    await vi.advanceTimersByTimeAsync(11_000); // the new iteration's own watchdog
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+  });
+
   it('logs a non-Error thrown by a syncProgress listener', async () => {
     vi.useFakeTimers();
     const warn = vi.fn();

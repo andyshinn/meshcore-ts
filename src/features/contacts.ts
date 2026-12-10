@@ -463,6 +463,10 @@ export interface ContactsIterRuntime {
   iterWalk: ContactsWalk | null;
   /** An END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
   shortEndTimer: ReturnType<typeof setTimeout> | null;
+  /** Bumped by every RESP_CONTACTS_START, so the idle watchdog can tell the
+   *  iteration it watched from one a listener started during its flush (a
+   *  replayed START can reuse the same walk and record count). */
+  iterSeq: number;
 }
 
 export function createContactsIterRuntime(): ContactsIterRuntime {
@@ -487,6 +491,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     nextWalk: null,
     iterWalk: null,
     shortEndTimer: null,
+    iterSeq: 0,
   };
 }
 
@@ -528,6 +533,7 @@ function armBulkWatchdog(ctx: FeatureContext): void {
     // is not this timer's to settle.
     const walk = rt.iterWalk;
     const done = rt.iterCount;
+    const seq = rt.iterSeq;
     ctx.log.warn(`contacts walk went silent at ${done}/${rt.iterTotal} — ending it incomplete`);
     // Detached from any consumer call, so a throwing listener here would be an
     // uncaught exception in a timer callback. Log it instead, like the other
@@ -542,7 +548,7 @@ function armBulkWatchdog(ctx: FeatureContext): void {
         // started after an advert) would leave it mid-count with no sign the
         // walk is over (#128). The counters stay: the iteration is still open,
         // so a late END or a resumed stream carries on from here.
-        if (rt.iterOpen && rt.iterWalk === walk && rt.iterCount === done) {
+        if (rt.iterOpen && rt.iterSeq === seq && rt.iterWalk === walk && rt.iterCount === done) {
           ctx.contactsSync({ phase: 'done', done });
         }
       } catch (err) {
@@ -550,7 +556,9 @@ function armBulkWatchdog(ctx: FeatureContext): void {
       } finally {
         // The radio went silent mid-walk: stop making callers wait on it, and
         // let the next walk go. The iteration itself stays open (see `iterOpen`).
-        if (walk) endWalk(ctx, walk);
+        // A START during the flush superseded it: its own END or watchdog
+        // releases the walk then.
+        if (walk && rt.iterSeq === seq) endWalk(ctx, walk);
       }
     }
   }, CONTACTS_BULK_IDLE_MS);
@@ -1369,6 +1377,7 @@ export const contactsFeature: Feature = {
       // Any START begins a new walk on the radio, decodable or not.
       const it = ctx.rt.contactsIter;
       it.iterCount = 0;
+      it.iterSeq += 1;
       // The radio answers in order, so this START is the walk in flight's,
       // if it is still owed one. A START nobody asked for (a replay) restarts
       // the iteration under the walk it already belonged to.
