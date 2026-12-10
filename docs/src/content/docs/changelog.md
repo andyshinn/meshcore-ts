@@ -415,7 +415,8 @@ See **For consumers**._
   `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
   count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
   `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater, room
-  server or sensor dropped an inbound text that failed its UTF-8 check.
+  server or sensor dropped an inbound text that failed its UTF-8 and padding
+  check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
   again if you still want pushes.

@@ -553,7 +553,7 @@ interface StatDescriptor {
 // Firmware ≥ v1.19 saturates the u16 dup counters at 65535 instead of letting
 // the u32 table counts wrap (simple_repeater/MyMesh.cpp:313-314), and sets
 // err_events bit 8 (ERR_EVENT_DIAG1, Dispatcher.h:113) when it dropped an
-// inbound text that failed its UTF-8 check (MyMesh.cpp:837-839). Room servers
+// inbound text that failed its UTF-8 and padding check (MyMesh.cpp:837-839). Room servers
 // (simple_room_server/MyMesh.cpp:452-454) and sensors
 // (simple_sensor/SensorMesh.cpp:736-738) set the same bit at the same check.
 const STATUS_FIELDS: StatDescriptor[] = [
