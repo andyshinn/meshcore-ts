@@ -423,7 +423,9 @@ export interface ContactsIterRuntime {
   /** Snapshot emits requested while `bulk` was set, flushed on close. */
   pendingContacts: boolean;
   pendingDiscovered: boolean;
-  /** Idle watchdog that force-closes a window the radio never terminated. */
+  /** Idle watchdog that force-closes a window the radio never terminated.
+   *  Also armed by records of an iteration it already gave up, should the
+   *  radio resume it, so a second stall settles progress too. */
   bulkWatchdog: ReturnType<typeof setTimeout> | null;
   /** Distinct keys the open walk itself streamed. Completeness is judged on
    *  these alone: a getContactByKey reply proves the radio stores a contact
@@ -461,6 +463,10 @@ export interface ContactsIterRuntime {
   iterWalk: ContactsWalk | null;
   /** An END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
   shortEndTimer: ReturnType<typeof setTimeout> | null;
+  /** Bumped by every RESP_CONTACTS_START, so the idle watchdog can tell the
+   *  iteration it watched from one a listener started during its flush (a
+   *  replayed START can reuse the same walk and record count). */
+  iterSeq: number;
 }
 
 export function createContactsIterRuntime(): ContactsIterRuntime {
@@ -485,6 +491,7 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     nextWalk: null,
     iterWalk: null,
     shortEndTimer: null,
+    iterSeq: 0,
   };
 }
 
@@ -510,26 +517,56 @@ export function emitDiscovered(ctx: FeatureContext): void {
 }
 
 /** (Re)arm the idle watchdog so a radio that stops mid-iteration can't strand
- *  consumers on a stale list. */
+ *  consumers on a stale list. When it fires, the walk ends the way an END
+ *  would leave it for consumers: snapshots flushed, `syncProgress` settled at
+ *  `{ done, total: done }` (the records actually delivered), waiters released.
+ *  It never emits `contactsSynced`, which is how an app tells a walk the
+ *  watchdog cut short from a complete one. A stream that resumes afterwards
+ *  re-arms it, so a second stall settles progress again. */
 function armBulkWatchdog(ctx: FeatureContext): void {
   const rt = ctx.rt.contactsIter;
   if (rt.bulkWatchdog) clearTimeout(rt.bulkWatchdog);
   rt.bulkWatchdog = setTimeout(() => {
     rt.bulkWatchdog = null;
-    ctx.log.warn('contacts bulk window timed out — flushing coalesced snapshots');
+    // The iteration this timer watched. A listener below can run frames
+    // synchronously (a late END, a new START); anything they finish or start
+    // is not this timer's to settle.
+    const walk = rt.iterWalk;
+    const done = rt.iterCount;
+    const seq = rt.iterSeq;
+    ctx.log.warn(`contacts walk went silent at ${done}/${rt.iterTotal} — ending it incomplete`);
     // Detached from any consumer call, so a throwing listener here would be an
     // uncaught exception in a timer callback. Log it instead, like the other
     // timers in this file.
     try {
       closeContactsBulk(ctx);
     } catch (err) {
-      ctx.log.warn(`contacts bulk flush failed: ${(err as Error).message}`);
+      ctx.log.warn(`contacts bulk flush failed: ${errorMessage(err)}`);
     } finally {
-      // The radio went silent mid-walk: stop making callers wait on it, and let
-      // the next walk go. The iteration itself stays open (see `iterOpen`).
-      if (rt.iterWalk) endWalk(ctx, rt.iterWalk);
+      try {
+        // Settle the progress bar, or a walk nobody awaits (one the library
+        // started after an advert) would leave it mid-count with no sign the
+        // walk is over (#128). The counters stay: the iteration is still open,
+        // so a late END or a resumed stream carries on from here.
+        if (rt.iterOpen && rt.iterSeq === seq && rt.iterWalk === walk && rt.iterCount === done) {
+          ctx.contactsSync({ phase: 'done', done });
+        }
+      } catch (err) {
+        ctx.log.warn(`contacts progress update failed: ${errorMessage(err)}`);
+      } finally {
+        // The radio went silent mid-walk: stop making callers wait on it, and
+        // let the next walk go. The iteration itself stays open (see `iterOpen`).
+        // A START during the flush superseded it: its own END or watchdog
+        // releases the walk then.
+        if (walk && rt.iterSeq === seq) endWalk(ctx, walk);
+      }
     }
   }, CONTACTS_BULK_IDLE_MS);
+}
+
+/** A thrown value's message, for a log line. Listeners can throw anything. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** Open the snapshot-coalescing window and arm the watchdog. A second
@@ -1340,6 +1377,7 @@ export const contactsFeature: Feature = {
       // Any START begins a new walk on the radio, decodable or not.
       const it = ctx.rt.contactsIter;
       it.iterCount = 0;
+      it.iterSeq += 1;
       // The radio answers in order, so this START is the walk in flight's,
       // if it is still owed one. A START nobody asked for (a replay) restarts
       // the iteration under the walk it already belonged to.
@@ -1405,7 +1443,9 @@ export const contactsFeature: Feature = {
         }
         ingestContact(ctx, record, 'sync');
         ctx.rt.contactsIter.iterCount += 1;
-        if (ctx.rt.contactsIter.bulk) armBulkWatchdog(ctx);
+        // Also while the window is closed but the iteration open: the watchdog
+        // gave the walk up and the radio resumed it, and may stall again.
+        if (ctx.rt.contactsIter.bulk || ctx.rt.contactsIter.iterOpen) armBulkWatchdog(ctx);
         // Self-heal if the radio's CONTACTS_START total was optimistic (or
         // never arrived): never let `done` exceed `total`, which would render
         // as e.g. "41/40" in the footer.

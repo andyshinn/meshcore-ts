@@ -136,6 +136,17 @@ carry behaviour changes.
   same waiters when it drops a reply, so the discovery leaves no tombstone.
   ([#119](https://github.com/andyshinn/meshcore-ts/issues/119))
 
+- **A contact walk the radio goes silent on now reports a settled
+  `syncProgress`.** When the 10 s idle watchdog ends a walk that stopped
+  mid-list, the session now emits `syncProgress` with `contacts: { done,
+  total: done }`, the same settled shape a normal end produces, counting the
+  records actually delivered. Before, the bar stayed mid-count, and for a
+  walk the library started itself (after an advert) the app had no sign the
+  walk was over. A walk cut short still emits no `contactsSynced`, which is
+  how to tell it from a complete one. A walk the radio resumes after that is
+  watched again, so a second stall settles progress too.
+  ([#128](https://github.com/andyshinn/meshcore-ts/issues/128))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

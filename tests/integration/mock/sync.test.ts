@@ -1,3 +1,4 @@
+import { AUTO_ADD, type MockRadio } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect, onTestFinished } from 'vitest';
 import { MeshCoreSession } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, test } from './support/mockRadio';
@@ -254,5 +255,99 @@ describe('a contact stream that never arrives', () => {
     expect(session.state.getChannels().map((c) => c.name)).toEqual(['Public']);
     expect(radio).toHaveReceivedCommand('SYNC_NEXT_MESSAGE');
     expect(logs.filter((l) => l.level === 'error')).toEqual([]);
+  });
+});
+
+// A walk the radio goes silent on partway: START and the first record arrive,
+// then nothing (no more records, no END). The session's 10 s idle watchdog
+// ends it. Modelled by wrapping the mock's GET_CONTACTS handler, because the
+// mock has no fault that stalls a reply stream mid-list
+// (andyshinn/meshcore-mock-radio#75).
+function stallContactsAfter(radio: MockRadio, records: number): void {
+  const stock = radio.handlers.GET_CONTACTS;
+  if (!stock) throw new Error('mock has no GET_CONTACTS handler');
+  radio.handlers = {
+    ...radio.handlers,
+    GET_CONTACTS: (cmd, ctx) => {
+      let sent = 0;
+      const reply: typeof ctx.reply = (frame) => {
+        const type = frame instanceof Uint8Array ? null : frame.type;
+        if (type === 'END_OF_CONTACTS') return;
+        if (type === 'CONTACT') {
+          sent += 1;
+          if (sent > records) return;
+        }
+        ctx.reply(frame);
+      };
+      // The handler context is frozen: hand the stock handler a view of it
+      // with only `reply` swapped.
+      return stock(cmd, Object.create(ctx, { reply: { value: reply } }));
+    },
+  };
+}
+
+describe('a contact walk the radio goes silent on (#128)', () => {
+  test('getContacts(): progress settles at what was delivered, with no contactsSynced', async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    radio.knows(world.companion({ name: 'Alice' }), world.companion({ name: 'Bob' }), world.companion({ name: 'Carol' }));
+    const { session, events } = await connect({ radio, transport });
+    expect(session.getSyncProgress().contacts).toEqual({ done: 3, total: 3 });
+    events.clear();
+
+    stallContactsAfter(radio, 1);
+    const result = session.getContacts();
+    await advanceUntil(() => events.of('contactUpserted').length >= 1, { what: 'the first record' });
+    // Mid-walk: one of the three the START declared.
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 3 });
+
+    let settled = false;
+    void result.then(() => {
+      settled = true;
+    });
+    await advanceUntil(() => settled, { what: 'the idle watchdog to end the walk' });
+    expect(events.of('syncProgress').at(-1)?.[0]).toEqual({
+      phase: 'done',
+      channels: { done: 40, total: 40 },
+      contacts: { done: 1, total: 1 },
+    });
+    expect(events.of('contactsSynced')).toEqual([]);
+    expect(events.of('contactRemoved')).toEqual([]);
+    expect(session.state.getContacts()).toHaveLength(3);
+  });
+
+  test('a walk the library started after an advert also settles progress', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    const bob = world.companion({ name: 'Bob' });
+    const hill = world.repeater({ name: 'Hilltop' });
+    radio.knows(alice, bob);
+    radio.state.prefs.autoaddConfig = AUTO_ADD.REPEATER;
+    const { session, events } = await connect({ radio, transport });
+    expect(session.state.getAutoAddConfig()).toMatchObject({ repeater: true });
+    events.clear();
+    radio.frameLog.mark('handshake done');
+
+    // The radio reports Hilltop as not stored (PUSH_NEW_ADVERT) although its
+    // auto-add config says repeaters are, so the session walks the contacts
+    // on its own to find out. Nobody awaits that walk.
+    stallContactsAfter(radio, 1);
+    radio.hears(hill, { as: 'new-advert' });
+    await advanceUntil(() => radio.frameLog.since().some((f) => f.dir === 'in' && f.type === 'GET_CONTACTS'), {
+      what: 'the library-started GET_CONTACTS',
+    });
+    await advanceUntil(() => session.getSyncProgress().contacts.total === 2, { what: 'the walk START' });
+
+    await advanceUntil(
+      () => {
+        const c = session.getSyncProgress().contacts;
+        return c.done === c.total;
+      },
+      { what: 'progress to settle' },
+    );
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+    expect(events.of('contactsSynced')).toEqual([]);
+    expect(events.of('contactRemoved')).toEqual([]);
   });
 });
