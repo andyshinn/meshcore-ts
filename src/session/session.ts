@@ -2585,7 +2585,8 @@ export class MeshCoreSession {
    *  `repeaterTelemetry`. Rejects with ProtocolError on RESP_ERR — firmware
    *  without self telemetry answers ERR_CODE_UNSUPPORTED_CMD and the message
    *  says "unsupported" — and ProtocolTimeoutError after `timeoutMs`
-   *  (default `Models.SELF_TELEMETRY_TIMEOUT_MS`). */
+   *  (default `Models.SELF_TELEMETRY_TIMEOUT_MS`). Throws RangeError, before
+   *  sending, unless `timeoutMs` is a number from 0 to 2147483647. */
   async requestSelfTelemetry(opts: { timeoutMs?: number } = {}): Promise<Buffer> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return repeaterAdmin.requestSelfTelemetry(this.ctx, opts.timeoutMs);
@@ -2614,7 +2615,8 @@ export class MeshCoreSession {
    *  command answers ERR_CODE_UNSUPPORTED_CMD and the message says
    *  "unsupported"), ProtocolTimeoutError after `timeoutMs` (default
    *  `Models.LOCAL_CLI_TIMEOUT_MS`), `signal.reason` on abort, or an Error when
-   *  no radio is attached. */
+   *  no radio is attached. Throws RangeError before sending unless
+   *  `timeoutMs` is a number from 0 to 2147483647. */
   async runCli(command: string, opts: companionCli.LocalCliOptions = {}): Promise<string> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.runCli(this.ctx, command, opts);
@@ -2823,7 +2825,9 @@ export class MeshCoreSession {
    *  aborts the wait: the promise rejects with `signal.reason` (an AbortError
    *  for a plain `abort()`) and a late reply is dropped. Rejects with
    *  ProtocolError when the radio refuses to send (RESP_ERR NOT_FOUND: the
-   *  contact isn't on the radio; TABLE_FULL: the send failed). */
+   *  contact isn't on the radio; TABLE_FULL: the send failed), and with
+   *  RangeError, before sending, unless `opts.timeoutMs` is a number from 0
+   *  to 2147483647. */
   async sendBinaryRequest(
     contactKey: string,
     reqData: Buffer,
@@ -2845,8 +2849,10 @@ export class MeshCoreSession {
    *  (`reboot`, `poweroff`, `clkreboot`, `start ota`) — those resolve `''` as
    *  soon as the radio confirms the send. `timeoutMs` and `signal` bound the
    *  wait; the defaults are `Models.CLI_REPLY_TIMEOUT_MS` and
-   *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command with a control character other
-   *  than tab, LF or CR rejects up front: firmware ≥ v1.19 drops it unanswered. */
+   *  `Models.ADMIN_SENT_TIMEOUT_MS`; a `timeoutMs` that is not a number from 0
+   *  to 2147483647 rejects with RangeError before sending. A command with a
+   *  control character other than tab, LF or CR rejects up front: firmware
+   *  ≥ v1.19 drops it unanswered. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
     this.assertStarted();
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);

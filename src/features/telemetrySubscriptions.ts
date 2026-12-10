@@ -20,6 +20,7 @@ import {
   type SubscriptionEntry,
   TELEMETRY_TAG_GUARD_MS,
 } from './telemetryPushes';
+import { checkTimeoutMs } from './timeoutOption';
 
 // REQ_TYPE_SUBSCRIBE / REQ_TYPE_UNSUBSCRIBE over CMD_SEND_BINARY_REQ, plus the
 // session-side bookkeeping: expiry, opt-in auto-renew. Wire format and
@@ -63,20 +64,6 @@ export interface UnsubscribeTelemetryOptions {
   /** As {@link SubscribeTelemetryOptions.replyTimeoutMs}. */
   replyTimeoutMs?: number;
   signal?: AbortSignal;
-}
-
-/** The longest `replyTimeoutMs` a timer can hold: setTimeout fires at once
- *  for anything longer (as it does for NaN or a negative delay). */
-const MAX_REPLY_TIMEOUT_MS = 0x7fffffff;
-
-/** Throw RangeError unless `replyTimeoutMs` is unset or a usable delay. */
-function checkReplyTimeout(replyTimeoutMs: number | undefined): void {
-  if (replyTimeoutMs === undefined) return;
-  if (typeof replyTimeoutMs !== 'number' || !(replyTimeoutMs >= 0 && replyTimeoutMs <= MAX_REPLY_TIMEOUT_MS)) {
-    throw new RangeError(
-      `replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${typeof replyTimeoutMs === 'number' ? replyTimeoutMs : typeof replyTimeoutMs}`,
-    );
-  }
 }
 
 function snapshot(entry: SubscriptionEntry): TelemetrySubscription {
@@ -340,7 +327,7 @@ export function subscribeTelemetry(
     if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
       throw new RangeError(`subscription timeout must be at least 1 second, got ${timeoutSecs}`);
     }
-    checkReplyTimeout(opts.replyTimeoutMs);
+    checkTimeoutMs('replyTimeoutMs', opts.replyTimeoutMs);
     // Validate before anything is queued or goes on the air.
     buildSubscribeReqData({ pushTag: 0x80000000, timeoutSecs, minDeltas });
   } catch (err) {
@@ -535,7 +522,7 @@ export function unsubscribeTelemetry(
   // Read once, as subscribeTelemetry does.
   const opts = { replyTimeoutMs: callerOpts.replyTimeoutMs, signal: callerOpts.signal };
   try {
-    checkReplyTimeout(opts.replyTimeoutMs);
+    checkTimeoutMs('replyTimeoutMs', opts.replyTimeoutMs);
   } catch (err) {
     return Promise.reject(err);
   }

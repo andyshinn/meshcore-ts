@@ -145,7 +145,9 @@ radio simply never confirms.
 Bound or cancel a command that does expect an answer with `timeoutMs` and
 `signal`. The defaults are `Models.CLI_REPLY_TIMEOUT_MS` (waiting for a reply)
 and `Models.ADMIN_SENT_TIMEOUT_MS` (waiting for the send confirmation, with
-`expectReply: false`):
+`expectReply: false`). A `timeoutMs` that is not a number from 0 to
+2147483647 (the longest a timer can hold) rejects with `RangeError` before
+anything is sent:
 
 ```ts
 import { Models } from '@andyshinn/meshcore-ts';

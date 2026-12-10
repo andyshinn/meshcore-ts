@@ -4,6 +4,7 @@ import { LOCAL_CLI_TIMEOUT_MS } from '../model/timeouts';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
 import type { FeatureContext } from './feature';
 import { describeErrCode } from './repeaterAdmin';
+import { checkTimeoutMs } from './timeoutOption';
 
 // The companion radio's own CLI: CMD_RUN_CLI_COMMAND → RESP_CODE_CLI_REPLY
 // (firmware v1.18+, FIRMWARE_VER_CODE 14). Unlike repeaterSendCli nothing goes
@@ -44,7 +45,9 @@ export const LOCAL_CLI_UNKNOWN_COMMAND = 'Unknown command';
 
 /** Options for {@link runCli}. */
 export interface LocalCliOptions {
-  /** Wait for RESP_CODE_CLI_REPLY. Default `Models.LOCAL_CLI_TIMEOUT_MS`. */
+  /** Wait for RESP_CODE_CLI_REPLY: a number from 0 to 2147483647 (the
+   *  longest a timer can hold), else RangeError before anything is sent.
+   *  Default `Models.LOCAL_CLI_TIMEOUT_MS`. */
   timeoutMs?: number;
   /** Abort the wait; the promise rejects with `signal.reason`. Aborted before
    *  the write, nothing is sent. Aborted after, the command still runs on the
@@ -226,6 +229,9 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
  *  of that prefix and resolved with the caller's prefix restored (e.g.
  *  `'ab|Unknown command'`); the radio never sees the caller's prefix. */
 export async function runCli(ctx: FeatureContext, command: string, opts: LocalCliOptions = {}): Promise<string> {
+  // Read once: what is validated here is what the wait uses.
+  const { signal, timeoutMs = LOCAL_CLI_TIMEOUT_MS } = opts;
+  checkTimeoutMs('timeoutMs', timeoutMs);
   // Gate on DEVICE_INFO from this connection only: the session model keeps the
   // previous connection's version, and the radio may have been upgraded since.
   // 0 = not read yet on this connection: send anyway and let the firmware answer.
@@ -236,7 +242,6 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
         `the radio reports ver code ${verCode}, which has no CMD_RUN_CLI_COMMAND`,
     );
   }
-  const { signal } = opts;
   if (signal?.aborted) throw signal.reason;
   const rt = ctx.rt.companionCli;
   const { text, tag, prefix } = tagCommand(rt, command);
@@ -277,7 +282,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
     // The waiter stays armed after an abort, so the reply is consumed here.
     ctx
       .requestOrError(frame, RESP.CLI_REPLY, {
-        timeoutMs: opts.timeoutMs ?? LOCAL_CLI_TIMEOUT_MS,
+        timeoutMs,
         match: matchesTag,
         onWriteSettled: () => {
           written = true;
