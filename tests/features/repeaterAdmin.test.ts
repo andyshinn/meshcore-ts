@@ -478,6 +478,20 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     ]);
   });
 
+  it("uses the contact's kind at reply time for a tag-matched reply", async () => {
+    const { ctx, state, seen } = setup('repeater');
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+    addContact(state, { kind: 'room' }); // a contact refresh corrects the kind
+
+    const blob = Buffer.alloc(52);
+    blob.writeUInt16LE(3, 48);
+    blob.writeUInt16LE(2, 50);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', blob), ctx);
+    await flush();
+    expect(seen[0].fields.slice(-2)).toMatchObject([{ name: 'Posted' }, { name: 'Post pushes' }]);
+  });
+
   it("drops an older status request's tag-matched reply once a newer one is sent", async () => {
     const { ctx, seen } = setup();
     await sendStatusReq(ctx, `c:${PK}`);

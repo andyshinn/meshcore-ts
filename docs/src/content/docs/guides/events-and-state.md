@@ -401,7 +401,8 @@ A room server's status reply has the repeater's fields up to `Flood dups`,
 then `Posted` (posts the room has stored) and `Post pushes` (posts it has
 sent on to members) in place of `RX airtime` and `RX errors`. Both are 16-bit
 counts since the room booted; `clear stats` doesn't reset them, and they wrap
-past 65535. The session picks the
+past 65535. Room servers before v1.7.0 send a free-queue count in place of
+the noise floor, so their `Noise floor` field is that count. The session picks the
 layout from the contact's `kind`, so keep a room's contact kind correct. To
 decode a raw blob yourself, pass the kind:
 `Protocol.decodeStatusFields(Buffer.from(s.payloadHex, 'hex'), 'room')`.

@@ -585,9 +585,12 @@ const STATUS_FIELDS: StatDescriptor[] = [
 ];
 
 // A room server's `struct ServerStats` (simple_room_server/MyMesh.cpp:26-40 at
-// room-server-v1.19.0, unchanged since it began answering status requests in
-// v1.7.0) shares the repeater's first 48 bytes, then ends with two u16 post
-// counters where the repeater has RX airtime and RX errors: 52 bytes in all.
+// room-server-v1.19.0) shares the repeater's first 48 bytes, then ends with two
+// u16 post counters where the repeater has RX airtime and RX errors: 52 bytes
+// in all. Rooms have sent this layout since v1.7.0. From v1.4.0 (their first
+// status replies) to v1.6.2, byte 4 held a u16 free-queue count rather than
+// the noise floor, as on repeaters of that age; the decoder doesn't tell those
+// apart, so such a node's `Noise floor` is really that count.
 const ROOM_STATUS_FIELDS: StatDescriptor[] = [
   ...STATUS_FIELDS.filter((f) => f.offset < 48),
   { name: 'Posted', offset: 48, size: 2, read: (b, o) => b.readUInt16LE(o) }, // n_posted

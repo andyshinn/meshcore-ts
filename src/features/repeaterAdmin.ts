@@ -742,7 +742,8 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, kind: Contact
         contactKey,
         receivedAt: Date.now(),
         payloadHex: payload.toString('hex'),
-        fields: decodeStatusFields(payload, kind),
+        // The kind now, in case a contact refresh corrected it since the send.
+        fields: decodeStatusFields(payload, ctx.state.getContact(contactKey)?.kind ?? kind),
       });
     }, release)
     .catch((err) => ctx.log.debug(`status response for ${contactKey}: ${(err as Error).message}`));
