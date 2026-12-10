@@ -237,7 +237,8 @@ export const TXT_TYPE = {
   SIGNED_PLAIN: 2,
   /** A CLI command sent to another companion (TXT_TYPE_CLI_COMMAND,
    *  companion firmware ≥ v1.18). When the sender has the remote-CLI
-   *  permission the radio runs it and replies with CLI_DATA, and the app sees
+   *  permission the radio runs it itself, replying with CLI_DATA when the
+   *  command produces a reply (`reboot` never does), and the app sees
    *  nothing. Otherwise the radio queues it to the app as a message with this
    *  type, which the session surfaces on `cliCommandReceived`
    *  (companion_radio/MyMesh.cpp onCLICommandRecv). Firmware ≤ v1.17 drops an

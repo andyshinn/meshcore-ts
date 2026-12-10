@@ -476,6 +476,28 @@ describe('inbound CLI commands (txt_type CLI_COMMAND)', () => {
     expect(radio.state.prefs.nodeName).not.toBe('pwned');
   });
 
+  test('a DM queued behind a CLI command is still drained', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    // Both land in the radio's offline queue before the session connects, so
+    // the handshake drain has to pull the DM after the CLI command.
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await settle(2_000);
+    alice.dm(radio, 'and hello');
+    await settle(2_000);
+    expect(radio.state.offlineQueue).toHaveLength(2);
+
+    const { session, events } = await connect({ radio, transport });
+    await advanceUntil(() => radio.frameLog.ofType('NO_MORE_MESSAGES', 'out').length > 0, {
+      what: 'the drain to finish',
+    });
+
+    expect(radio.state.offlineQueue).toHaveLength(0);
+    expect(events.of('cliCommandReceived')).toEqual([[expect.objectContaining({ command: 'ver' })]]);
+    expect(session.state.getMessagesForKey(keyOf(alice)).map((m) => m.body)).toEqual(['and hello']);
+  });
+
   test('from a contact with remote CLI: the radio runs it and the app sees nothing', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, alice, { snr: 8, rssi: -80 });
