@@ -258,6 +258,10 @@ export class MeshCoreSession {
   /** Bumped by every start(), so work queued under one start() can tell it
    *  has been overtaken by a stop() and a later start(). */
   private startGen = 0;
+  /** Aborted by stop(), and replaced by the start() that follows, so work
+   *  that outlives a single write (a sendDmTextWithRetry retry loop) ends with
+   *  the session it started on instead of writing on the next one. */
+  private runAbort = new AbortController();
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
    *  pending awaiter. A waiter that times out stays queued for a while as a
@@ -375,7 +379,10 @@ export class MeshCoreSession {
     }
     // Only a stopped -> started transition opens a new generation; a repeated
     // start() must not strand work queued under the current one.
-    if (!this.started) this.startGen += 1;
+    if (!this.started) {
+      this.startGen += 1;
+      this.runAbort = new AbortController();
+    }
     this.started = true;
     this.transport.onData((chunk) => this.ingest(chunk));
     this.transport.onStateChange((s) => this.onTransportState(s));
@@ -460,6 +467,10 @@ export class MeshCoreSession {
     // way out here would let a following start() through mid-teardown.
     if (this.stopping) return;
     this.started = false;
+    // Ends in-flight DM retry loops now, synchronously: one waiting out an
+    // attempt would otherwise resume after a quick start() and write its next
+    // attempt on the new session.
+    this.runAbort.abort(new Error('session stopped'));
     this.stopping = true;
     try {
       this.teardownForStop();
@@ -1681,10 +1692,14 @@ export class MeshCoreSession {
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
-   *  behavior. Text sendDmText would refuse is refused up front. */
+   *  behavior. Text sendDmText would refuse is refused up front. A `stop()`
+   *  ends the retries at once: the call resolves `ok: false` with error
+   *  `session stopped`, the message goes 'failed' if nothing failed it
+   *  already, and no further attempt is written, even after a later
+   *  `start()`. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
     if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
-    return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
+    return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId, { signal: this.runAbort.signal });
   }
 
   // ---- Path management ---------------------------------------------------

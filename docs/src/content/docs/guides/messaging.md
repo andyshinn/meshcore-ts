@@ -27,6 +27,10 @@ Need retries? Use `sendDmTextWithRetry`:
 await session.sendDmTextWithRetry('c:<pubkeyhex>', 'are you there?', 'msg-2');
 ```
 
+`session.stop()` ends a retry in progress: it resolves `ok: false` with error
+`session stopped`, the message goes `'failed'`, and no further attempt is
+sent, even if the session is started again.
+
 Both refuse text longer than one packet can carry up front, resolving
 `ok: false` without writing anything: the firmware caps a DM body at 160 UTF-8
 bytes (`Features.MAX_DM_TEXT_BYTES`). Unlike a channel message, no prefix is

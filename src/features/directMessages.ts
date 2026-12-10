@@ -444,13 +444,21 @@ export async function sendDmText(
  *  before the ACK), emit a `pathLearned` event so the renderer can
  *  prompt-or-toast; the send resolves once that path is known. Text over
  *  {@link MAX_DM_TEXT_BYTES} UTF-8 bytes, or with a control character other
- *  than tab, LF or CR, is refused up front, like {@link sendDmText}. */
+ *  than tab, LF or CR, is refused up front, like {@link sendDmText}.
+ *
+ *  Aborting `opts.signal` (the session does on stop()) ends the retries: no
+ *  further attempt or path reset is written, a pending attempt stops waiting,
+ *  and the send resolves `ok: false` with the abort reason's message and is
+ *  marked 'failed' unless something already failed it. An ACK that settled
+ *  the attempt first still wins. */
 export async function sendDmTextWithRetry(
   ctx: FeatureContext,
   contactKey: string,
   text: string,
   messageId: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<{ ok: boolean; error?: string }> {
+  const { signal } = opts;
   const initial = ctx.state.getContact(contactKey);
   if (!initial) return { ok: false, error: `unknown contact ${contactKey}` };
   if (!initial.publicKeyHex || initial.publicKeyHex.length < 64) {
@@ -469,73 +477,120 @@ export async function sendDmTextWithRetry(
   const knownAttempts = hadPath ? 3 : 0;
   const floodAttempts = hadPath ? 2 : 3;
 
-  let attempt = 0;
-  // Phase 1: try the known path.
-  for (let i = 0; i < knownAttempts; i += 1) {
-    const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
-    attempt += 1;
-    if (!r.ok) continue;
-    if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS)) === 'ack') {
-      return { ok: true };
-    }
-  }
-
-  // Phase 2: drop the path on the radio, then flood.
-  if (hadPath && floodAttempts > 0) {
-    try {
-      // CMD_RESET_PATH answers RESP_OK; the sink consumes it. Local state
-      // follows only once the radio confirms, and the discovered row too, so a
-      // later full-record rewrite doesn't put the dead path back.
-      await ctx.writeAckSink(encodeResetPath(initial.publicKeyHex), (ack) => {
-        if (!ack.ok) return;
-        ctx.state.discovered.setOutPath(initial.publicKeyHex, 0xff, '');
-        const current = ctx.state.getContact(contactKey) ?? initial;
-        upsertContact(ctx, { ...current, outPathHex: undefined, hops: undefined, pathManual: false });
-      });
-    } catch (err) {
-      ctx.log.warn(`resetContactPath during retry failed: ${(err as Error).message}`);
-    }
-  }
-  for (let i = 0; i < floodAttempts; i += 1) {
-    const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
-    attempt += 1;
-    if (!r.ok) continue;
-    if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS)) === 'ack') {
-      // Firmware pushes PATH_UPDATED and then SEND_CONFIRMED back to back
-      // (BaseChatMesh::onContactPathRecv); the new path only arrives with the
-      // contact refresh that push scheduled, a round trip after the ACK.
-      await awaitContactRefresh(ctx, initial.publicKeyHex, PATH_REFRESH_WAIT_MS);
-      const post = ctx.state.getContact(contactKey);
-      const newPath = post?.outPathHex ?? '';
-      if (newPath && newPath !== initialPathHex) {
-        ctx.events.emit('pathLearned', {
-          contactKey,
-          newOutPathHex: newPath,
-          newOutPathHashSize: post?.outPathHashSize ?? ctx.state.getRadioSettings().pathHashMode,
-          previousOutPathHex: initialPathHex,
-          previousManual: initialManual,
-          learnedAt: Date.now(),
-        });
+  // The message's last reported state, so a stop that already failed it
+  // (one still waiting for RESP_SENT) doesn't see it failed twice.
+  let lastState: MessageState | undefined;
+  const track = (id: string, state: MessageState) => {
+    if (id === messageId) lastState = state;
+  };
+  const abandon = (aborted: AbortSignal) => abandonDmRetry(ctx, messageId, aborted, lastState);
+  ctx.events.on('messageState', track);
+  try {
+    let attempt = 0;
+    // Phase 1: try the known path.
+    for (let i = 0; i < knownAttempts; i += 1) {
+      if (signal?.aborted) return abandon(signal);
+      const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
+      attempt += 1;
+      if (!r.ok) continue;
+      if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS, signal)) === 'ack') {
+        return { ok: true };
       }
-      return { ok: true };
     }
-  }
 
-  // All attempts timed out — surface as 'failed' for the UI.
-  ctx.state.setMessageState(messageId, 'failed');
-  ctx.events.emit('messageState', messageId, 'failed');
-  return { ok: false, error: 'all retry attempts failed' };
+    // Phase 2: drop the path on the radio, then flood.
+    if (signal?.aborted) return abandon(signal);
+    if (hadPath && floodAttempts > 0) {
+      try {
+        // CMD_RESET_PATH answers RESP_OK; the sink consumes it. Local state
+        // follows only once the radio confirms, and the discovered row too, so a
+        // later full-record rewrite doesn't put the dead path back.
+        await ctx.writeAckSink(encodeResetPath(initial.publicKeyHex), (ack) => {
+          if (!ack.ok) return;
+          ctx.state.discovered.setOutPath(initial.publicKeyHex, 0xff, '');
+          const current = ctx.state.getContact(contactKey) ?? initial;
+          upsertContact(ctx, { ...current, outPathHex: undefined, hops: undefined, pathManual: false });
+        });
+      } catch (err) {
+        ctx.log.warn(`resetContactPath during retry failed: ${(err as Error).message}`);
+      }
+    }
+    for (let i = 0; i < floodAttempts; i += 1) {
+      if (signal?.aborted) return abandon(signal);
+      const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
+      attempt += 1;
+      if (!r.ok) continue;
+      if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS, signal)) === 'ack') {
+        // Firmware pushes PATH_UPDATED and then SEND_CONFIRMED back to back
+        // (BaseChatMesh::onContactPathRecv); the new path only arrives with the
+        // contact refresh that push scheduled, a round trip after the ACK.
+        await awaitContactRefresh(ctx, initial.publicKeyHex, PATH_REFRESH_WAIT_MS, signal);
+        const post = ctx.state.getContact(contactKey);
+        const newPath = post?.outPathHex ?? '';
+        if (newPath && newPath !== initialPathHex) {
+          ctx.events.emit('pathLearned', {
+            contactKey,
+            newOutPathHex: newPath,
+            newOutPathHashSize: post?.outPathHashSize ?? ctx.state.getRadioSettings().pathHashMode,
+            previousOutPathHex: initialPathHex,
+            previousManual: initialManual,
+            learnedAt: Date.now(),
+          });
+        }
+        return { ok: true };
+      }
+    }
+
+    // All attempts timed out — surface as 'failed' for the UI.
+    if (signal?.aborted) return abandon(signal);
+    ctx.state.setMessageState(messageId, 'failed');
+    ctx.events.emit('messageState', messageId, 'failed');
+    return { ok: false, error: 'all retry attempts failed' };
+  } finally {
+    ctx.events.off('messageState', track);
+  }
+}
+
+/** End a retry loop whose signal was aborted (the session stopped). The ACK
+ *  of an attempt already written can't be matched any more (the stop dropped
+ *  the pending ACKs), so the message is failed, unless it already reported
+ *  'failed' (the stop's own teardown fails a send still waiting for
+ *  RESP_SENT). */
+function abandonDmRetry(
+  ctx: FeatureContext,
+  messageId: string,
+  signal: AbortSignal,
+  lastState: MessageState | undefined,
+): { ok: false; error: string } {
+  const reason: unknown = signal.reason;
+  const error = reason instanceof Error ? reason.message : String(reason);
+  if (lastState !== 'failed') {
+    ctx.state.setMessageState(messageId, 'failed');
+    ctx.events.emit('messageState', messageId, 'failed');
+  }
+  return { ok: false, error };
 }
 
 /** Result of waiting on a single DM attempt: the radio confirmed delivery, or
- *  we gave up (terminal failure or timeout — both mean "retry/abort"). */
+ *  we gave up (terminal failure, timeout or abort — all mean "retry/abort"). */
 type DmOutcome = 'ack' | 'timeout';
 
 /** Resolve when `messageId` reaches a terminal state ('ack' or 'failed'),
- *  or when `timeoutMs` elapses. Used by sendDmTextWithRetry to know when an
- *  attempt has succeeded vs. when to retry. */
-function awaitDmOutcome(ctx: FeatureContext, messageId: string, timeoutMs: number): Promise<DmOutcome> {
+ *  when `timeoutMs` elapses, or when `signal` aborts. Used by
+ *  sendDmTextWithRetry to know when an attempt has succeeded vs. when to
+ *  retry (or, aborted, stop). */
+function awaitDmOutcome(
+  ctx: FeatureContext,
+  messageId: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<DmOutcome> {
+  if (signal?.aborted) return Promise.resolve('timeout');
   return new Promise((resolve) => {
+    const onAbort = () => {
+      cleanup();
+      resolve('timeout');
+    };
     const handler = (id: string, state: MessageState) => {
       if (id !== messageId) return;
       if (state === 'ack') {
@@ -552,21 +607,32 @@ function awaitDmOutcome(ctx: FeatureContext, messageId: string, timeoutMs: numbe
     }, timeoutMs);
     const cleanup = () => {
       ctx.events.off('messageState', handler);
+      signal?.removeEventListener('abort', onAbort);
       clearTimeout(timer);
     };
     ctx.events.on('messageState', handler);
+    signal?.addEventListener('abort', onAbort);
   });
 }
 
 /** Resolve once no contact refresh is scheduled or in flight for
- *  `publicKeyHex` (see scheduleContactRefresh), or after `timeoutMs`. A refresh
- *  retires its entry before ingesting the record, so `contactUpserted` for the
- *  contact is the signal to look again. */
-function awaitContactRefresh(ctx: FeatureContext, publicKeyHex: string, timeoutMs: number): Promise<void> {
+ *  `publicKeyHex` (see scheduleContactRefresh), after `timeoutMs`, or when
+ *  `signal` aborts. A refresh retires its entry before ingesting the record,
+ *  so `contactUpserted` for the contact is the signal to look again. */
+function awaitContactRefresh(
+  ctx: FeatureContext,
+  publicKeyHex: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
   const refreshTimers = ctx.rt.contactsIter.refreshTimers;
-  if (!refreshTimers.has(publicKeyHex)) return Promise.resolve();
+  if (!refreshTimers.has(publicKeyHex) || signal?.aborted) return Promise.resolve();
   const key = `c:${publicKeyHex}`;
   return new Promise((resolve) => {
+    const onAbort = () => {
+      cleanup();
+      resolve();
+    };
     const handler = (contact: Contact) => {
       if (contact.key !== key || refreshTimers.has(publicKeyHex)) return;
       cleanup();
@@ -578,9 +644,11 @@ function awaitContactRefresh(ctx: FeatureContext, publicKeyHex: string, timeoutM
     }, timeoutMs);
     const cleanup = () => {
       ctx.events.off('contactUpserted', handler);
+      signal?.removeEventListener('abort', onAbort);
       clearTimeout(timer);
     };
     ctx.events.on('contactUpserted', handler);
+    signal?.addEventListener('abort', onAbort);
   });
 }
 

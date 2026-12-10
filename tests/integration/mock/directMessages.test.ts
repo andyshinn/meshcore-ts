@@ -325,6 +325,52 @@ describe('sendDmTextWithRetry', () => {
     expect(alice.messages.map((m) => m.text)).toEqual(['first']);
   });
 
+  // #121: stop() refused each write while stopped, but a retry loop waiting
+  // out an attempt resumed after it. A start() before the next attempt was
+  // due sent that attempt on the new session.
+  test('stop() ends the retries: a quick start() does not send the next attempt', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice', ack: false });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'anyone?', 'm1');
+    await advanceUntil(() => events.of('messageState').some(([, s]) => s === 'sent'), { what: 'RESP_SENT' });
+    session.stop();
+    session.start();
+
+    // Settles at once, not after the attempt's 30 s wait.
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    // Past every attempt the loop would have made.
+    await settle(200_000);
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    // The restarted session itself still sends.
+    await expect(session.sendDmText(keyOf(alice), 'again', 'm2')).resolves.toEqual({ ok: true });
+    expect(dmSends(radio)).toHaveLength(2);
+    session.stop();
+  });
+
+  test('stop() before RESP_SENT fails the message once', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    transport.faults.replyTo('SEND_TXT_MSG', { delay: 7_000 });
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1');
+    await advanceUntil(() => dmSends(radio).length === 1, { what: 'the first attempt' });
+    session.stop();
+
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    await settle(200_000);
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([['m1', 'failed']]);
+  });
+
   test('refuses oversize text up front', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, alice, { snr: 8, rssi: -80 });
