@@ -2321,7 +2321,7 @@ export class MeshCoreSession {
       return true;
     }
     if (ack2.ok) {
-      foldGpsVars(this.ctx, { gps_interval: String(interval) });
+      if (live()) foldGpsVars(this.ctx, { gps_interval: String(interval) });
     } else {
       this.log.debug(`gps_interval not applied: ${repeaterAdmin.describeErrCode(ack2.errorCode)}`);
     }

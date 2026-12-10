@@ -205,6 +205,20 @@ describe('GPS operations are queued', () => {
     expect(emitted).toEqual([]);
   });
 
+  it("setGpsConfig's interval acked as the link drops isn't folded", async () => {
+    const cfg = session.setGpsConfig({ enabled: true, intervalSec: 120 });
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, Buffer.from([RESP.OK])); // gps:1
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sentCodes()).toEqual([CMD.SET_CUSTOM_VAR, CMD.SET_CUSTOM_VAR]);
+    deliver(transport, Buffer.from([RESP.OK])); // gps_interval:120
+    transport.setState('idle');
+    transport.setState('connected');
+    await expect(cfg).resolves.toBe(true);
+    expect(emitted).toEqual([{ enabled: true, intervalSec: 300 }]);
+    expect(session.state.getGpsConfig().intervalSec).toBe(300);
+  });
+
   it("setCustomVar('gps') acked as the link drops doesn't fold", async () => {
     const write = session.setCustomVar('gps', '1');
     await vi.advanceTimersByTimeAsync(0);
