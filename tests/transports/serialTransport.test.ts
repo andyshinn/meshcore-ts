@@ -260,7 +260,7 @@ describe('SerialTransport', () => {
       onTestFinished(() => SerialPortMock.binding.reset());
       const port = new SerialPortMock({ path: '/dev/meshcore-test', baudRate: 115200, autoOpen: false });
       const t = new SerialTransport(port);
-      expect((t as unknown as { reportsWrites: boolean }).reportsWrites).toBe(true);
+      expect((t as unknown as { writes: { reportsWrites: boolean } }).writes.reportsWrites).toBe(true);
       // Queued while closed: node-serialport holds the write until open.
       await t.send(Uint8Array.from([1]));
       const written = t.whenWritten();
@@ -299,7 +299,7 @@ describe('SerialTransport', () => {
       for (let i = 0; i < 100; i++) await t.send(Uint8Array.from([i]));
       vi.advanceTimersByTime(SERIAL_WRITE_CALLBACK_GRACE_MS);
       await t.send(Uint8Array.from([0xff]));
-      expect((t as unknown as { unwritten: Map<number, number> }).unwritten.size).toBe(1);
+      expect((t as unknown as { writes: { unwritten: Map<number, number> } }).writes.unwritten.size).toBe(1);
     });
   });
 });

@@ -2,6 +2,7 @@ import * as net from 'node:net';
 import type { TransportState } from '../model/types';
 import type { Transport } from '../ports/transport';
 import { encodeSerialFrame, SerialDeframer } from './serialFraming';
+import { isNodeWritable, WriteTracker } from './writeTracker';
 
 /**
  * Minimal structural view of a node:net Socket — satisfied by a real
@@ -9,7 +10,11 @@ import { encodeSerialFrame, SerialDeframer } from './serialFraming';
  * we only touch the few members the transport actually uses.
  */
 export interface SocketLike {
-  write(bytes: Uint8Array): unknown; // net.Socket returns boolean; ignored
+  /** net.Socket returns a boolean, ignored. `cb` runs once the bytes are
+   *  handed to the OS, or the write fails, as net.Socket's write callback
+   *  does. A socket that is not a Node.js Writable stream may ignore it; see
+   *  {@link TcpTransport.whenWritten}. */
+  write(bytes: Uint8Array, cb?: (err?: Error | null) => void): unknown;
   destroy(): unknown;
   readonly destroyed?: boolean;
   on(event: 'connect' | 'close', cb: () => void): unknown;
@@ -53,6 +58,12 @@ export class TcpTransport implements Transport {
   private dataCb?: (chunk: Uint8Array) => void;
   private stateCb?: (s: TransportState) => void;
   private state: TransportState = 'idle';
+  /** Writes to the current socket whose callbacks have not run, one tracker
+   *  per socket, so whether a socket calls write callbacks is judged on its
+   *  own and an old socket's late callback can't touch a newer socket's
+   *  writes. A socket's writes count as settled once it is released: a
+   *  destroyed socket drops what it had not handed to the OS. */
+  private writes?: WriteTracker;
   /** The in-flight dial, so a second connect() while dialing can join it. */
   private pendingConnect?: Promise<void>;
 
@@ -87,6 +98,8 @@ export class TcpTransport implements Transport {
     this.setState('connecting');
     const socket = this.createSocket(this.host, this.port);
     this.socket = socket;
+    // net.Socket always calls write callbacks; trust any Writable the same way.
+    this.writes = new WriteTracker(isNodeWritable(socket));
 
     socket.on('data', (chunk) => {
       if (this.socket !== socket) return;
@@ -161,9 +174,28 @@ export class TcpTransport implements Transport {
     });
   }
 
+  /** Resolves once the socket has queued the frame, not once its bytes left
+   *  the host: net.Socket buffers writes (and, while dialing, holds them until
+   *  the connection opens). */
   async send(bytes: Uint8Array): Promise<void> {
-    if (!this.socket) throw new Error('TcpTransport.send: not connected');
-    this.socket.write(encodeSerialFrame(bytes));
+    if (!this.socket || !this.writes) throw new Error('TcpTransport.send: not connected');
+    const write = this.writes.issue();
+    try {
+      this.socket.write(encodeSerialFrame(bytes), write.callback);
+    } catch (err) {
+      write.settle(); // nothing was queued
+      throw err;
+    }
+  }
+
+  /** Resolves when every frame passed to send() so far has been handed to the
+   *  OS (or its write failed), by the socket's write callbacks, or was dropped
+   *  because its socket closed or the dial failed. Not the radio receiving it:
+   *  the OS may still buffer the bytes. A socket that is not a Node.js
+   *  Writable stream (a custom `createSocket`) is waited on for at most
+   *  10 seconds until that socket first calls a write callback. */
+  whenWritten(): Promise<void> {
+    return this.writes?.whenWritten() ?? Promise.resolve();
   }
 
   onData(cb: (chunk: Uint8Array) => void): void {
@@ -182,6 +214,9 @@ export class TcpTransport implements Transport {
   private release(socket: SocketLike): boolean {
     if (this.socket !== socket) return false;
     this.socket = undefined;
+    // Its unsent writes are dropped with it and can no longer reach the radio.
+    this.writes?.settleAll();
+    this.writes = undefined;
     // The byte stream ended, so any buffered partial frame is now garbage.
     // Without this the stale tail splices itself into the first bytes of the
     // next connection: push() only resyncs on an INVALID header, and a partial

@@ -259,8 +259,9 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   // follow, so its tag is free at once. Otherwise it is quarantined, but only
   // once the write has finished: a timeout does not wait for the transport, and
   // a write still pending may reach the radio long after, so the hold-back
-  // must run from then. On serial that is when the port hands the bytes to the
-  // OS (Transport.whenWritten), not when send() queues them.
+  // must run from then. On serial and TCP that is when the port or socket
+  // hands the bytes to the OS (Transport.whenWritten), not when send() queues
+  // them.
   // Its own tagged reply proves the command reached the radio, so that frees
   // the tag without waiting for the write to report. A RESP_ERR carries no
   // tag (it may be a late answer to an earlier command), so it waits for it.
