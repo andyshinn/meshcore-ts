@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
 import * as net from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SocketLike } from '../../src/transports/tcpTransport';
 import { createTcpTransport, TcpTransport } from '../../src/transports/tcpTransport';
+import { WRITE_CALLBACK_GRACE_MS } from '../../src/transports/writeTracker';
 
 // Minimal node:net Socket stand-in driven by the createSocket seam: EventEmitter
 // + write()/destroy(). destroy() emits 'close' like a real socket does.
@@ -360,6 +361,170 @@ describe('TcpTransport (createSocket seam)', () => {
   });
 });
 
+/** Settled state of a promise without awaiting it. */
+async function isSettled(p: Promise<unknown>): Promise<boolean> {
+  let done = false;
+  void p.then(() => {
+    done = true;
+  });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  return done;
+}
+
+// Issue #120: send() resolves once net.Socket has queued the frame, so
+// runCli's tag hold-back needs whenWritten() to know when it left the host.
+describe('TcpTransport.whenWritten', () => {
+  // net.Socket-style fake: a Writable stream's state fields, and write
+  // callbacks that run when the test says so, in write order.
+  class CallbackSocket extends FakeSocket {
+    writableLength = 0;
+    writableHighWaterMark = 16384;
+    callbacks: ((err?: Error | null) => void)[] = [];
+    override write(bytes: Uint8Array, cb?: (err?: Error | null) => void): boolean {
+      if (cb) this.callbacks.push(cb);
+      return super.write(bytes);
+    }
+    finish(err: Error | null = null): void {
+      this.callbacks.shift()?.(err);
+    }
+  }
+
+  async function connected<S extends FakeSocket>(socket: S): Promise<TcpTransport> {
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
+    const p = t.connect();
+    socket.emit('connect');
+    await p;
+    return t;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('resolves at once with no write outstanding', async () => {
+    const t = await connected(new CallbackSocket());
+    expect(await isSettled(t.whenWritten())).toBe(true);
+  });
+
+  it('send() resolves on queueing; whenWritten() waits for the write callback', async () => {
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    expect(await isSettled(written)).toBe(false);
+    socket.finish();
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('counts a failed write as settled', async () => {
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    socket.finish(new Error('EPIPE'));
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('waits for every earlier write, but not for a later one', async () => {
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    await t.send(Uint8Array.from([2]));
+    const written = t.whenWritten();
+    await t.send(Uint8Array.from([3]));
+    socket.finish();
+    expect(await isSettled(written)).toBe(false);
+    socket.finish();
+    expect(await isSettled(written)).toBe(true);
+    expect(await isSettled(t.whenWritten())).toBe(false);
+  });
+
+  it('settles a write whose socket.write() throws, and rethrows', async () => {
+    const socket = new CallbackSocket();
+    socket.write = () => {
+      throw new Error('write after end');
+    };
+    const t = await connected(socket);
+    await expect(t.send(Uint8Array.from([1]))).rejects.toThrow(/write after end/);
+    expect(await isSettled(t.whenWritten())).toBe(true);
+  });
+
+  it('counts writes dropped by a remote close as settled', async () => {
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    socket.destroy(); // never calls back
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('counts writes dropped by close() as settled', async () => {
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    await t.close();
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('counts writes queued while dialing as settled when the dial fails', async () => {
+    const socket = new CallbackSocket();
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => socket });
+    const dial = t.connect();
+    await t.send(Uint8Array.from([1])); // net.Socket holds it until 'connect'
+    const written = t.whenWritten();
+    expect(await isSettled(written)).toBe(false);
+    socket.emit('error', new Error('ECONNREFUSED'));
+    await expect(dial).rejects.toThrow(/ECONNREFUSED/);
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it("does not let an old socket's late callback settle the next socket's write", async () => {
+    const sockets = [new CallbackSocket(), new CallbackSocket()];
+    let i = 0;
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => sockets[i++] });
+    let dial = t.connect();
+    sockets[0].emit('connect');
+    await dial;
+    await t.send(Uint8Array.from([1]));
+    sockets[0].destroy();
+
+    dial = t.connect();
+    sockets[1].emit('connect');
+    await dial;
+    await t.send(Uint8Array.from([2]));
+    const written = t.whenWritten();
+    sockets[0].finish(new Error('ERR_STREAM_DESTROYED')); // the dropped write reports late
+    expect(await isSettled(written)).toBe(false);
+    sockets[1].finish();
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('waits past the grace on a net.Socket-style socket', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const socket = new CallbackSocket();
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    vi.advanceTimersByTime(10 * WRITE_CALLBACK_GRACE_MS);
+    expect(await isSettled(written)).toBe(false);
+    socket.finish();
+    expect(await isSettled(written)).toBe(true);
+  });
+
+  it('gives up after the grace on a socket that never calls back', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const socket = new FakeSocket(); // not a Writable stream; ignores the callback
+    const t = await connected(socket);
+    await t.send(Uint8Array.from([1]));
+    const written = t.whenWritten();
+    vi.advanceTimersByTime(WRITE_CALLBACK_GRACE_MS - 1);
+    expect(await isSettled(written)).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(await isSettled(written)).toBe(true);
+  });
+});
+
 describe('TcpTransport (real localhost socket)', () => {
   let server: net.Server | undefined;
 
@@ -414,5 +579,39 @@ describe('TcpTransport (real localhost socket)', () => {
 
     await t.close();
     expect(t.getState()).toBe('idle');
+  });
+
+  it('whenWritten() waits while the peer stops reading, and settles on close()', async () => {
+    const peers: net.Socket[] = [];
+    server = net.createServer((sock) => {
+      sock.pause(); // never read: the client's kernel send buffer fills up
+      peers.push(sock);
+    });
+    const port = await new Promise<number>((resolve) => {
+      server?.listen(0, '127.0.0.1', () => {
+        const addr = server?.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+    });
+
+    const t = new TcpTransport({ host: '127.0.0.1', port });
+    await t.connect();
+    await t.send(Uint8Array.from([1]));
+    await t.whenWritten(); // the real socket calls back
+
+    // Fill the socket until a write stays queued in node.
+    const big = new Uint8Array(60_000);
+    let written: Promise<void> | undefined;
+    for (let i = 0; i < 2_000 && !written; i++) {
+      await t.send(big);
+      await new Promise((r) => setImmediate(r));
+      const w = t.whenWritten();
+      if (!(await isSettled(w))) written = w;
+    }
+    expect(written).toBeDefined();
+
+    await t.close();
+    expect(await isSettled(written as Promise<void>)).toBe(true);
+    for (const p of peers) p.destroy();
   });
 });

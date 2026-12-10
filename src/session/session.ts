@@ -796,7 +796,7 @@ export class MeshCoreSession {
             this.log.warn(`onWriteSettled threw: ${(err as Error).message}`);
           }
         };
-        // A transport whose send() resolves on queueing (serial) reports when
+        // A transport whose send() resolves on queueing (serial, TCP) reports when
         // the bytes left the host; only this callback, and only with
         // `waitWritten` (runCli's tag hold-back), waits for it.
         write

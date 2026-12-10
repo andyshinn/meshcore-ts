@@ -7,6 +7,22 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **Over TCP, a `runCli` tag's hold-back starts once the socket hands the
+  bytes to the OS.** `TcpTransport.send()` resolves once `net.Socket` has
+  queued the frame, so bytes buffered on a stalled socket could reach the
+  radio after a timed-out command's hold-back ended and its tag was reused.
+  `TcpTransport` now passes a callback to `socket.write()` and implements
+  `Transport.whenWritten()`, as `SerialTransport` does. Writes the socket drops
+  when it closes (or when a dial fails) count as written then, since they can
+  no longer reach the radio. `SocketLike.write` takes the optional callback; a
+  `createSocket` socket that is not a Node.js Writable stream is waited on for
+  at most 10 seconds until it first calls one. No command's timing changes.
+  ([#120](https://github.com/andyshinn/meshcore-ts/issues/120))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
