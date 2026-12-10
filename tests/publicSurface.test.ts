@@ -73,6 +73,8 @@ describe('public surface — top-level', () => {
   it('registers the CLI event names', () => {
     expect(pkg.Ports.EventName.CLI_SEND_STATE).toBe('cliSendState');
     expect(pkg.Ports.EventName.CLI_UNMATCHED).toBe('cliUnmatched');
+    expect(pkg.Ports.EventName.CLI_COMMAND_RECEIVED).toBe('cliCommandReceived');
+    expect(pkg.Protocol.TXT_TYPE.CLI_COMMAND).toBe(3);
   });
 
   it('registers the contact delta + sync event names', () => {

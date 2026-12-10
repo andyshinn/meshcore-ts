@@ -1,6 +1,7 @@
 import { toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
-import { advanceUntil, connect, keyOf, test } from './support/mockRadio';
+import { Protocol } from '../../../src/index.js';
+import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Companion firmware v1.17.1 (FIRMWARE_VER_CODE 13) against the session. The
 // session branches on firmware version in one place: DEVICE_INFO's ver code
@@ -188,6 +189,23 @@ describe('fw-1.17 remote admin', () => {
     expect(radio).toHaveReceivedCommand('SEND_TXT_MSG', { txtType: 1, text: 'ver' });
     expect(radio).not.toHaveReceivedCommand('RUN_CLI_COMMAND');
     expect(radio).not.toHaveReceivedCommand('SEND_TXT_MSG', { txtType: 3 });
+  });
+
+  // A 1.17 companion has no CLI_COMMAND branch (upstream companion-v1.17.0
+  // src/helpers/BaseChatMesh.cpp: "unsupported message type"): an inbound
+  // txt_type 3 is dropped, so the app never sees it.
+  test('an inbound CLI_COMMAND is dropped by the radio, so no cliCommandReceived', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await settle(2_000);
+
+    expect(radio).not.toHavePushed('MSG_WAITING');
+    expect(events.of('cliCommandReceived')).toEqual([]);
+    expect(session.state.getMessagesForKey(keyOf(alice))).toEqual([]);
   });
 
   // A 1.17 sensor answers GET_TELEMETRY_DATA with voltage and its sensors but

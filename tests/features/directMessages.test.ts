@@ -1118,3 +1118,77 @@ describe('directMessages: unmatched CLI replies', () => {
     expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(1);
   });
 });
+
+describe('directMessages: inbound CLI commands (txt_type CLI_COMMAND)', () => {
+  // RESP_CONTACT_MSG_RECV_V3 / RESP_CONTACT_MSG_RECV with txt_type=CLI_COMMAND.
+  function cliCommandFrameV3(senderPrefixHex: string, command: string, ts = 1_700_000_000): Buffer {
+    const text = Buffer.from(command, 'utf8');
+    const frame = Buffer.alloc(16 + text.length);
+    frame[0] = 0x10;
+    Buffer.from(senderPrefixHex, 'hex').copy(frame, 4);
+    frame[10] = 0xff;
+    frame[11] = TXT_TYPE.CLI_COMMAND;
+    frame.writeUInt32LE(ts, 12);
+    text.copy(frame, 16);
+    return frame;
+  }
+  function cliCommandFrameV1(senderPrefixHex: string, command: string, ts = 1_700_000_000): Buffer {
+    const text = Buffer.from(command, 'utf8');
+    const frame = Buffer.alloc(13 + text.length);
+    frame[0] = 0x07;
+    Buffer.from(senderPrefixHex, 'hex').copy(frame, 1);
+    frame[7] = 0xff;
+    frame[8] = TXT_TYPE.CLI_COMMAND;
+    frame.writeUInt32LE(ts, 9);
+    text.copy(frame, 13);
+    return frame;
+  }
+
+  it('emits cliCommandReceived from a V3 frame and stores no message', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const seen: unknown[] = [];
+    const unmatched: unknown[] = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+    events.on('cliUnmatched', (e) => unmatched.push(e));
+
+    directMessagesFeature.handle(0x10, cliCommandFrameV3('aabbccddeeff', 'reboot'), ctx);
+
+    expect(seen).toEqual([
+      {
+        contactKey: `c:${PK}`,
+        senderPrefixHex: 'aabbccddeeff',
+        command: 'reboot',
+        ts: 1_700_000_000_000,
+        receivedAt: expect.any(Number),
+      },
+    ]);
+    expect(unmatched).toHaveLength(0);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(0);
+  });
+
+  it('decodes a pre-V3 frame the same way', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const seen: Array<{ command: string; contactKey?: string }> = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+
+    directMessagesFeature.handle(0x07, cliCommandFrameV1('aabbccddeeff', 'get name'), ctx);
+
+    expect(seen).toEqual([expect.objectContaining({ contactKey: `c:${PK}`, command: 'get name' })]);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(0);
+  });
+
+  it('omits contactKey and creates no placeholder contact for an unknown sender', () => {
+    const { ctx, state, events } = makeCtx();
+    const seen: Array<{ contactKey?: string; senderPrefixHex: string }> = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+
+    directMessagesFeature.handle(0x10, cliCommandFrameV3('010203040506', 'ver'), ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].contactKey).toBeUndefined();
+    expect(seen[0].senderPrefixHex).toBe('010203040506');
+    expect(state.getContacts()).toHaveLength(0);
+  });
+});

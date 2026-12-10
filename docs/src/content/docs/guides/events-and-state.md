@@ -35,7 +35,8 @@ transport.setState('connected');
 `contacts`, `discovered`, `contactUpserted`, `contactRemoved`, `contactsSynced`,
 `contactEvicted`, `contactDiscovered`, `contactsFull`,
 `contactObserved`, `messages`, `messageUpserted`, `messageState`,
-`messagePathHeard`, `cliSendState`, `cliUnmatched`, `owner`, `radioSettings`,
+`messagePathHeard`, `cliSendState`, `cliUnmatched`, `cliCommandReceived`,
+`owner`, `radioSettings`,
 `repeaterStatus`, `repeaterTelemetry`, `pathLearned`, `deviceIdentity`,
 `autoAddConfig`, `telemetryPolicy`, `gpsConfig`, `customVars`, `deviceInfo`,
 `deviceCapabilities`.
@@ -129,6 +130,23 @@ session.events.on('cliUnmatched', ({ contactKey, body }) => {
   // contactKey is undefined when the sender prefix matches no known contact
 });
 ```
+
+The other direction has its own event. Companion firmware v1.18 and later
+lets one companion send a CLI command to another (`Protocol.TXT_TYPE.CLI_COMMAND`,
+3). When the sender has the remote-CLI permission on your radio, the radio runs
+the command itself and sends any reply it produces, and the app sees nothing. Otherwise the
+radio doesn't run it and hands it to the app instead. The session surfaces that
+on `cliCommandReceived` and keeps it out of the message store, so it doesn't
+show up as a chat line:
+
+```ts
+session.events.on('cliCommandReceived', ({ contactKey, senderPrefixHex, command, ts }) => {
+  // e.g. "Alice tried to run `set name x` on your radio". Nothing was run and
+  // no reply went back. contactKey is undefined for an unknown sender.
+});
+```
+
+Firmware v1.17 and earlier drops such a command, so this never fires there.
 
 Commands that never answer — `reboot`, `poweroff`, `clkreboot`, `start ota` —
 should be sent with `expectReply: false`, which resolves as soon as the radio

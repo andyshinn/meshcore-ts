@@ -1,6 +1,6 @@
 import { type MockRadio, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
-import { Features } from '../../../src/index.js';
+import { Features, Protocol } from '../../../src/index.js';
 import { drive } from './support/drive';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
@@ -8,6 +8,10 @@ import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio'
 // sendDmText and its RESP_SENT / PUSH_SEND_CONFIRMED state machine,
 // sendDmTextWithRetry's retry and flood fallback, and inbound DMs drained from
 // the radio's offline queue.
+
+/** ContactInfo flag bit: the contact may run CLI commands on this radio
+ *  (fw: companion_radio ContactInfo::isRemoteCLIAllowed). */
+const CONTACT_FLAG_REMOTE_CLI = 0x10;
 
 /** The one-byte path hash of a node, as it appears in a 1-byte-hash path. */
 const hashOf = (node: { publicKey: Uint8Array }) => toHex(node.publicKey.subarray(0, 1));
@@ -436,5 +440,79 @@ describe('inbound DMs', () => {
     expect(messages[0].meta?.timesHeard).toBe(2);
     const [[a], [b]] = events.of('messageUpserted');
     expect(b.id).toBe(a.id);
+  });
+});
+
+describe('inbound CLI commands (txt_type CLI_COMMAND)', () => {
+  // Companion firmware ≥ v1.18 (MyMesh::onCLICommandRecv): a CLI_COMMAND from a
+  // contact without the remote-CLI flag is queued to the app with txt_type 3.
+  test('from a contact without remote CLI: cliCommandReceived, not a chat line', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+
+    const sent = alice.dm(radio, 'set name pwned', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => events.of('cliCommandReceived').length > 0, { what: 'the CLI command' });
+
+    expect(radio).toHavePushed('MSG_WAITING');
+    expect(events.of('cliCommandReceived')).toEqual([
+      [
+        {
+          contactKey: keyOf(alice),
+          senderPrefixHex: toHex(alice.publicKey.subarray(0, 6)),
+          command: 'set name pwned',
+          ts: sent.timestamp * 1000,
+          receivedAt: expect.any(Number),
+        },
+      ],
+    ]);
+    expect(session.state.getMessagesForKey(keyOf(alice))).toEqual([]);
+    expect(events.of('messageUpserted')).toEqual([]);
+    expect(events.of('cliUnmatched')).toEqual([]);
+    // The radio did not run it: no reply went back, and its name is unchanged.
+    await settle(2_000);
+    expect(alice.messages).toEqual([]);
+    expect(radio.state.prefs.nodeName).not.toBe('pwned');
+  });
+
+  test('a DM queued behind a CLI command is still drained', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    // Both land in the radio's offline queue before the session connects, so
+    // the handshake drain has to pull the DM after the CLI command.
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await settle(2_000);
+    alice.dm(radio, 'and hello');
+    await settle(2_000);
+    expect(radio.state.offlineQueue).toHaveLength(2);
+
+    const { session, events } = await connect({ radio, transport });
+    await advanceUntil(() => radio.frameLog.ofType('NO_MORE_MESSAGES', 'out').length > 0, {
+      what: 'the drain to finish',
+    });
+
+    expect(radio.state.offlineQueue).toHaveLength(0);
+    expect(events.of('cliCommandReceived')).toEqual([[expect.objectContaining({ command: 'ver' })]]);
+    expect(session.state.getMessagesForKey(keyOf(alice)).map((m) => m.body)).toEqual(['and hello']);
+  });
+
+  test('from a contact with remote CLI: the radio runs it and the app sees nothing', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const entry = radio.state.findContact(alice.publicKey);
+    if (!entry) throw new Error('Alice not on the radio');
+    entry.flags |= CONTACT_FLAG_REMOTE_CLI;
+    const { session, events } = await connect({ radio, transport });
+
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => alice.messages.length > 0, { what: "the radio's CLI reply" });
+
+    expect(alice.messages).toEqual([expect.objectContaining({ txtType: Protocol.TXT_TYPE.CLI_DATA })]);
+    await settle(1_000);
+    expect(events.of('cliCommandReceived')).toEqual([]);
+    expect(session.state.getMessagesForKey(keyOf(alice))).toEqual([]);
   });
 });
