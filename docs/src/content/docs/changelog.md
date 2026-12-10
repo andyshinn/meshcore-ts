@@ -7,6 +7,18 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **`watchRadioSettings()` keeps its timer's phase as subscribers come and
+  go.** Each subscribe or unsubscribe used to restart the shared timer, so a
+  subscriber that came and went more often than the interval (a GPS control
+  scrolling in and out of view) could stop the poll from ever firing. The
+  timer is now left alone unless the shortest interval changes; then, or when
+  a first subscriber arrives, the next poll is due one interval after the last
+  poll on this connection, at once if that has passed. ([#129](https://github.com/andyshinn/meshcore-ts/issues/129))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

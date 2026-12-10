@@ -98,6 +98,55 @@ describe('on a radio with GPS settings', () => {
     expect(pollTimes(radio, t2)).toEqual([]);
   });
 
+  gpsTest('subscribers coming and going do not postpone the tick', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const t0 = Date.now();
+    const stop = session.watchRadioSettings({ intervalMs: 30_000 });
+    // A second subscriber flickers every 5 s, well inside the interval.
+    for (let i = 0; i < 12; i++) {
+      await settle(2_500);
+      const stopFlicker = session.watchRadioSettings({ intervalMs: 45_000 });
+      await settle(2_500);
+      stopFlicker();
+    }
+    expect(pollTimes(radio, t0)).toEqual([30_000, 60_000]);
+    stop();
+  });
+
+  gpsTest('a lone subscriber coming and going still gets its polls', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const t0 = Date.now();
+    // Subscribed for 4 s of every 5 s, e.g. a control scrolling in and out of
+    // view. The first subscription sets the phase: polls are due at 12 s, 23 s.
+    for (let i = 0; i < 6; i++) {
+      await settle(1_000);
+      const stop = session.watchRadioSettings({ intervalMs: 11_000 });
+      await settle(4_000);
+      stop();
+    }
+    expect(pollTimes(radio, t0)).toEqual([12_000, 23_000]);
+  });
+
+  gpsTest(
+    "a faster subscriber's first tick is due one of its intervals after the last tick",
+    async ({ radio, transport }) => {
+      const { session } = await connect({ radio, transport });
+      const t0 = Date.now();
+      const stopSlow = session.watchRadioSettings({ intervalMs: 60_000 });
+      await settle(50_000);
+      // 20 s after the timer was armed has passed: poll at once.
+      const stopFast = session.watchRadioSettings({ intervalMs: 20_000 });
+      await settle(30_000);
+      expect(pollTimes(radio, t0)).toEqual([50_000, 70_000]);
+
+      // Back to 60 s, counted from the last tick at 70 s.
+      stopFast();
+      await settle(60_000);
+      expect(pollTimes(radio, t0)).toEqual([50_000, 70_000, 130_000]);
+      stopSlow();
+    },
+  );
+
   gpsTest('a poll whose reply is lost is skipped; the next tick polls again', async ({ radio, transport }) => {
     const { session, events, logs } = await connect({ radio, transport });
     events.clear();
