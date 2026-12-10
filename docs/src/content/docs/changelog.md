@@ -7,6 +7,14 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Docs
+
+- `Protocol.ERR_EVENT.DIAG1` and the 0.12.0 note on it now say that 1.19 room
+  servers set it too, not just repeaters and sensors.
+  ([#137](https://github.com/andyshinn/meshcore-ts/issues/137))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
@@ -406,8 +414,9 @@ See **For consumers**._
 - **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
   `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
   count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
-  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater dropped an inbound
-  text that failed its UTF-8 check.
+  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater, room
+  server or sensor dropped an inbound text that failed its UTF-8 and padding
+  check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
   again if you still want pushes.
