@@ -2882,10 +2882,13 @@ export class MeshCoreSession {
    *  that isn't a number from 0 to 2147483647, or min deltas the node
    *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
    *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
-   *  region configured), a timeout when it never answers (a guest login, or
-   *  firmware without subscriptions), the disconnect reason when the link
-   *  drops first, and an Error, before sending, when no radio is attached
-   *  (including after `stop()`). */
+   *  region configured), `Errors.TelemetryNoReplyError` when it never answers
+   *  (a guest login, a repeater before 1.19, or a lost packet: nothing tells
+   *  them apart), the disconnect reason when the link drops first, and,
+   *  before sending, `Errors.TelemetryPushesUnsupportedError` when the
+   *  companion's firmware ver code is below 14 (before v1.18, which drops
+   *  pushes) and an Error when no radio is attached (including after
+   *  `stop()`). */
   async subscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.SubscribeTelemetryOptions,
@@ -2897,7 +2900,8 @@ export class MeshCoreSession {
   /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
    *  when the session tracks none, after any request to the node still
    *  awaiting its reply. Rejects with RangeError for a bad `replyTimeoutMs`
-   *  (as subscribeTelemetry), when the node doesn't answer, and with an
+   *  (as subscribeTelemetry), with `Errors.TelemetryNoReplyError` when the
+   *  node doesn't answer, and with an
    *  Error, before sending, when no radio is attached (including after
    *  `stop()`); an abort before the request goes out changes nothing. */
   async unsubscribeTelemetry(

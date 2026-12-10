@@ -19,7 +19,13 @@ import {
   TELEMETRY_RENEW_RETRY_MS,
   unsubscribeTelemetry,
 } from '../../src/features/telemetrySubscriptions';
-import { ProtocolError, TelemetryPushAsLoginError, TelemetrySubscribeRefusedError } from '../../src/model/errors';
+import {
+  ProtocolError,
+  TelemetryNoReplyError,
+  TelemetryPushAsLoginError,
+  TelemetryPushesUnsupportedError,
+  TelemetrySubscribeRefusedError,
+} from '../../src/model/errors';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../src/model/timeouts';
 import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { CMD, ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
@@ -526,7 +532,7 @@ describe('push routes for requests that never left', () => {
     const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: Error) => e);
     sentOnly(ctx);
     await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
-    expect(await p).toBeInstanceOf(Error);
+    expect(await p).toBeInstanceOf(TelemetryNoReplyError);
     expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(1);
     resetTelemetrySubscriptions(ctx);
   });
@@ -1167,7 +1173,7 @@ describe('push tags in other replies', () => {
     // The radio consumed the grant, so the subscribe times out (keeping its
     // route: the node did accept).
     await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
-    expect(await p).toBeInstanceOf(Error);
+    expect(await p).toBeInstanceOf(TelemetryNoReplyError);
     expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(1);
     resetTelemetrySubscriptions(ctx);
   });
@@ -1594,5 +1600,92 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     void repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
     expect(loginWrites(writes)).toBe(1);
     void u;
+  });
+});
+
+// #134: companion firmware before v1.18 (ver code 13) drops every push, so
+// subscribeTelemetry refuses to send; a node that never answers rejects with a
+// type of its own rather than a bare timeout.
+describe('companion firmware gate and no-reply error (#134)', () => {
+  const binaryReqs = (writes: Buffer[]) => writes.filter((w) => w[0] === CMD.SEND_BINARY_REQ);
+
+  it('rejects before sending on a companion with ver code 13', async () => {
+    const { ctx, writes } = setup();
+    ctx.rt.link.firmwareVerCode = 13;
+    const err = await subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TelemetryPushesUnsupportedError);
+    expect(err).toMatchObject({ firmwareVerCode: 13, minVerCode: 14 });
+    expect(binaryReqs(writes)).toHaveLength(0);
+    expect(ctx.rt.telemetrySubs.queues.size).toBe(0);
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+  });
+
+  it('argument errors still come first', async () => {
+    const { ctx } = setup();
+    ctx.rt.link.firmwareVerCode = 13;
+    await expect(subscribeTelemetry(ctx, KEY, { minDeltas: [] })).rejects.toThrow(RangeError);
+  });
+
+  it.each([14, 0])('sends on ver code %i (0: DEVICE_INFO not read on this connection)', async (verCode) => {
+    const { ctx, writes } = setup();
+    ctx.rt.link.firmwareVerCode = verCode;
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(3600));
+    await expect(p).resolves.toMatchObject({ grantedSecs: 3600 });
+    expect(binaryReqs(writes)).toHaveLength(1);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('unsubscribe still goes out on ver code 13: its reply is the one the companion waits for', async () => {
+    const { ctx, writes } = setup();
+    ctx.rt.link.firmwareVerCode = 13;
+    const u = unsubscribeTelemetry(ctx, KEY);
+    answer(ctx, Buffer.from([0]));
+    await expect(u).resolves.toBeUndefined();
+    expect(binaryReqs(writes)).toHaveLength(1);
+  });
+
+  it('a subscribe or unsubscribe the node never answers rejects with TelemetryNoReplyError', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const s = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, replyTimeoutMs: 5_000 }).catch((e: unknown) => e);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const subErr = await s;
+    expect(subErr).toBeInstanceOf(TelemetryNoReplyError);
+    expect(subErr).toMatchObject({ contactKey: KEY, request: 'subscribe', timeoutMs: 5_000 });
+    expect((subErr as Error).message).toMatch(/timed out/);
+
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    sentOnly(ctx);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(await u).toMatchObject({ request: 'unsubscribe', timeoutMs: ADMIN_REPLY_TIMEOUT_MS });
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a radio that never confirms the send, an abort or a disconnect is not "no reply"', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    // No RESP_SENT: the radio, not the node, went quiet.
+    const lost = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(ADMIN_SENT_TIMEOUT_MS);
+    expect(await lost).not.toBeInstanceOf(TelemetryNoReplyError);
+
+    const ac = new AbortController();
+    const aborted = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: ac.signal }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    sentOnly(ctx);
+    ac.abort(new Error('gave up'));
+    expect(await aborted).toMatchObject({ message: 'gave up' });
+
+    const dropped = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    sentOnly(ctx);
+    resetAdmin(ctx, 'link lost');
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    const err = await dropped;
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(TelemetryNoReplyError);
   });
 });

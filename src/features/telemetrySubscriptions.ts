@@ -1,5 +1,10 @@
 import type { Buffer } from 'node:buffer';
-import { ProtocolError, TelemetrySubscribeRefusedError } from '../model/errors';
+import {
+  ProtocolError,
+  TelemetryNoReplyError,
+  TelemetryPushesUnsupportedError,
+  TelemetrySubscribeRefusedError,
+} from '../model/errors';
 import type { TelemetrySubscription } from '../model/types';
 import {
   buildSubscribeReqData,
@@ -8,6 +13,7 @@ import {
   TELEM_SUBSCRIBE_MAX_SECS,
   type TelemetryMinDelta,
 } from '../protocol/telemetrySubscription';
+import { AdminReplyTimeoutError } from './adminSessions';
 import type { FeatureContext } from './feature';
 import { lookupRepeaterContact, sendBinaryReq } from './repeaterAdmin';
 import {
@@ -37,6 +43,15 @@ import {
 const RENEW_LEAD_MAX_MS = 5 * 60_000;
 /** Wait between renewal attempts after one fails, while time remains. */
 export const TELEMETRY_RENEW_RETRY_MS = 30_000;
+
+/** The lowest companion FIRMWARE_VER_CODE (v1.18) that hands a telemetry push
+ *  to the app. A push is a reply no request is waiting for: companion 1.18
+ *  forwards those as PUSH_BINARY_RESPONSE (companion-v1.18.0
+ *  examples/companion_radio/MyMesh.cpp:761-776); 1.17 (ver code 13) drops
+ *  them (companion-v1.17.1 MyMesh.cpp:736-747, the last branch, has no
+ *  else). A reply to the request the companion is waiting on still gets
+ *  through on 1.17, so unsubscribeTelemetry isn't gated. */
+export const TELEMETRY_PUSH_MIN_VER = 14;
 
 /** Options for {@link subscribeTelemetry}. */
 export interface SubscribeTelemetryOptions {
@@ -151,6 +166,11 @@ async function sendTelemetryReq(
     });
     answered = true;
     return body;
+  } catch (err) {
+    // The reply wait ran out (not an abort, disconnect or RESP_ERR): say so
+    // with a type an app can word as "no reply".
+    if (err instanceof AdminReplyTimeoutError) throw new TelemetryNoReplyError(contactKey, kind, err.timeoutMs);
+    throw err;
   } finally {
     gaveUp = !answered;
     const guard = tagHex !== undefined ? guards.get(tagHex) : undefined;
@@ -308,10 +328,14 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
  *
  *  Rejects with RangeError for a lifetime under 1 s, a `replyTimeoutMs`
  *  that isn't a number from 0 to 2147483647, or min deltas the
- *  node would refuse, TelemetrySubscribeRefusedError when the node answers with a
- *  0 lifetime, and a timeout error when it doesn't answer: a guest login, or
- *  firmware without subscriptions (repeaters before 1.19), gets no reply at
- *  all. Rejects with the disconnect reason when the link drops first.
+ *  node would refuse, and with TelemetryPushesUnsupportedError when the
+ *  companion's ver code (read this connection) is below
+ *  TELEMETRY_PUSH_MIN_VER: all before anything is queued or sent. Rejects
+ *  with TelemetrySubscribeRefusedError when the node answers with a 0
+ *  lifetime, and TelemetryNoReplyError when it doesn't answer: a guest
+ *  login, or firmware without subscriptions (repeaters before 1.19), gets no
+ *  reply at all, and nothing tells those apart from a lost packet. Rejects
+ *  with the disconnect reason when the link drops first.
  *
  *  A refused SUBSCRIBE still moves any lease the node holds for this client
  *  onto the request's push tag (the firmware stores the tag before checking
@@ -343,6 +367,13 @@ export function subscribeTelemetry(
     checkReplyTimeout(opts.replyTimeoutMs);
     // Validate before anything is queued or goes on the air.
     buildSubscribeReqData({ pushTag: 0x80000000, timeoutSecs, minDeltas });
+    // A companion that drops pushes would let the node push for up to an
+    // hour into nothing. DEVICE_INFO from this connection only, as runCli:
+    // 0 = not read yet on this connection, so send and let it be.
+    const verCode = ctx.rt.link.firmwareVerCode;
+    if (verCode !== 0 && verCode < TELEMETRY_PUSH_MIN_VER) {
+      throw new TelemetryPushesUnsupportedError(verCode, TELEMETRY_PUSH_MIN_VER);
+    }
   } catch (err) {
     return Promise.reject(err);
   }
@@ -524,8 +555,10 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
  *  acknowledges, the subscription is dropped, its push tag forgotten, and
  *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`. Rejects with
  *  RangeError, before anything is queued, for a bad `replyTimeoutMs` (as
- *  subscribeTelemetry). Rejects (and
- *  keeps the subscription until it expires) when the node doesn't answer.
+ *  subscribeTelemetry). Rejects with TelemetryNoReplyError (and keeps the
+ *  subscription until it expires) when the node doesn't answer. Not gated
+ *  on the companion's ver code: its reply is the one the companion waits
+ *  for, which 1.17 delivers too.
  *  An abort before the request goes out changes nothing. */
 export function unsubscribeTelemetry(
   ctx: FeatureContext,

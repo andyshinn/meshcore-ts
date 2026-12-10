@@ -110,8 +110,12 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
     const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport }, { password: '' });
     expect(session.admin.getSession(key)).toMatchObject({ role: 'guest' });
 
-    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
-    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toThrow(/timed out/);
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toMatchObject({
+      name: 'TelemetryNoReplyError',
+      contactKey: key,
+      request: 'subscribe',
+    });
+    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toBeInstanceOf(Errors.TelemetryNoReplyError);
     expect(requests.map((r) => [r.reqType, r.replied])).toEqual([
       [REQ_TYPE.SUBSCRIBE, false],
       [REQ_TYPE.UNSUBSCRIBE, false],
@@ -318,8 +322,36 @@ describe('repeater telemetry subscription (fw-1.18)', () => {
 
   test('a 1.18 repeater does not know SUBSCRIBE and never answers', async ({ world, radio, transport }) => {
     const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
-    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
+    // Same error as a guest login on 1.19: nothing tells the two apart.
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toBeInstanceOf(
+      Errors.TelemetryNoReplyError,
+    );
     expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.SUBSCRIBE, false]]);
+  });
+});
+
+// Companion 1.17 (ver code 13) drops every unmatched binary response, so a
+// granted subscription's pushes would never reach the app (mock profile
+// `unhandledResponsePush: false`, upstream companion-v1.17.1 MyMesh.cpp:736-747).
+describe('telemetry subscription on a 1.17 companion (#134)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.17' } });
+
+  test('subscribe is refused before anything goes on the air', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport });
+    expect(session.state.getDeviceInfo().firmwareVerCode).toBe(13);
+    const err = await session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.TelemetryPushesUnsupportedError);
+    expect(err).toMatchObject({ firmwareVerCode: 13, minVerCode: 14 });
+    expect(radio).not.toHaveReceivedCommand('SEND_BINARY_REQ');
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+
+  test('unsubscribe still goes out (its reply would get through)', async ({ world, radio, transport }) => {
+    const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
+    // The 1.17 repeater has no UNSUBSCRIBE either, so it stays silent.
+    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toBeInstanceOf(Errors.TelemetryNoReplyError);
+    expect(radio).toHaveReceivedCommand('SEND_BINARY_REQ', (c) => c.data[0] === REQ_TYPE.UNSUBSCRIBE);
+    expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.UNSUBSCRIBE, false]]);
   });
 });
 

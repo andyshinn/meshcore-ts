@@ -29,6 +29,19 @@ interface Pending<T> {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 
+/** An awaiter's timeout ran out with no reply. Internal: lets a feature tell
+ *  "the node never answered" from other rejections (disconnect, supersede)
+ *  without matching the message. Its message and `name` ('Error') are what
+ *  a plain Error carried before, so nothing else sees a change. */
+export class AdminReplyTimeoutError extends Error {
+  constructor(
+    key: string,
+    public readonly timeoutMs: number,
+  ) {
+    super(`admin request ${key} timed out after ${timeoutMs}ms`);
+  }
+}
+
 export class AdminSessionStore {
   private readonly sessions = new Map<string, AdminSessionState>();
   // Pending awaiters keyed by `tagHex` (4-byte u32 LE in lowercase hex). Login
@@ -111,7 +124,7 @@ export class AdminSessionStore {
       }
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new Error(`admin request ${key} timed out after ${timeoutMs}ms`));
+        reject(new AdminReplyTimeoutError(key, timeoutMs));
       }, timeoutMs);
       this.pending.set(key, {
         resolve: resolve as (value: unknown) => void,
