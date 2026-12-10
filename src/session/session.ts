@@ -467,14 +467,17 @@ export class MeshCoreSession {
     // way out here would let a following start() through mid-teardown.
     if (this.stopping) return;
     this.started = false;
-    // Ends in-flight DM retry loops now, synchronously: one waiting out an
-    // attempt would otherwise resume after a quick start() and write its next
-    // attempt on the new session.
-    this.runAbort.abort(new Error('session stopped'));
     this.stopping = true;
     try {
       this.teardownForStop();
     } finally {
+      // Ends in-flight DM retry loops while still inside stop(): one waiting
+      // out an attempt would otherwise resume after a quick start() and write
+      // its next attempt on the new session. After the teardown, so a retry
+      // sees the 'failed' the teardown gives a send still waiting for
+      // RESP_SENT, and before `stopping` clears, so the 'failed' a retry
+      // reports for its message can't trigger a start() that outruns it.
+      this.runAbort.abort(new Error('session stopped'));
       this.stopping = false;
     }
   }

@@ -377,6 +377,66 @@ describe('directMessages: sendDmTextWithRetry aborted during a pending write', (
   });
 });
 
+// The session's stop() runs its teardown (resetDmState) and then aborts the
+// retry's signal, all synchronously; these tests do the same by hand.
+describe('directMessages: sendDmTextWithRetry and a stop racing an ACK', () => {
+  it('an ACK that lands while the write is pending wins over a stop from an ack listener', async () => {
+    const { ctx, state, events, messageStates } = makeCtx();
+    addContact(state);
+    let finishWrite!: () => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+    const stop = new AbortController();
+    events.on('messageState', (_id, s) => {
+      if (s !== 'ack') return;
+      resetDmState(ctx, 'session stopped');
+      stop.abort(new Error('session stopped'));
+    });
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // The transport hands over the replies before its write promise settles.
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('deadbeef'), ctx);
+
+    expect(await pending).toEqual({ ok: true });
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    finishWrite();
+  });
+
+  it('an ACK for a send reusing the id after a quick restart does not settle the stopped retry', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+
+    // stop(), start(), and a send under the same id answered at once, all
+    // before the stopped retry's continuation runs.
+    resetDmState(ctx, 'session stopped');
+    stop.abort(new Error('session stopped'));
+    void sendDmText(ctx, `c:${PK}`, 'hi', 'm1');
+    directMessagesFeature.handle(0x06, sentFrame('cafebabe'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('cafebabe'), ctx);
+
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    // The stopped retry's 'failed' came at the stop, before the new send.
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'failed' },
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    expect(ctx.rt.dm.retryWatchers.size).toBe(0);
+  });
+});
+
 // The radio answers every DM send with RESP_SENT or RESP_ERR, so a DM slot
 // gets the admin queue's tombstone scheme: a slot with no answer within
 // ADMIN_SENT_TIMEOUT_MS stays 5 s as a tombstone that drops the late answer,
