@@ -23,8 +23,11 @@ carry behaviour changes.
   earlier requests get their replies. The `repeaterStatus` event is
   unchanged, and a `PUSH_STATUS_RESPONSE` from another app's
   `CMD_SEND_STATUS_REQ` is still reported. An older status request's late
-  snapshot is no longer reported as a newer request's.
-  `Protocol.buildStatusReqData` builds the request body.
+  snapshot is no longer reported as a newer request's. The session waits
+  for the reply for 20 s, or for the radio's own estimate from `RESP_SENT`
+  when that is longer. `Protocol.buildStatusReqData` builds the request body.
+  Like `sendTelemetryReq` and the other admin requests, status now needs a
+  companion with `CMD_SEND_BINARY_REQ` (v1.7.3 or later).
   ([#124](https://github.com/andyshinn/meshcore-ts/issues/124))
 
 ## 0.12.0

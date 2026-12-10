@@ -171,7 +171,12 @@ describe('tag-matched responses', () => {
     const { session, key, hill } = await loggedIn({ world, radio, transport });
     scriptRequests(hill, REQ_TYPE.GET_OWNER_INFO, ['owner'], [0]);
 
-    transport.faults.replyTo('SEND_STATUS_REQ', { delay: 7_000 });
+    // Status requests go out as CMD_SEND_BINARY_REQ carrying GET_STATUS (#124).
+    transport.faults.replyTo(
+      'SEND_BINARY_REQ',
+      { delay: 7_000 },
+      (c: { data: Uint8Array }) => c.data[0] === REQ_TYPE.GET_STATUS,
+    );
     await expect(session.sendStatusReq(key)).resolves.toEqual({ ok: true });
     await settle(5_000);
 

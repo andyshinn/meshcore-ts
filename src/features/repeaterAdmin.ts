@@ -716,7 +716,7 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     // request still takes the radio's one mesh-request slot.
     onSent: (sent) => {
       claimMeshRequestSlot(ctx, () => {});
-      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
+      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex, sent.estTimeoutMs);
     },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
@@ -736,8 +736,9 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
  *  while the request is the radio's pending one, unmatched once a newer mesh
  *  request has replaced it (companion MyMesh.cpp onContactResponse). Only the
  *  newest status request to a contact waits: an older one's reply would
- *  report a stale snapshot. */
-function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string): void {
+ *  report a stale snapshot. It waits ADMIN_REPLY_TIMEOUT_MS, or the radio's
+ *  own estimate from RESP_SENT when that is longer (a slow multi-hop route). */
+function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string, estTimeoutMs = 0): void {
   const tags = ctx.rt.adminCorr.statusTags;
   const previous = tags.get(contactKey);
   if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
@@ -746,7 +747,7 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: strin
     if (tags.get(contactKey) === tagHex) tags.delete(contactKey);
   };
   ctx.admin
-    .awaitTag<Buffer>(tagHex, ADMIN_REPLY_TIMEOUT_MS)
+    .awaitTag<Buffer>(tagHex, Math.max(ADMIN_REPLY_TIMEOUT_MS, estTimeoutMs))
     .then((payload) => {
       release();
       ctx.log.debug(`status response for ${contactKey} matched by tag ${tagHex}`);
