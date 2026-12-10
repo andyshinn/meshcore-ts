@@ -160,6 +160,22 @@ describe('companion CLI 1.18 / 1.19 capability', () => {
     expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: probeCommand });
   });
 
+  // The radio answers in order, so once GET_CONTACTS (written after the
+  // probe) is answered the probe's reply is known lost, and it must stop
+  // holding the oldest RESP_ERR slot.
+  test('a lost probe reply does not hold up the next refusal', async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    const started = Date.now();
+    const { session } = await connect({ radio, transport });
+    expect(Date.now() - started).toBeLessThan(Models.LOCAL_CLI_TIMEOUT_MS);
+    expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
+    // No GPS on this board, so the radio refuses at once.
+    const asked = Date.now();
+    await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
+    expect(radio).toHaveResponded('ERR');
+    expect(Date.now() - asked).toBeLessThan(1_000);
+  });
+
   test('a disconnect clears it; the reconnect asks again', async ({ radio, transport }) => {
     const { session, events } = await connect({ radio, transport });
     events.clear();
@@ -259,8 +275,9 @@ describe('typed companion CLI helpers on fw-1.18', () => {
 
   test("probes on demand when the handshake's probe got no reply", async ({ radio, transport }) => {
     transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
-    const { session } = await connect({ radio, transport });
-    await settle(Models.LOCAL_CLI_TIMEOUT_MS); // the probe gives up
+    const { session } = await connect({ radio, transport }, { until: 'done' });
+    // GET_CONTACTS, written after the probe, was answered: the probe's reply
+    // is known lost, so it has already given up.
     expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
     const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
     expect((err as Error).message).toMatch(/whole hours only.*not sent/);
@@ -275,7 +292,6 @@ describe('typed companion CLI helpers on fw-1.18', () => {
     transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
     transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
     const { session } = await connect({ radio, transport });
-    await settle(Models.LOCAL_CLI_TIMEOUT_MS);
     const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Errors.CompanionCliError);
     expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => f.frame.command.slice(3))).toEqual([

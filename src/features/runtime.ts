@@ -20,6 +20,9 @@ export interface LinkRuntime {
   /** FIRMWARE_VER_CODE from a RESP_DEVICE_INFO received on this connection;
    *  0 until one arrives. */
   firmwareVerCode: number;
+  /** Bumped each time the link drops, so a call can tell it is still on the
+   *  connection it started on. */
+  generation: number;
   /** The `get ble.name` probe that tells companion CLI 1.18 from 1.19 on this
    *  connection (see `probeCompanionCli`), in flight or answered; null until
    *  one is sent, after one fails, and after the link drops. */
@@ -49,7 +52,7 @@ export interface SessionRuntime {
  *  mutable state in one place, so nothing leaks across session instances. */
 export function createSessionRuntime(): SessionRuntime {
   return {
-    link: { firmwareVerCode: 0, companionCliProbe: null },
+    link: { firmwareVerCode: 0, generation: 0, companionCliProbe: null },
     meshObs: new MeshObservations(),
     dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),

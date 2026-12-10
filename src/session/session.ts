@@ -31,12 +31,7 @@ import {
   upsertOnRadioContact,
 } from '../features/contacts';
 import { contactsFullFeature } from '../features/contactsFull';
-import {
-  applyCustomVars,
-  encodeGetCustomVar,
-  encodeSetCustomVar,
-  foldGpsVars,
-} from '../features/customVars';
+import { applyCustomVars, encodeGetCustomVar, encodeSetCustomVar, foldGpsVars } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
 import { deviceInfoFeature, encodeDeviceQuery } from '../features/deviceInfo';
 import * as directMessages from '../features/directMessages';
@@ -286,6 +281,10 @@ export class MeshCoreSession {
     settled: Promise<boolean>;
     gaveUp: boolean;
   } | null = null;
+  /** The handshake's companion CLI probe (`get ble.name`) while it awaits
+   *  its reply. `seq`: its write-order stamp. `abort` gives up the reply
+   *  slots once a command written after it is answered (noteLaterAnswer). */
+  private cliProbe: { seq: number; abort: (reason: Error) => void } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -622,6 +621,7 @@ export class MeshCoreSession {
       match?: (frame: Buffer) => boolean;
       onReply?: (frame: Buffer) => void;
       onWriteSettled?: () => void;
+      release?: AbortSignal;
     } = {},
   ): Promise<Buffer> {
     if (expect === RESP.OK || expect === RESP.ERR) {
@@ -634,7 +634,7 @@ export class MeshCoreSession {
       opts.match,
       opts.onReply,
       opts.onWriteSettled,
-      undefined,
+      opts.release,
       true,
     );
     if ('frame' in reply) return reply.frame;
@@ -1072,8 +1072,10 @@ export class MeshCoreSession {
     this.connectionGen += 1;
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
+    this.rt.link.generation += 1;
     // A probe still in flight sees its slot gone and sets nothing.
     this.rt.link.companionCliProbe = null;
+    this.cliProbe = null;
     // Both capabilities learned by asking the radio go with it, in one
     // `deviceCapabilities`.
     const caps = this.state.getDeviceCapabilities();
@@ -1202,11 +1204,16 @@ export class MeshCoreSession {
   }
 
   /** A command stamped `seq` was answered. The radio answers in order, so if
-   *  it was written after the handshake's GPS probe, the probe's reply is no
-   *  longer coming: free the probe's slots now, in this frame's turn, so a
+   *  it was written after the handshake's GPS or companion CLI probe, that
+   *  probe's reply is no longer coming: free the probe's slots now, in this frame's turn, so a
    *  RESP_ERR later in the same transport read reaches the command it
    *  answers, and end a given-up probe's hold on custom-vars reads. */
   private noteLaterAnswer(seq: number): void {
+    const cli = this.cliProbe;
+    if (cli && seq > cli.seq) {
+      this.cliProbe = null;
+      cli.abort(new Error('companion CLI probe reply lost'));
+    }
     const probe = this.gpsProbe;
     if (!probe || seq <= probe.seq) return;
     probe.abort(new Error('GET_CUSTOM_VARS reply lost'));
@@ -1538,8 +1545,17 @@ export class MeshCoreSession {
       // RESP_CONTACTS_START, as the radio answers in order, so before phase
       // 'done'. It never rejects; a failed probe leaves the capability
       // undefined, and setCompanionTzOffset asks again when it needs to know.
-      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER) {
-        void companionCli.probeCompanionCli(this.ctx);
+      // Like the GPS probe, it gives up its reply slots once a later
+      // command's answer shows its reply was lost (noteLaterAnswer), so it
+      // can't hold the oldest RESP_ERR slot for its whole timeout.
+      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER && this.rt.link.companionCliProbe === null) {
+        const cancel = new AbortController();
+        // The stamp requestTypedOrAck is about to give the probe.
+        const cliProbe = { seq: this.rt.replyOrder.next, abort: (reason: Error) => cancel.abort(reason) };
+        this.cliProbe = cliProbe;
+        void companionCli.probeCompanionCli(this.ctx, { release: cancel.signal }).then(() => {
+          if (this.cliProbe === cliProbe) this.cliProbe = null;
+        });
         await sleep(WRITE_GAP_MS);
         live();
       }
@@ -2659,7 +2675,8 @@ export class MeshCoreSession {
    *  and prints it to one decimal (two for odd quarter hours), and the
    *  read-back must match that print. Should the probe fail and the radio be
    *  1.18 after all, the read-back rejects (the radio then holds the
-   *  truncated value). The session's calls run one at a time. */
+   *  truncated value). The session's calls run one at a time; one whose link
+   *  drops before it writes rejects rather than writing on the next one. */
   async setCompanionTzOffset(hours: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setTzOffset(this.ctx, hours);

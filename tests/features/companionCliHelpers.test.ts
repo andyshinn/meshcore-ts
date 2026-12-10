@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as cli from '../../src/features/companionCli';
 import { Errors, Features, MeshCoreSession } from '../../src/index';
 import { CMD, RESP } from '../../src/protocol/codes';
@@ -100,6 +100,54 @@ describe('companionCli: tz.offset', () => {
     await expect(cli.probeCompanionCli(h.ctx)).resolves.toBeUndefined();
     await cli.setTzOffset(h.ctx, 5.5);
     expect(h.commands).toEqual(['set tz.offset 5.5', 'get tz.offset']);
+  });
+
+  it('asks again when a probe already in flight fails', async () => {
+    // 1.18; the first `get ble.name` (the handshake's) gets no reply.
+    const h = cliCtx({ 'set tz.offset 5': 'OK' });
+    const answer = h.ctx.requestOrError;
+    let lost = 1;
+    h.ctx.requestOrError = async (frame, expect, opts) => {
+      if (lost > 0 && frame.subarray(4).toString('utf8') === 'get ble.name') {
+        lost -= 1;
+        h.commands.push('get ble.name');
+        throw new Errors.ProtocolTimeoutError(RESP.CLI_REPLY);
+      }
+      return answer(frame, expect, opts);
+    };
+    const handshakeProbe = cli.probeCompanionCli(h.ctx);
+    await expect(cli.setTzOffset(h.ctx, 5.5)).rejects.toThrow(/not sent/);
+    await expect(handshakeProbe).resolves.toBeUndefined();
+    expect(h.commands).toEqual(['get ble.name', 'get ble.name']);
+  });
+
+  it('does not write once the link it was called on has dropped', async () => {
+    const h = cliCtx({ ...BLE_NAME_119, 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 5.5' });
+    // Dropped while the probe's reply is on its way.
+    const answer = h.ctx.requestOrError;
+    let deliver!: () => void;
+    const held = new Promise<void>((r) => {
+      deliver = r;
+    });
+    h.ctx.requestOrError = async (frame, expect, opts) => {
+      const reply = await answer(frame, expect, opts);
+      await held;
+      return reply;
+    };
+    const probing = cli.setTzOffset(h.ctx, 5.5);
+    await vi.waitFor(() => expect(h.commands).toEqual(['get ble.name']));
+    h.ctx.rt.link.generation += 1; // as the session's teardown does
+    h.ctx.rt.link.companionCliProbe = null;
+    deliver();
+    await expect(probing).rejects.toThrow(/link dropped before tz.offset was written/);
+    expect(h.commands).toEqual(['get ble.name']);
+    // Queued behind another call, likewise.
+    const first = cli.setTzOffset(h.ctx, 5);
+    const second = cli.setTzOffset(h.ctx, 4);
+    h.ctx.rt.link.generation += 1;
+    await expect(first).rejects.toThrow(/link dropped/);
+    await expect(second).rejects.toThrow(/link dropped/);
+    expect(h.commands).toEqual(['get ble.name']);
   });
 
   it('sets nothing when the link dropped while the probe was in flight', async () => {
