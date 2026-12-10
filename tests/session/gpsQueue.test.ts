@@ -136,14 +136,54 @@ describe('GPS operations are queued', () => {
     expect(emitted.map((c) => c.enabled)).toEqual([true]);
   });
 
+  it('a queued poll tick sends nothing once the last subscriber stopped', async () => {
+    const stop = session.watchRadioSettings({ intervalMs: 10_000 });
+    await vi.advanceTimersByTimeAsync(9_000);
+    const cli = session.setCompanionGpsEnabled(true);
+    await vi.advanceTimersByTimeAsync(1_000); // the tick queues behind the CLI write
+    stop();
+    answerCli('OK');
+    await cli;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentCodes()).toEqual([CMD.RUN_CLI_COMMAND]);
+  });
+
+  it("a GPS write stuck in the transport doesn't hold up the next connection's", async () => {
+    // The first write never settles.
+    const send = transport.send.bind(transport);
+    vi.spyOn(transport, 'send').mockImplementationOnce(() => new Promise<void>(() => {}));
+    const stuck = session.setCustomVar('gps', '0');
+    const queued = session.setCompanionGpsPeriod(60).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.send).toHaveBeenCalledTimes(1);
+
+    transport.setState('idle');
+    // Released by the teardown: fails without writing.
+    expect(await queued).toEqual(new Error('the connection closed before the command was sent'));
+    transport.setState('connected');
+    vi.mocked(transport.send).mockImplementation(send);
+
+    const cli = session.setCompanionGpsEnabled(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentCodes()).toEqual([CMD.RUN_CLI_COMMAND]);
+    answerCli('OK');
+    await cli;
+    expect(session.state.getGpsConfig().enabled).toBe(true);
+    void stuck;
+  });
+
   it('a non-GPS custom var is not queued', async () => {
     const cli = session.setCompanionGpsEnabled(true);
     const other = session.setCustomVar('env', '1');
     await vi.advanceTimersByTimeAsync(0);
     // Both on the wire at once; answer in write order.
-    expect(sentCodes()).toEqual([CMD.SET_CUSTOM_VAR, CMD.RUN_CLI_COMMAND]);
+    expect(sentCodes()).toEqual([CMD.RUN_CLI_COMMAND, CMD.SET_CUSTOM_VAR]);
+    const cliSent = Buffer.from(transport.sent[0]);
+    deliver(
+      transport,
+      Buffer.concat([Buffer.from([RESP.CLI_REPLY]), Buffer.from(`${cliSent.subarray(1, 4).toString('utf8')}OK`, 'utf8')]),
+    );
     deliver(transport, Buffer.from([RESP.OK]));
-    answerCli('OK');
     await cli;
     await expect(other).resolves.toBe(true);
   });

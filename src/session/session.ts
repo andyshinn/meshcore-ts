@@ -37,6 +37,7 @@ import {
   encodeSetCustomVar,
   foldGpsVars,
   queueGpsOp,
+  resetGpsQueue,
   setGpsCapability,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
@@ -1074,6 +1075,9 @@ export class MeshCoreSession {
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
     this.connectionGen += 1;
+    // GPS operations still queued fail without writing (their connection is
+    // gone); the next connection's queue doesn't wait on this one's.
+    resetGpsQueue(this.ctx);
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
     setGpsCapability(this.ctx, undefined);
@@ -1339,7 +1343,11 @@ export class MeshCoreSession {
   }
 
   private async pollRadioSettingsNow(gen: number): Promise<void> {
-    if (gen !== this.connectionGen || !this.isCommandable() || this.syncOps > 0) return;
+    // Re-checked after the wait: the link may have gone, a sync started, or
+    // the last subscriber stopped watching.
+    if (gen !== this.connectionGen || !this.isCommandable() || this.syncOps > 0 || this.settingsWatchers.size === 0) {
+      return;
+    }
     if (this.gpsProbe?.gaveUp) {
       // The handshake's GPS probe was given up on and its reply may still
       // come. A custom-vars read now could take that reply, leaving the hold

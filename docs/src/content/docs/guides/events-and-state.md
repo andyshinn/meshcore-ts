@@ -444,7 +444,8 @@ queued per session: `setCompanionGpsEnabled`, `setCompanionGpsPeriod`,
 only after the one before it has been answered and folded into `GpsConfig`,
 so `GpsConfig` follows the order the radio applied them, even when the calls
 overlap. A call still waiting when the link drops resolves `false` (or rejects,
-for the methods that reject) without writing anything. Other custom vars and
+for the methods that reject) without writing anything, and the next
+connection starts with an empty queue. Other custom vars and
 the read-only `gps …` CLI helpers are not queued.
 
 ## Settings changed on the radio itself

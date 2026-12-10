@@ -45,31 +45,67 @@ export function decodeCustomVars(frame: Buffer): Record<string, string> {
   return out;
 }
 
+/** The current connection's GPS operations: every command that changes or
+ *  reads the GPS settings and folds the result into GpsConfig (the companion
+ *  CLI's `gps on|off|period`, CMD_SET_CUSTOM_VAR `gps` / `gps_interval`,
+ *  CMD_GET_CUSTOM_VARS). Each one writes, waits for its reply and updates
+ *  GpsConfig before the next one writes, so the mirror is updated in the
+ *  order the radio applied them. */
+export interface GpsQueue {
+  /** Tail of the queue: settles once every operation queued so far has. */
+  tail: Promise<void>;
+  /** Operations queued and not yet settled. */
+  pending: number;
+  /** Resolves when the connection is torn down (see {@link resetGpsQueue}),
+   *  releasing every operation still waiting. */
+  released: Promise<void>;
+  release: () => void;
+}
+
 /** Per-session GPS write state. */
 export interface GpsRuntime {
-  /** Tail of the session's GPS operations: every command that changes or
-   *  reads the GPS settings and folds the result into GpsConfig (the companion
-   *  CLI's `gps on|off|period`, CMD_SET_CUSTOM_VAR `gps` / `gps_interval`,
-   *  CMD_GET_CUSTOM_VARS). Each one writes, waits for its reply and updates
-   *  GpsConfig before the next one writes, so the mirror is updated in the
-   *  order the radio applied them. */
-  ops: Promise<void>;
+  queue: GpsQueue;
+}
+
+function createGpsQueue(): GpsQueue {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { tail: Promise.resolve(), pending: 0, released, release };
 }
 
 export function createGpsRuntime(): GpsRuntime {
-  return { ops: Promise.resolve() };
+  return { queue: createGpsQueue() };
 }
 
 /** Run `op` once every GPS operation queued before it has settled (resolved
- *  or rejected). */
+ *  or rejected), or once the connection is torn down, whichever comes first;
+ *  at once when none is queued. An op released by a teardown runs alongside
+ *  the next connection's queue, so it must check its own connection before it
+ *  writes (the session's callers all do, failing without writing). */
 export function queueGpsOp<T>(ctx: FeatureContext, op: () => Promise<T>): Promise<T> {
-  const rt = ctx.rt.gps;
-  const run = rt.ops.then(op);
-  rt.ops = run.then(
-    () => {},
-    () => {},
+  const queue = ctx.rt.gps.queue;
+  const run = queue.pending === 0 ? op() : Promise.race([queue.tail, queue.released]).then(op);
+  queue.pending += 1;
+  queue.tail = run.then(
+    () => {
+      queue.pending -= 1;
+    },
+    () => {
+      queue.pending -= 1;
+    },
   );
   return run;
+}
+
+/** Start a fresh GPS queue for the next connection and release every
+ *  operation waiting in the old one. An operation of the old connection that
+ *  never finishes (say, a transport write that never settles) then cannot
+ *  hold up the next connection's GPS operations. */
+export function resetGpsQueue(ctx: FeatureContext): void {
+  ctx.rt.gps.queue.release();
+  ctx.rt.gps.queue = createGpsQueue();
 }
 
 /** Decode RESP_CUSTOM_VARS, emit `customVars` (always — `{}` is the answer
