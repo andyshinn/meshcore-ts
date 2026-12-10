@@ -10,14 +10,7 @@ import { CMD, PUSH, RESP, TXT_TYPE } from '../protocol/codes';
 import { encodeResetPath, upsertContact } from './contacts';
 import * as drain from './drain';
 import type { Feature, FeatureContext } from './feature';
-import {
-  errorKeepsQueuesInStep,
-  markNextReplyMaybeTaken,
-  nextReplySeq,
-  noteSentDisturbance,
-  notifySentQueues,
-  type SentWaiter,
-} from './replyOrder';
+import { errorKeepsQueuesInStep, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
 
 // After RESP_SENT lands we hold the expected_ack hash → message id mapping
 // until a PUSH_SEND_CONFIRMED arrives (or until ACK_RETENTION_MS).
@@ -53,9 +46,6 @@ export interface DmAdminHooks {
   /** Hand a RESP_SENT to the oldest admin send. Called only when
    *  `sentHeadSeq` reported an admin head older than the DM head. */
   onSent?: (sent: SentAck) => void;
-  /** The admin RESP_SENT queue, oldest first, so a DM tombstone that drops a
-   *  reply can mark the next waiter in write order across both queues. */
-  sentWaiters?: () => readonly SentWaiter[];
   /** Offer a CLI reply to the pending CLI awaiter. `true`: an awaiter took
    *  it. `false`: nothing matched. `'stale'`: it is taken to be the late reply
    *  of an abandoned command, and was kept from the pending awaiter (if any).
@@ -362,10 +352,10 @@ function removeDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
 }
 
 /** Remove the oldest DM slot for the RESP_SENT / RESP_ERR in hand and return
- *  it. A tombstone drops the reply instead (returns undefined) and marks the
- *  next waiter in write order, on either RESP_SENT queue, `replyMaybeTaken`,
- *  or calls `onDropped` to do that marking instead (a RESP_ERR can answer
- *  queues a RESP_SENT can't, so the session marks across those). */
+ *  it. A tombstone drops the reply instead (returns undefined) and has the
+ *  next waiter in write order that could have taken it marked
+ *  `replyMaybeTaken`: `onDropped` does that for a RESP_ERR, and a dropped
+ *  RESP_SENT is reported to ctx.noteReplyDropped. */
 function takeDmSend(ctx: FeatureContext, onDropped?: () => void): DmSendSlot | undefined {
   const queue = ctx.rt.dm.dmSendQueue;
   const head = queue.shift();
@@ -375,7 +365,7 @@ function takeDmSend(ctx: FeatureContext, onDropped?: () => void): DmSendSlot | u
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: send id=${head.id} already timed out`);
   noteSentDisturbance(ctx);
   if (onDropped) onDropped();
-  else markNextReplyMaybeTaken(queue, ctx.rt.dm.adminHooks.sentWaiters?.() ?? []);
+  else ctx.noteReplyDropped(RESP.SENT);
   return undefined;
 }
 

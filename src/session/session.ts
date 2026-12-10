@@ -169,6 +169,10 @@ interface PendingAck {
   consumeAnswer?: boolean;
   /** When set, only an `answeredBy` frame this accepts answers the command. */
   answerMatch?: (frame: Buffer) => boolean;
+  /** The slot of a typed RESP_SENT waiter (a path discovery): its command is
+   *  answered RESP_SENT, so it is one of the waiters a dropped RESP_SENT may
+   *  have belonged to (see noteReplyDropped). */
+  takesSent?: boolean;
   /** The waiter timed out. The entry holds its place in the FIFO so the late
    *  answer is dropped here instead of settling the next waiter. */
   tombstone?: boolean;
@@ -371,6 +375,7 @@ export class MeshCoreSession {
       rt: this.rt,
       getTransportState: () => this.getTransportState(),
       contactsSync: (signal) => this.contactsSync(signal),
+      noteReplyDropped: (code, errorCode) => this.noteReplyDropped(code, errorCode),
     };
   }
 
@@ -726,6 +731,7 @@ export class MeshCoreSession {
         timer,
         seq,
         errOnly: true,
+        takesSent: sentWaiter || undefined,
       };
       // The typed reply (the success case) routes here via pendingTyped.
       const typedEntry: PendingTyped = {
@@ -979,7 +985,9 @@ export class MeshCoreSession {
     //     addContactToRadio can detect ERR_CODE_TABLE_FULL. Any other unclaimed
     //     code is a no-op (e.g. a reply to a command we don't issue yet).
     if (code === RESP.OK) {
-      if (!this.resolveNextAck(true)) this.log.debug('unclaimed RESP_OK');
+      if (!this.resolveNextAck(true, undefined, () => this.noteReplyDropped(RESP.OK))) {
+        this.log.debug('unclaimed RESP_OK');
+      }
       return;
     }
     if (code === RESP.ERR) {
@@ -1004,13 +1012,7 @@ export class MeshCoreSession {
     // belonged to the next live waiter in write order, on any queue this
     // RESP_ERR can answer, so that waiter leaves no tombstone of its own if it
     // times out.
-    const onDropped = () =>
-      markNextReplyMaybeTaken(
-        this.pendingAcks,
-        this.rt.adminCorr.adminSentQueue,
-        this.rt.dm.dmSendQueue,
-        lookupTakes ? this.rt.contactsIter.pendingContactByKey : [],
-      );
+    const onDropped = () => this.noteReplyDropped(RESP.ERR, errorCode);
     if (oldest === undefined) {
       this.log.debug(`unclaimed RESP_ERR (${repeaterAdmin.describeErrCode(errorCode)})`);
     } else if (oldest === ackSeq) {
@@ -1036,6 +1038,38 @@ export class MeshCoreSession {
   private typedOwnsSent(entry: PendingTyped): boolean {
     const other = oldestSeq(repeaterAdmin.adminSentHeadSeq(this.ctx), directMessages.dmSendHeadSeq(this.ctx));
     return other === undefined || entry.seq < other;
+  }
+
+  /** A tombstone dropped a RESP_OK, RESP_ERR (with its error byte) or
+   *  RESP_SENT. If the tombstone's own reply was lost rather than late, the
+   *  dropped reply was the next waiter's in write order, on any queue that
+   *  takes this reply: mark that waiter `replyMaybeTaken` (see
+   *  markNextReplyMaybeTaken). Every tombstone kind reports its drops here, so
+   *  they all look across the same queues (#119):
+   *  - RESP_OK: ack waiters, except the `errOnly` ones.
+   *  - RESP_ERR: ack waiters, admin sends, DM sends, and lookups when the
+   *    error is one a lookup can get (contactByKeyTakesErr).
+   *  - RESP_SENT: admin sends, DM sends, and live typed RESP_SENT waiters
+   *    (their ack slots, `takesSent`). */
+  private noteReplyDropped(code: number, errorCode?: number): void {
+    const acks = this.pendingAcks;
+    const admin = this.rt.adminCorr.adminSentQueue;
+    const dm = this.rt.dm.dmSendQueue;
+    if (code === RESP.OK) {
+      markNextReplyMaybeTaken(acks.filter((e) => !e.errOnly));
+    } else if (code === RESP.ERR) {
+      const lookups = contactByKeyTakesErr(errorCode) ? this.rt.contactsIter.pendingContactByKey : [];
+      markNextReplyMaybeTaken(acks, admin, dm, lookups);
+    } else if (code === RESP.SENT) {
+      // A typed waiter's tombstone lets a RESP_SENT go on to the queues
+      // (onPacket's step 0) rather than dropping it, so only a live one can
+      // be the waiter the dropped reply belonged to.
+      markNextReplyMaybeTaken(
+        acks.filter((e) => e.takesSent && !e.tombstone),
+        admin,
+        dm,
+      );
+    }
   }
 
   private onTransportState = (state: TransportState): void => {
@@ -1221,10 +1255,11 @@ export class MeshCoreSession {
   }
 
   /** Remove the ack entry at `i` and settle it with `result`. A tombstone
-   *  drops the answer instead; the next waiter that `canTake` it would have
-   *  received it otherwise, so that waiter is marked `replyMaybeTaken`.
-   *  `onDropped` replaces that marking for a RESP_ERR, which can also answer
-   *  an admin send, a DM send or a lookup written after this waiter. */
+   *  drops the answer instead and calls `onDropped`, where a RESP_OK or
+   *  RESP_ERR is reported to noteReplyDropped. Without `onDropped` (a typed
+   *  frame that also answers ack waiters), the next waiter that `canTake` it
+   *  would have received it otherwise, so that waiter is marked
+   *  `replyMaybeTaken`. */
   private takeAck(i: number, result: AckResult, canTake: (e: PendingAck) => boolean, onDropped?: () => void): void {
     const [entry] = this.pendingAcks.splice(i, 1);
     clearTimeout(entry.timer);
