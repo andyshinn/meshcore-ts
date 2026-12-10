@@ -14,6 +14,14 @@
 // answer to the next command. One exception: the handshake's GET_CUSTOM_VARS
 // probe leaves no tombstone but holds its live slots for its timeout plus the
 // tombstone time instead (see the session's GPS_PROBE_GIVE_UP_MS).
+//
+// A waiter can still leave its queue while its reply may come: its tombstone
+// expired, it timed out after a tombstone ahead dropped a reply that may have
+// been its own (`replyMaybeTaken`), or the handshake's GPS probe was given up.
+// Nothing is left to drop that orphaned reply, so it goes to whichever waiter
+// is oldest and looks like that waiter's own. The session counts these
+// (ReplyOrderRuntime.orphanedReplies) and, while any may still come, treats no
+// RESP_ERR or RESP_SENT as surely in step.
 
 /** Per-session write-order counter. */
 export interface ReplyOrderRuntime {
@@ -23,10 +31,21 @@ export interface ReplyOrderRuntime {
    *  lost a waiter without crediting it: a RESP_SENT wait timed out, a tombstone dropped a reply or
    *  expired without one, a RESP_SENT came with no waiter at all, a waiter
    *  was removed without its reply (write failure, teardown), or a RESP_ERR
-   *  went to a waiter other than the newest (see {@link errorKeepsQueuesInStep}).
-   *  While it stays put and all three queues have emptied, every RESP_SENT
-   *  went to its own send. */
+   *  went to a waiter other than the newest (see {@link errorKeepsQueuesInStep}),
+   *  or a RESP_SENT came while an orphaned reply may still come (see
+   *  `orphanedReplies`). While it stays put and all three queues have emptied,
+   *  every RESP_SENT went to its own send. */
   sentDisturbances: number;
+  /** Replies that may still come for commands whose waiter left its queue
+   *  without one, with no tombstone left to drop them (see
+   *  {@link noteReplyOrphaned}). One of them would be taken as the oldest
+   *  waiter's own reply. Counted down by a RESP_OK, RESP_ERR or RESP_SENT no
+   *  waiter takes (see {@link noteUnclaimedReply}): with every command that
+   *  gets one of those replies holding a waiter, such a reply is an orphaned
+   *  one, or the reply an orphaned one displaced. Zeroed when the link goes.
+   *  Nothing else counts it down, however long ago the waiter left: nothing
+   *  bounds how late a reply can be. */
+  orphanedReplies: number;
   /** Typed RESP_SENT waiters (a path discovery's `ctx.request` for RESP_SENT)
    *  still waiting. They take a RESP_SENT ahead of the admin and DM queues
    *  when theirs is the oldest command, so they are a third RESP_SENT queue. */
@@ -36,7 +55,7 @@ export interface ReplyOrderRuntime {
 }
 
 export function createReplyOrderRuntime(): ReplyOrderRuntime {
-  return { next: 0, sentDisturbances: 0, typedSentWaiters: 0, sentQueueListeners: new Set() };
+  return { next: 0, sentDisturbances: 0, orphanedReplies: 0, typedSentWaiters: 0, sentQueueListeners: new Set() };
 }
 
 /** The RESP_SENT queues lost track of which reply is whose (see
@@ -45,16 +64,33 @@ export function noteSentDisturbance(ctx: { rt: { replyOrder: ReplyOrderRuntime }
   ctx.rt.replyOrder.sentDisturbances += 1;
 }
 
-/** Whether a RESP_ERR routed to `waiter` leaves the other waiters' credits
- *  sound. The firmware answers in order, so when `waiter` is the newest
- *  command written (and no reply ahead of it may have been its own), the
- *  error is its own or an older command's whose waiter is gone (a timed-out
- *  lookup, say). Either way no other waiter can have been credited out of
- *  turn. Otherwise it may be a younger command's, after a lost reply shifted
- *  the queue. It says nothing sure about `waiter` itself: an older command's
- *  late error may have landed on it. */
+/** A waiter left its queue without a reply that may still come, and leaves
+ *  no tombstone to drop it: its tombstone expired, it timed out marked
+ *  `replyMaybeTaken`, or the session gave up on its GPS probe. Count the
+ *  orphaned reply (see ReplyOrderRuntime.orphanedReplies). It may yet be
+ *  credited to a send, so it is a disturbance too. */
+export function noteReplyOrphaned(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  ctx.rt.replyOrder.orphanedReplies += 1;
+  noteSentDisturbance(ctx);
+}
+
+/** A RESP_OK, RESP_ERR or RESP_SENT came that no waiter or tombstone takes:
+ *  an orphaned reply, or one an orphaned reply displaced, has arrived (see
+ *  ReplyOrderRuntime.orphanedReplies). */
+export function noteUnclaimedReply(ctx: { rt: { replyOrder: ReplyOrderRuntime } }): void {
+  const order = ctx.rt.replyOrder;
+  if (order.orphanedReplies > 0) order.orphanedReplies -= 1;
+}
+
+/** Whether a RESP_ERR routed to `waiter` is surely its own, and so leaves the
+ *  other waiters' credits sound. The firmware answers in order, so when
+ *  `waiter` is the newest command written, no reply ahead of it may have been
+ *  its own, and no orphaned reply may still come, every older command has a
+ *  waiter or tombstone queued ahead of it to take its reply, and the error
+ *  can only be `waiter`'s. Otherwise it may be a younger command's, after a
+ *  lost reply shifted the queue, or an older command's orphaned one. */
 export function errorKeepsQueuesInStep(ctx: { rt: { replyOrder: ReplyOrderRuntime } }, waiter: SentWaiter): boolean {
-  return waiter.seq === ctx.rt.replyOrder.next - 1 && !waiter.replyMaybeTaken;
+  return waiter.seq === ctx.rt.replyOrder.next - 1 && !waiter.replyMaybeTaken && ctx.rt.replyOrder.orphanedReplies === 0;
 }
 
 /** A RESP_SENT queue handled a RESP_SENT or RESP_ERR: wake its listeners. */
@@ -87,7 +123,8 @@ export interface SentWaiter {
   /** The reply wait timed out; the slot only drops the late reply now. */
   tombstone?: boolean;
   /** A tombstone ahead of this waiter dropped a reply that may have been its
-   *  own, so it leaves no tombstone of its own if it times out. */
+   *  own, so it leaves no tombstone of its own if it times out (see
+   *  {@link markNextReplyMaybeTaken}). */
   replyMaybeTaken?: boolean;
 }
 
@@ -98,7 +135,14 @@ export interface SentWaiter {
  *  picks the queues for each reply code, so every tombstone kind marks the
  *  same way. Waiters already marked are skipped (their reply was already
  *  counted as taken), and a tombstone next in line means the dropped reply
- *  was simply late, so nothing is marked. */
+ *  was simply late, so nothing is marked.
+ *
+ *  A marked waiter that times out leaves no tombstone, but an orphaned reply
+ *  ({@link noteReplyOrphaned}). Had the dropped reply been only late, the
+ *  marked waiter's own would normally follow it at once, before its timeout;
+ *  timing out suggests the dropped reply was its own. A tombstone would then
+ *  drop the next command's reply. If its own reply comes after all, the
+ *  orphan count keeps it from passing as the next command's for sure. */
 export function markNextReplyMaybeTaken(...queues: ReadonlyArray<readonly SentWaiter[]>): void {
   let next: SentWaiter | undefined;
   for (const queue of queues) {

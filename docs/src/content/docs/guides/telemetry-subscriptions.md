@@ -169,7 +169,9 @@ one's reply. Requests to different nodes don't wait for each other.
     refused for this, only delayed, and never by more than 20 s. Usually
     the delay is just the moment until the radio has answered every send
     still waiting for its `RESP_SENT` (path discoveries included). It lasts the full 20 s when any
-    `RESP_SENT` went missing or came late meanwhile, or when the radio
+    `RESP_SENT` went missing or came late meanwhile, when an earlier
+    command's reply may still come after the session stopped waiting for
+    it (until a reply no command waits for arrives, or the link drops), or when the radio
     refused the request (`RESP_ERR`), since that error may be another
     command's, even an older one's that came late. A disconnect or
     `stop()` while it waits rejects the login.
@@ -178,7 +180,8 @@ one's reply. Requests to different nodes don't wait for each other.
     isn't recognised. Neither is a
     reply to a request of uncertain tag that arrives once the login has
     stopped waiting, nor one whose `RESP_SENT` was matched wrongly without
-    the session noticing (another command's very late `RESP_SENT`). A few
+    the session noticing (a `RESP_SENT` written before a reconnect, or one
+    for a command the session didn't send). A few
     pushes match the legacy 8-byte login reply, which carries no tag. In the
     rare case that the node's clock equals one of those tags, a real login
     is rejected; log in again.

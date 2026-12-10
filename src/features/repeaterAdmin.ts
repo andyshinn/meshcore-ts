@@ -48,7 +48,14 @@ import { contactRecordFlags, encodeAddUpdateContact, encodeContactRecordRewrite,
 import type { SentAck } from './directMessages';
 import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
-import { errorKeepsQueuesInStep, nextReplySeq, noteSentDisturbance, notifySentQueues, type SentWaiter } from './replyOrder';
+import {
+  errorKeepsQueuesInStep,
+  nextReplySeq,
+  noteReplyOrphaned,
+  noteSentDisturbance,
+  notifySentQueues,
+  type SentWaiter,
+} from './replyOrder';
 import {
   hasUnresolvedTelemetryReq,
   routeTelemetryPush,
@@ -313,16 +320,23 @@ function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdmi
  *  tombstone expires after ADMIN_SENT_TOMBSTONE_MS in case the reply was lost.
  *  A send marked `replyMaybeTaken` is removed outright: its own reply may
  *  already have gone to a tombstone, and a second tombstone would take the
- *  next send's reply too. */
+ *  next send's reply too. Either way its reply may still come once the slot
+ *  is gone, so it is counted as orphaned (see orphanAdminSent). */
 function retireAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
   if (entry.replyMaybeTaken) {
-    unparkAdminSent(ctx, entry);
+    orphanAdminSent(ctx, entry);
     return;
   }
   entry.tombstone = true;
-  // Expiring without its reply counts as a disturbance (see unparkAdminSent):
-  // if the reply was only late, it may yet be credited to a send behind.
-  entry.timer = setTimeout(() => unparkAdminSent(ctx, entry), ADMIN_SENT_TOMBSTONE_MS);
+  entry.timer = setTimeout(() => orphanAdminSent(ctx, entry), ADMIN_SENT_TOMBSTONE_MS);
+}
+
+/** Drop a slot whose reply may still come, with nothing left to drop it: an
+ *  orphaned reply (replyOrder.noteReplyOrphaned). */
+function orphanAdminSent(ctx: FeatureContext, entry: PendingAdminSent): void {
+  if (!ctx.rt.adminCorr.adminSentQueue.includes(entry)) return;
+  unparkAdminSent(ctx, entry);
+  noteReplyOrphaned(ctx);
 }
 
 /** Queue an admin send's RESP_SENT slot. Call it in the same synchronous turn

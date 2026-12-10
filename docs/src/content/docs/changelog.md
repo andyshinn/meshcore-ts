@@ -108,6 +108,23 @@ carry behaviour changes.
 
 ### Fixed
 
+- **A reply nothing is left to drop no longer passes as the newest command's
+  own.** A command's waiter could leave its queue while its reply might still
+  come: its tombstone expired, or it timed out after a tombstone ahead of it
+  dropped a reply that may have been its own (it leaves no tombstone then).
+  That late `RESP_ERR` or `RESP_SENT` then went to the oldest waiting command,
+  and when that was the newest one (a telemetry SUBSCRIBE / UNSUBSCRIBE, say)
+  the session took it as surely that command's. So a SUBSCRIBE credited
+  another send's late `RESP_SENT` looked certain of its tag, and a login to
+  the node went out at once with the node's reply still to come (the case
+  #97 guards against). The session now counts these orphaned replies. While
+  one may still come, no `RESP_ERR` or `RESP_SENT` counts as in step. The
+  count drops when a reply arrives that no command waits for, and resets when
+  the link goes. Nothing else ends it: nothing bounds how late a reply can be.
+  The late reply itself still lands on the oldest waiting command, as before:
+  a reply carries no request id.
+  ([#156](https://github.com/andyshinn/meshcore-ts/issues/156))
+
 - **`setCompanionGpsEnabled` and `setCompanionGpsPeriod` now update
   `GpsConfig`.** They changed the radio's GPS through its CLI but left the
   session's mirror stale until the next custom-vars read. After an `OK`, the

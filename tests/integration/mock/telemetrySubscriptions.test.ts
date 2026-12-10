@@ -376,6 +376,42 @@ describe('a login while an UNSUBSCRIBE has lost its RESP_SENT (#97)', () => {
   });
 });
 
+describe("a login after a SUBSCRIBE is credited an orphaned send's RESP_SENT (#156)", () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  // A DM's RESP_SENT comes after its wait timed out and its tombstone expired,
+  // so nothing drops it: it is credited to the SUBSCRIBE written meanwhile,
+  // with the DM's tag. The queues are empty again by then, so the SUBSCRIBE's
+  // tag looked certain and the login went out with the node's SUBSCRIBE reply
+  // still to come. While an orphaned reply may still come, a RESP_SENT
+  // credit counts as out of step, so the login waits.
+  test('waits instead of taking the tag as certain', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 9, rssi: -70 });
+    radio.knows(alice);
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport });
+    const logins = () => radio.frameLog.ofType('SEND_LOGIN', 'in').length;
+    const before = logins();
+
+    // Past the DM's 5 s wait and its 5 s tombstone.
+    transport.faults.replyTo('SEND_TXT_MSG', { delay: 11_000 });
+    await session.sendDmText(keyOf(alice), 'hi', 'm1');
+    await settle(10_500);
+
+    // The SUBSCRIBE's own RESP_SENT comes after the DM's.
+    transport.faults.replyTo('SEND_BINARY_REQ', { delay: 3_000 });
+    void session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }).catch(() => {});
+    // The DM's RESP_SENT has come: credited to the SUBSCRIBE.
+    await settle(1_000);
+
+    const login = session.repeaterLogin(key, 'hunter2');
+    await settle(100);
+    expect(logins()).toBe(before);
+    await expect(untilSettled(login)).resolves.toMatchObject({ role: 'admin' });
+    expect(logins()).toBe(before + 1);
+  });
+});
+
 // #126: the node keeps a lease after the app exits. The companion matches a
 // pending login by the node's 4-byte key prefix only (MyMesh.cpp
 // onContactResponse), so a push under the old lease that lands while a new
