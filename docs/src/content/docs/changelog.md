@@ -62,6 +62,15 @@ carry behaviour changes.
   [across an app restart](../guides/telemetry-subscriptions/#across-an-app-restart).
   ([#126](https://github.com/andyshinn/meshcore-ts/issues/126))
 
+- **Remote CLI permission per contact.** Companion firmware 1.18 added contact
+  flag bit 4 (`0x10`): a contact holding it can run this radio's CLI over the
+  air. `Contact.remoteCliAllowed` and `DiscoveredContact.remoteCliAllowed`
+  decode it, and `session.setContactRemoteCli(contactKey, allowed)` grants or
+  revokes it, keeping the favourite and telemetry bits. It writes and resolves
+  like `setContactTelemetryPerms`. Helpers: `Models.remoteCliAllowedFromFlags`,
+  `Models.flagsWithRemoteCli`, `Models.CONTACT_FLAG_REMOTE_CLI`.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
+
 ### Changed
 
 - **`subscribeTelemetry` refuses a companion that drops pushes, and names
@@ -177,6 +186,21 @@ carry behaviour changes.
   how to tell it from a complete one. A walk the radio resumes after that is
   watched again, so a second stall settles progress too.
   ([#128](https://github.com/andyshinn/meshcore-ts/issues/128))
+
+- **Overlapping writes to one contact no longer undo each other.**
+  `setContactFavourite`, `setContactTelemetryPerms`, `setContactRemoteCli`,
+  `setContactPath` and `addContactToRadio` each send the whole contact record,
+  built from what the session knew when the call started. Two of them running
+  at once for the same contact could put back a bit the other had just changed,
+  for example re-granting a revoked remote CLI permission on the radio while
+  the app showed it revoked. Calls for the same contact now run one after
+  another, and so does the temporary zero-hop path an anonymous request to a
+  flood contact (`repeaterRequestOwnerInfo` and friends) writes; calls for
+  different contacts are not held up. A call still queued when the link drops
+  (a disconnect, or `stop()`) does not run on the next connection:
+  `setContactRemoteCli` / `setContactTelemetryPerms` resolve false and the
+  others reject.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
 
 ## 0.12.0
 

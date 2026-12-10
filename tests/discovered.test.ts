@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { advTypeToKind, hashSizeFromOutPathLen, hopsFromOutPathLen } from '../src/model/contacts';
+import {
+  advTypeToKind,
+  flagsWithRemoteCli,
+  hashSizeFromOutPathLen,
+  hopsFromOutPathLen,
+  remoteCliAllowedFromFlags,
+} from '../src/model/contacts';
 
 // out_path_len is the packed MeshCore path-length byte: bits 5-0 = hop count,
 // bits 7-6 = hashSize-1. The hop count is the low 6 bits, NOT the raw byte.
@@ -70,5 +76,21 @@ describe('advTypeToKind', () => {
   it('defaults unknown types to chat', () => {
     expect(advTypeToKind(0)).toBe('chat');
     expect(advTypeToKind(99)).toBe('chat');
+  });
+});
+
+// Contact flags bit 4 (0x10): remote CLI allowed (ContactInfo::isRemoteCLIAllowed).
+describe('remoteCliAllowedFromFlags / flagsWithRemoteCli', () => {
+  it('reads bit 4 only', () => {
+    expect(remoteCliAllowedFromFlags(0x10)).toBe(true);
+    expect(remoteCliAllowedFromFlags(0x0f)).toBe(false);
+    expect(remoteCliAllowedFromFlags(0xff)).toBe(true);
+  });
+
+  it('sets and clears bit 4, keeping every other bit', () => {
+    expect(flagsWithRemoteCli(0b1011, true)).toBe(0b1_1011);
+    expect(flagsWithRemoteCli(0xff, false)).toBe(0xef);
+    expect(flagsWithRemoteCli(0x10, true)).toBe(0x10);
+    expect(flagsWithRemoteCli(0x00, false)).toBe(0x00);
   });
 });

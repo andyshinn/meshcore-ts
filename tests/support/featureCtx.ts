@@ -99,6 +99,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     },
     getTransportState: () => 'connected',
     contactsSync: () => {},
+    withContactRecordLock: (_contactKey, fn) => fn(),
   };
   return { ctx, state, events, admin, writes };
 }

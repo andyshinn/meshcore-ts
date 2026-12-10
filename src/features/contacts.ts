@@ -2,9 +2,11 @@ import { Buffer } from 'node:buffer';
 import {
   advTypeToKind,
   CONTACT_FLAG_FAVOURITE,
+  flagsWithRemoteCli,
   flagsWithTelemetryPerms,
   hashSizeFromOutPathLen,
   hopsFromOutPathLen,
+  remoteCliAllowedFromFlags,
   telemetryPermsFromFlags,
 } from '../model/contacts';
 import type { ContactRecord, ContactSource } from '../model/contactTypes';
@@ -120,14 +122,15 @@ export function encodeAddUpdateContact(input: UpdateContactInput): Buffer {
 /** The firmware flags byte to send when rewriting `contact` with
  *  CMD_ADD_UPDATE_CONTACT, which replaces the whole record. The discovered row
  *  holds the byte the radio last reported, so it wins; without one the byte is
- *  rebuilt from the contact's favourite + telemetry permissions. */
+ *  rebuilt from the contact's favourite, telemetry permissions and remote CLI
+ *  permission. */
 export function contactRecordFlags(
   ctx: FeatureContext,
-  contact: Pick<Contact, 'publicKeyHex' | 'favourite' | 'telemetryPerms'>,
+  contact: Pick<Contact, 'publicKeyHex' | 'favourite' | 'telemetryPerms' | 'remoteCliAllowed'>,
 ): number {
   const row = ctx.state.discovered.get(contact.publicKeyHex);
   if (row) return row.flags;
-  const base = contact.favourite ? CONTACT_FLAG_FAVOURITE : 0;
+  const base = flagsWithRemoteCli(contact.favourite ? CONTACT_FLAG_FAVOURITE : 0, contact.remoteCliAllowed === true);
   return contact.telemetryPerms ? flagsWithTelemetryPerms(base, contact.telemetryPerms) : base;
 }
 
@@ -785,6 +788,7 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
     hops: hopsFromOutPathLen(record.outPathLen),
     favourite: (record.flags & 0x01) !== 0,
     telemetryPerms: telemetryPermsFromFlags(record.flags),
+    remoteCliAllowed: remoteCliAllowedFromFlags(record.flags),
     outPathHex: newOutPathHex || undefined,
     outPathHashSize: newOutPathHex ? newOutPathHashSize : existing?.outPathHashSize,
     preferDirect: existing?.preferDirect,

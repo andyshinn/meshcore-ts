@@ -401,6 +401,25 @@ On 1.18 and older there is no `ro.password`: that password gets no reply,
 like any wrong password. On 1.19 setting one password to another's value
 answers `Error, must differ …`.
 
+### Letting a contact run the CLI
+
+On firmware 1.18 and later, another companion can send this radio a CLI
+command over the air. The radio runs it and sends the reply back only when
+the sender's contact has the remote CLI permission (contact flags bit 4);
+from any other contact the command reaches the app as a message. Read the
+permission from `Contact.remoteCliAllowed` / `DiscoveredContact.remoteCliAllowed`
+and change it with `setContactRemoteCli`, which keeps the contact's other flag
+bits:
+
+```ts
+await session.setContactRemoteCli(contact.key, true); // grant
+await session.setContactRemoteCli(contact.key, false); // revoke
+```
+
+The permission gives that contact the same control over the radio as
+`runCli`, so grant it deliberately. `Models.remoteCliAllowedFromFlags` and
+`Models.flagsWithRemoteCli` read and write the bit in a raw flags byte.
+
 ### Remote CLI reply length
 
 A 1.19 repeater's CLI reply can be up to 162 bytes on the air, counting any
@@ -456,7 +475,7 @@ Sensors don't answer status requests with a binary struct.
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,
 `setContactPath`, `addContactToRadio`, `setContactFavourite`,
-`setContactTelemetryPerms`, …), channels (`setChannel`, `pickFreeSlot`,
+`setContactTelemetryPerms`, `setContactRemoteCli`, …), channels (`setChannel`, `pickFreeSlot`,
 `deriveSecret`, …), radio/device settings (`setRadioParams`, `setAdvertName`,
 `setGpsConfig`, `requestCustomVars`, `setCustomVar`, `reboot`, …), time
 (`getDeviceTime` / `setDeviceTime` / `syncDeviceTime`), device admin & signing

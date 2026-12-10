@@ -3,6 +3,7 @@ import {
   type DiscoveredContact,
   hashSizeFromOutPathLen,
   hopsFromOutPathLen,
+  remoteCliAllowedFromFlags,
   telemetryPermsFromFlags,
 } from '../contacts';
 
@@ -66,6 +67,7 @@ function rowToDiscovered(row: DiscoveredRow): DiscoveredContact {
     onRadio: row.on_radio !== 0,
     favourite: row.favourite !== 0,
     telemetryPerms: telemetryPermsFromFlags(row.flags),
+    remoteCliAllowed: remoteCliAllowedFromFlags(row.flags),
   };
 }
 

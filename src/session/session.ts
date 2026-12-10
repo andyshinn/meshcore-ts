@@ -69,7 +69,7 @@ import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
 import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
-import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
+import { contactKindToAdvType, flagsWithRemoteCli, flagsWithTelemetryPerms } from '../model/contacts';
 import type { ContactRecord } from '../model/contactTypes';
 import {
   ContactTableFullError,
@@ -297,6 +297,9 @@ export class MeshCoreSession {
   } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
+  /** Per-contact tail of the full-record rewrites in flight; see
+   *  withContactRecordLock. */
+  private readonly contactRecordLocks = new Map<string, Promise<void>>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   /** Intervals requested by active watchRadioSettings() subscribers. */
   private readonly settingsWatchers = new Set<{ intervalMs: number }>();
@@ -378,6 +381,7 @@ export class MeshCoreSession {
       getTransportState: () => this.getTransportState(),
       contactsSync: (signal) => this.contactsSync(signal),
       noteReplyDropped: (code, errorCode) => this.noteReplyDropped(code, errorCode),
+      withContactRecordLock: (contactKey, fn) => this.withContactRecordLock(contactKey, fn),
     };
   }
 
@@ -1792,6 +1796,14 @@ export class MeshCoreSession {
     outPathHex: string,
     opts: { manual: boolean; preferDirect?: boolean } = { manual: true },
   ): Promise<void> {
+    return this.withContactRecordLock(contactKey, () => this.setContactPathLocked(contactKey, outPathHex, opts));
+  }
+
+  private async setContactPathLocked(
+    contactKey: string,
+    outPathHex: string,
+    opts: { manual: boolean; preferDirect?: boolean },
+  ): Promise<void> {
     const state = this.state;
     const contact = state.getContact(contactKey);
     if (!contact) throw new Error(`unknown contact ${contactKey}`);
@@ -1860,6 +1872,10 @@ export class MeshCoreSession {
   /** Commit a discovered contact to the radio's store (CMD_ADD_UPDATE_CONTACT).
    *  Awaits the radio's RESP_OK/ERR before marking the contact on-radio. */
   async addContactToRadio(publicKeyHex: string): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.addContactToRadioLocked(publicKeyHex));
+  }
+
+  private async addContactToRadioLocked(publicKeyHex: string): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1910,6 +1926,10 @@ export class MeshCoreSession {
    *  with ProtocolError when it refuses. Discovered-only contacts update
    *  locally. */
   async setContactFavourite(publicKeyHex: string, favourite: boolean): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.setContactFavouriteLocked(publicKeyHex, favourite));
+  }
+
+  private async setContactFavouriteLocked(publicKeyHex: string, favourite: boolean): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1942,35 +1962,130 @@ export class MeshCoreSession {
    *  in the discovered pool. On success, emits `contactUpserted` + `contacts`
    *  (on-radio contacts) and `discovered`. */
   async setContactTelemetryPerms(contactKey: string, perms: TelemetryPerms): Promise<boolean> {
+    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
+    return this.writeContactFlags(
+      'setContactTelemetryPerms',
+      contactKey,
+      (flags) => flagsWithTelemetryPerms(flags, next),
+      (contact) => ({ ...contact, telemetryPerms: next }),
+    );
+  }
+
+  /** Grant or revoke a contact's permission to run this radio's CLI over the
+   *  air (contact flags bit 4, companion firmware 1.18+). With it set, the radio
+   *  runs a CLI command from that contact itself and replies with the output;
+   *  without it the command reaches the app as a message instead. This hands the
+   *  contact admin control of the radio, so grant it deliberately.
+   *  `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  Writes and resolves like {@link setContactTelemetryPerms}: the other flag
+   *  bits (favourite, telemetry permissions) are kept; an on-radio contact is
+   *  rewritten with CMD_ADD_UPDATE_CONTACT and resolves true on RESP_OK, false
+   *  on RESP_ERR / timeout / no radio; a discovered-only contact updates locally
+   *  and the bit goes to the radio when it is added. Throws UnknownContactError
+   *  for a key not in the discovered pool. */
+  async setContactRemoteCli(contactKey: string, allowed: boolean): Promise<boolean> {
+    return this.writeContactFlags(
+      'setContactRemoteCli',
+      contactKey,
+      (flags) => flagsWithRemoteCli(flags, allowed),
+      (contact) => ({ ...contact, remoteCliAllowed: allowed }),
+    );
+  }
+
+  /** Shared body of the contact-flag setters: rewrite the flags byte with
+   *  `patchFlags` (on the radio for an on-radio contact, locally otherwise),
+   *  then mirror it into the discovered row and, via `patchContact`, the
+   *  contact list. */
+  private writeContactFlags(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
+    return this.withContactRecordLock(
+      contactKey,
+      () => this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
+      async (reason) => {
+        this.log.warn(`${op} not sent: ${reason}`);
+        return false;
+      },
+    );
+  }
+
+  private async writeContactFlagsLocked(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
     const publicKeyHex = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
       throw new UnknownContactError(publicKeyHex);
     }
-    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
-    const flags = flagsWithTelemetryPerms(row.flags, next);
+    const flags = patchFlags(row.flags);
     if (row.on_radio !== 0) {
       if (!this.isCommandable()) return false;
       let ack: AckResult;
       try {
         ack = await this.writeContactRecord(row, { flags });
       } catch (err) {
-        this.log.warn(`setContactTelemetryPerms write failed: ${(err as Error).message}`);
+        this.log.warn(`${op} write failed: ${(err as Error).message}`);
         return false;
       }
       if (!ack.ok) {
         this.log.warn(
-          `setContactTelemetryPerms not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
+          `${op} not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
         );
         return false;
       }
     }
     this.state.discovered.setFlags(publicKeyHex, flags);
     const existing = this.state.getContact(`c:${publicKeyHex}`);
-    if (existing) upsertContact(this.ctx, { ...existing, telemetryPerms: next });
+    if (existing) upsertContact(this.ctx, patchContact(existing));
     emitDiscovered(this.ctx);
     return true;
+  }
+
+  /** Run `fn` after every earlier full-record rewrite of the same contact has
+   *  settled. CMD_ADD_UPDATE_CONTACT replaces the whole record, built from the
+   *  discovered row as it was when the write started, and local state catches
+   *  up only on the radio's OK. Two overlapping rewrites would each carry the
+   *  other's old bits, so a revoked permission (remote CLI, say) could come
+   *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  A call queued on one connection does not run on another: if the link was
+   *  torn down (a disconnect, or stop()) while it waited, it runs `stale`
+   *  instead of `fn` (default: reject with `reason`), so it can't land on a
+   *  reconnected or restarted session after the writes queued ahead of it
+   *  failed. Like requestCustomVars, which refuses to send across a
+   *  connection change for the same reason. */
+  private async withContactRecordLock<T>(
+    contactKey: string,
+    fn: () => Promise<T>,
+    stale: (reason: string) => Promise<T> = (reason) => Promise.reject(new Error(reason)),
+  ): Promise<T> {
+    const key = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
+    const startGen = this.startGen;
+    const connectionGen = this.connectionGen;
+    const prev = this.contactRecordLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => mine);
+    this.contactRecordLocks.set(key, tail);
+    await prev;
+    try {
+      if (startGen !== this.startGen) return await stale(SESSION_NOT_STARTED);
+      if (connectionGen !== this.connectionGen) return await stale('the connection closed before the request was sent');
+      return await fn();
+    } finally {
+      release();
+      if (this.contactRecordLocks.get(key) === tail) this.contactRecordLocks.delete(key);
+    }
   }
 
   /** Rewrite a contact's whole on-radio record (CMD_ADD_UPDATE_CONTACT) and

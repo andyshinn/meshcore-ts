@@ -660,20 +660,24 @@ export async function sendAnonReq(
       // last advert time, position — is carried through unchanged; a host-clock
       // last_advert_timestamp would make the radio drop the node's next adverts
       // as replays. Awaiting the RESP_OK keeps it from settling another
-      // writer's ack.
-      shimSent = true;
-      await ctx.request(
-        row
-          ? encodeContactRecordRewrite(row, { outPathHex: '' })
-          : encodeAddUpdateContact({
-              publicKeyHex: contact.publicKeyHex,
-              advType: contactKindToAdvType(contact.kind),
-              flags: contactRecordFlags(ctx, contact),
-              outPathHex: '',
-              name: contact.name,
-              timestampUnix: 0,
-            }),
-      );
+      // writer's ack. The contact lock, with the row read inside it, keeps an
+      // overlapping flags write (a remote CLI revoke, say) from being undone.
+      await ctx.withContactRecordLock(contact.publicKeyHex, async () => {
+        const current = ctx.state.discovered.get(contact.publicKeyHex);
+        shimSent = true;
+        await ctx.request(
+          current
+            ? encodeContactRecordRewrite(current, { outPathHex: '' })
+            : encodeAddUpdateContact({
+                publicKeyHex: contact.publicKeyHex,
+                advType: contactKindToAdvType(contact.kind),
+                flags: contactRecordFlags(ctx, contact),
+                outPathHex: '',
+                name: contact.name,
+                timestampUnix: 0,
+              }),
+        );
+      });
     }
     return await sendTaggedReq(ctx, frame, 'anon request', {
       timeoutMs,
