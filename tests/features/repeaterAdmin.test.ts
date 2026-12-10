@@ -439,9 +439,9 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     b.writeUInt16LE(battMv, 0);
     return b;
   }
-  function setup() {
+  function setup(kind: Contact['kind'] = 'chat') {
     const h = makeCtx();
-    addContact(h.state);
+    addContact(h.state, { kind });
     registerAdminHooks(h.ctx);
     const seen: Array<{ contactKey: string; payloadHex: string; fields: unknown[] }> = [];
     h.events.on('repeaterStatus', (snap) => seen.push(snap));
@@ -459,6 +459,23 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     expect(seen[0].contactKey).toBe(`c:${PK}`);
     expect(seen[0].payloadHex).toBe(statusBlob(4200).toString('hex'));
     expect(seen[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2, unit: 'V' });
+  });
+
+  it("decodes a room server's tag-matched reply with the room layout", async () => {
+    const { ctx, seen } = setup('room');
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+
+    const blob = Buffer.alloc(52); // ServerStats: u16 n_posted @48, u16 n_post_push @50
+    blob.writeUInt16LE(3, 48);
+    blob.writeUInt16LE(2, 50);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', blob), ctx);
+    await flush();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].fields.slice(-2)).toEqual([
+      { name: 'Posted', value: 3, unit: undefined },
+      { name: 'Post pushes', value: 2, unit: undefined },
+    ]);
   });
 
   it("drops an older status request's tag-matched reply once a newer one is sent", async () => {

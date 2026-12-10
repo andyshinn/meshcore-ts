@@ -506,8 +506,9 @@ export function buildSendBinaryReq(destPublicKeyHex: string, reqData: Buffer): B
 
 // PUSH_STATUS_RESPONSE (firmware: companion_radio/MyMesh.cpp):
 //   [0x87][1B reserved][6B sender pub_key_prefix][status bytes...]
-// "status bytes" is the repeater's `RepeaterStats` struct, memcpy'd straight
-// onto the wire — see STATUS_FIELDS below for the layout. We surface
+// "status bytes" is the node's stats struct, memcpy'd straight onto the wire:
+// a repeater's `RepeaterStats` or a room server's `ServerStats` — see
+// STATUS_FIELDS / ROOM_STATUS_FIELDS below for the layouts. We surface
 // (a) the sender prefix, (b) the raw hex payload so a renderer can fall back
 // to hex for firmware versions that grow the struct further, and (c) the
 // decoded fields.
@@ -517,20 +518,28 @@ export interface StatusResponse {
   fields: StatusField[];
 }
 
+/** The kinds of node a status reply can come from; the same strings as a
+ *  contact's `kind`, so `contact.kind` can be passed straight in. */
+export type StatusNodeKind = 'chat' | 'repeater' | 'room' | 'sensor';
+
 export interface StatusField {
   name: string;
   value: number | string;
   unit?: string;
 }
 
-export function parseStatusResponse(frame: Buffer): StatusResponse | null {
+/** Parse a PUSH_STATUS_RESPONSE frame. `kind` is the sender's contact kind,
+ *  which picks the status layout (see {@link decodeStatusFields}); the frame
+ *  itself doesn't say. Look the sender up by `senderPubKeyPrefixHex` first when
+ *  it may be a room server. */
+export function parseStatusResponse(frame: Buffer, kind?: StatusNodeKind): StatusResponse | null {
   if (frame.length < 8) return null;
   const senderPubKeyPrefixHex = frame.subarray(2, 8).toString('hex');
   const payload = frame.subarray(8);
   return {
     senderPubKeyPrefixHex,
     payloadHex: payload.toString('hex'),
-    fields: decodeStatusFields(payload),
+    fields: decodeStatusFields(payload, kind),
   };
 }
 
@@ -575,13 +584,32 @@ const STATUS_FIELDS: StatDescriptor[] = [
   { name: 'RX errors', offset: 52, size: 4, read: (b, o) => b.readUInt32LE(o) }, // n_recv_errors (firmware ≥ v1.12.0)
 ];
 
-// Decode as much of the status blob as the payload actually carries. Truncated
-// and legacy (pre-v1.12.0) frames are prefixes of the same struct, so stopping at
-// the first field that doesn't fit yields every field that is present. `b` is
-// the status blob alone (a PUSH_STATUS_RESPONSE payload past its 6-byte prefix).
-export function decodeStatusFields(b: Buffer): StatusField[] {
+// A room server's `struct ServerStats` (simple_room_server/MyMesh.cpp:26-40 at
+// room-server-v1.19.0, unchanged since it began answering status requests in
+// v1.7.0) shares the repeater's first 48 bytes, then ends with two u16 post
+// counters where the repeater has RX airtime and RX errors: 52 bytes in all.
+const ROOM_STATUS_FIELDS: StatDescriptor[] = [
+  ...STATUS_FIELDS.filter((f) => f.offset < 48),
+  { name: 'Posted', offset: 48, size: 2, read: (b, o) => b.readUInt16LE(o) }, // n_posted
+  { name: 'Post pushes', offset: 50, size: 2, read: (b, o) => b.readUInt16LE(o) }, // n_post_push
+];
+
+/** Decode as much of a status blob as the payload actually carries. `b` is the
+ *  status blob alone (a PUSH_STATUS_RESPONSE payload past its 6-byte prefix).
+ *
+ *  `kind` is the sender's contact kind; the blob doesn't identify its layout.
+ *  `'room'` decodes a room server's tail as `Posted` / `Post pushes`; anything
+ *  else, including omitting it, uses the repeater layout (`RX airtime` /
+ *  `RX errors`). Sensors don't answer status requests with a binary struct
+ *  (SensorMesh defines REQ_TYPE_GET_STATUS but never handles it), so there is
+ *  no sensor layout.
+ *
+ *  Truncated and legacy (pre-v1.12.0 repeater) frames are prefixes of the same
+ *  struct, so stopping at the first field that doesn't fit yields every field
+ *  that is present. */
+export function decodeStatusFields(b: Buffer, kind?: StatusNodeKind): StatusField[] {
   const fields: StatusField[] = [];
-  for (const f of STATUS_FIELDS) {
+  for (const f of kind === 'room' ? ROOM_STATUS_FIELDS : STATUS_FIELDS) {
     if (b.length < f.offset + f.size) break;
     fields.push({ name: f.name, value: f.read(b, f.offset), unit: f.unit });
   }

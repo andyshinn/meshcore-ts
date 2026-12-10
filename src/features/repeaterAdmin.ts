@@ -702,7 +702,7 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     // request still takes the radio's one mesh-request slot.
     onSent: (sent) => {
       claimMeshRequestSlot(ctx, () => {});
-      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
+      awaitStatusByTag(ctx, contactKey, contact.kind, sent.expectedAckHex);
     },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
@@ -725,7 +725,7 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
  *  when a newer mesh request cleared the radio's pending status. Wait on the
  *  tag too, so that reply is still reported. Only the newest status request to
  *  a contact waits: an older one's reply would report a stale snapshot. */
-function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string): void {
+function awaitStatusByTag(ctx: FeatureContext, contactKey: string, kind: ContactKind, tagHex: string): void {
   const tags = ctx.rt.adminCorr.statusTags;
   const previous = tags.get(contactKey);
   if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
@@ -742,7 +742,7 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: strin
         contactKey,
         receivedAt: Date.now(),
         payloadHex: payload.toString('hex'),
-        fields: decodeStatusFields(payload),
+        fields: decodeStatusFields(payload, kind),
       });
     }, release)
     .catch((err) => ctx.log.debug(`status response for ${contactKey}: ${(err as Error).message}`));
@@ -1334,15 +1334,16 @@ function handleStatusResponse(frame: Buffer, ctx: FeatureContext): void {
     ctx.log.warn(`status response from unknown sender prefix=${parsed.senderPubKeyPrefixHex}`);
     return;
   }
+  // The sender's kind picks the layout: a room server's tail is post counters,
+  // so decode only once the sender is known.
+  const fields = decodeStatusFields(frame.subarray(8), contact.kind);
   ctx.events.emit('repeaterStatus', {
     contactKey: contact.key,
     receivedAt: Date.now(),
     payloadHex: parsed.payloadHex,
-    fields: parsed.fields,
+    fields,
   });
-  ctx.log.debug(
-    `status response from "${contact.name}" payload=${parsed.payloadHex.length / 2}B fields=${parsed.fields.length}`,
-  );
+  ctx.log.debug(`status response from "${contact.name}" payload=${parsed.payloadHex.length / 2}B fields=${fields.length}`);
 }
 
 function handleTelemetryResponse(frame: Buffer, ctx: FeatureContext): void {

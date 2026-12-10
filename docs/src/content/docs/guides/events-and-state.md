@@ -395,6 +395,18 @@ CLI command.
 65535, so 65535 means "65535 or more". Older firmware cuts the 32-bit count to
 16 bits, so a small value from a pre-1.19 node may have wrapped.
 
+### Status: room servers
+
+A room server's status reply has the repeater's fields up to `Flood dups`,
+then `Posted` (posts the room has stored) and `Post pushes` (posts it has
+sent on to members) in place of `RX airtime` and `RX errors`. Both are 16-bit
+counts since the room booted; `clear stats` doesn't reset them, and they wrap
+past 65535. The session picks the
+layout from the contact's `kind`, so keep a room's contact kind correct. To
+decode a raw blob yourself, pass the kind:
+`Protocol.decodeStatusFields(Buffer.from(s.payloadHex, 'hex'), 'room')`.
+Sensors don't answer status requests with a binary struct.
+
 ## What the session can do
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,
