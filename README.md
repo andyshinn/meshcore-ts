@@ -78,7 +78,8 @@ session.events.on('syncProgress', (p) => console.log(p.phase, p.contacts));
 session.start();
 
 // When your transport connects, the session runs the handshake automatically:
-//   DEVICE_QUERY → APP_START → GET_AUTOADD_CONFIG → GET_CONTACTS →
+//   DEVICE_QUERY → APP_START → GET_AUTOADD_CONFIG → GET_CUSTOM_VARS →
+//   `get ble.name` CLI probe (ver code 14+) → GET_CONTACTS →
 //   channel enumeration → battery →
 //   clock sync (pushes host time if the radio is behind, or if GET_DEVICE_TIME
 //   gets no answer or RESP_ERR) → drain.
@@ -130,6 +131,8 @@ class BleTransport implements Transport {
 All payloads are exported types (see `MeshCoreEventMap`).
 
 `deviceCapabilities.gps` says whether the radio can drive a GPS module (`true` / `false`), or `undefined` until the handshake's `CMD_GET_CUSTOM_VARS` read answers (or on firmware without that command); treat `undefined` as "allow". Firmware detects the module at boot only, so one attached later reads `false` until the radio reboots.
+
+`deviceCapabilities.companionCli` tells companion firmware 1.18 from 1.19, which both report ver code 14: `'1.18'` or `'1.19'` once the handshake's `get ble.name` probe answers, `undefined` before that, below ver code 14, or when the probe gets no answer.
 
 ## What the session can do
 

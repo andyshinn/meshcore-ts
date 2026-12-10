@@ -84,7 +84,9 @@ export interface FeatureContext {
    *  must happen in wire order. `onWriteSettled` runs once the transport write
    *  completes or fails, which may be after the request has settled (a timeout
    *  does not wait for the write); on a transport with `whenWritten`, once
-   *  that resolves too. Rejects ProtocolTimeoutError on timeout. */
+   *  that resolves too. Rejects ProtocolTimeoutError on timeout. Aborting
+   *  `release` gives up the request's place in both reply FIFOs, for a caller
+   *  that knows its answer was lost; it rejects with `release.reason`. */
   requestOrError(
     frame: Buffer,
     expect: number,
@@ -93,6 +95,7 @@ export interface FeatureContext {
       match?: (frame: Buffer) => boolean;
       onReply?: (frame: Buffer) => void;
       onWriteSettled?: () => void;
+      release?: AbortSignal;
     },
   ): Promise<Buffer>;
   /** Event bus the feature broadcasts on (was the module-level `emit`). */

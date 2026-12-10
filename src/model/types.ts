@@ -417,6 +417,21 @@ export interface DeviceCapabilities {
    *  so older firmware isn't locked out. The firmware detects the module at
    *  boot only: one attached later reads `false` until the radio reboots. */
   gps?: boolean;
+  /** Which companion CLI the radio runs. Firmware 1.18 and 1.19 both report
+   *  ver code 14, so the session asks: it runs `get ble.name` (a 1.19 key)
+   *  over CMD_RUN_CLI_COMMAND once per connect on ver code 14+, during the
+   *  handshake and before phase `done`, and again on demand while unknown.
+   *  `'1.18'` (it answers `Unknown command`): tz.offset keeps whole hours, and
+   *  the ble.name, adc.multiplier, buzzer and `gps …` keys are unknown.
+   *  `'1.19'` (it answers the name): 1.19 or later, with the 1.19 keys and
+   *  fractional tz.offset. Some of those keys still depend on the build or
+   *  board: `buzzer` needs PIN_BUZZER, `gps …` a location provider, and
+   *  `adc.multiplier` an adjustable ADC; without them they answer `Unknown
+   *  command` or an error. `undefined` before the probe answers, below ver
+   *  code 14, when the probe failed (no reply, RESP_ERR, an unexpected reply)
+   *  and after a disconnect. DeviceInfo.firmwareVersion is not used: it is
+   *  whatever the build sets FIRMWARE_VERSION to. */
+  companionCli?: '1.18' | '1.19';
 }
 export const DEFAULT_DEVICE_CAPABILITIES: DeviceCapabilities = {
   identityKeyIO: false,

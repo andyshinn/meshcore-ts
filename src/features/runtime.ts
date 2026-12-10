@@ -1,6 +1,6 @@
 import { DmObservations, MeshObservations } from '../model/meshObservations';
 import { type ChannelsRuntime, createChannelsRuntime } from './channels';
-import { type CompanionCliRuntime, createCompanionCliRuntime } from './companionCli';
+import { type CompanionCliLevel, type CompanionCliRuntime, createCompanionCliRuntime } from './companionCli';
 import { type ContactsIterRuntime, createContactsIterRuntime } from './contacts';
 import { createGpsRuntime, type GpsRuntime } from './customVars';
 import { createDeviceAdminRuntime, type DeviceAdminRuntime } from './deviceAdmin';
@@ -21,6 +21,18 @@ export interface LinkRuntime {
   /** FIRMWARE_VER_CODE from a RESP_DEVICE_INFO received on this connection;
    *  0 until one arrives. */
   firmwareVerCode: number;
+  /** Bumped each time the link drops, so a call can tell it is still on the
+   *  connection it started on. */
+  generation: number;
+  /** The `get ble.name` probe that tells companion CLI 1.18 from 1.19 on this
+   *  connection (see `probeCompanionCli`), in flight or answered; null until
+   *  one is sent, after one fails, and after the link drops. */
+  companionCliProbe: Promise<CompanionCliLevel | undefined> | null;
+  /** That probe while it awaits its reply: `seq` is its write-order stamp,
+   *  and `abort` gives up the reply and frees its slots. The session calls it
+   *  once a command written after the probe is answered (the radio answers in
+   *  order, so the probe's reply was lost). Null otherwise. */
+  companionCliProbeWait: { seq: number; abort: (reason: Error) => void } | null;
 }
 
 /** Per-session mutable state, replacing every former module-level global. */
@@ -47,7 +59,7 @@ export interface SessionRuntime {
  *  mutable state in one place, so nothing leaks across session instances. */
 export function createSessionRuntime(): SessionRuntime {
   return {
-    link: { firmwareVerCode: 0 },
+    link: { firmwareVerCode: 0, generation: 0, companionCliProbe: null, companionCliProbeWait: null },
     meshObs: new MeshObservations(),
     dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),

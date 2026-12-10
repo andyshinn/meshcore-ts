@@ -228,8 +228,16 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
  *  so a late reply to an earlier command is never taken for this one's. A
  *  command with its own `XX|` prefix is sent with the session's tag in place
  *  of that prefix and resolved with the caller's prefix restored (e.g.
- *  `'ab|Unknown command'`); the radio never sees the caller's prefix. */
-export async function runCli(ctx: FeatureContext, command: string, opts: LocalCliOptions = {}): Promise<string> {
+ *  `'ab|Unknown command'`); the radio never sees the caller's prefix.
+ *  `lost` (internal) is for a caller that learns the reply was lost:
+ *  aborting it frees the command's reply slots, unlike `opts.signal`, and the
+ *  call rejects with its reason. */
+export async function runCli(
+  ctx: FeatureContext,
+  command: string,
+  opts: LocalCliOptions = {},
+  lost?: AbortSignal,
+): Promise<string> {
   // Read once: what is validated here is what the wait uses.
   const { signal, timeoutMs = LOCAL_CLI_TIMEOUT_MS } = opts;
   checkTimeoutMs('timeoutMs', timeoutMs);
@@ -286,6 +294,7 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
       .requestOrError(frame, RESP.CLI_REPLY, {
         timeoutMs,
         match: matchesTag,
+        release: lost,
         onWriteSettled: () => {
           written = true;
           release();
@@ -371,6 +380,73 @@ export function parseCliDuration(text: string): number | undefined {
   return Number(m[1]) * (m[2] === 'h' ? 3600 : m[2] === 'm' ? 60 : 1);
 }
 
+// ---- 1.18 / 1.19 ----
+
+/** Which companion CLI a radio runs: `DeviceCapabilities.companionCli`. */
+export type CompanionCliLevel = '1.18' | '1.19';
+
+/** The command {@link probeCompanionCli} sends: a read of a key 1.19 added
+ *  (fw-1.19: companion_radio/MyMesh.cpp:2160-2167) that 1.18 does not know
+ *  (`Unknown command`). It changes nothing on the radio. */
+export const COMPANION_CLI_PROBE_COMMAND = 'get ble.name';
+
+/** Set (or, with `undefined`, clear) `DeviceCapabilities.companionCli` and
+ *  emit `deviceCapabilities` when it changed. */
+export function setCompanionCliCapability(ctx: FeatureContext, level: CompanionCliLevel | undefined): void {
+  const current = ctx.state.getDeviceCapabilities();
+  if (current.companionCli === level) return;
+  const next = { ...current };
+  if (level === undefined) delete next.companionCli;
+  else next.companionCli = level;
+  ctx.state.setDeviceCapabilities(next);
+  ctx.events.emit('deviceCapabilities', next);
+}
+
+/** Tell companion CLI 1.18 from 1.19 (both report FIRMWARE_VER_CODE 14) by
+ *  running {@link COMPANION_CLI_PROBE_COMMAND}: `Unknown command` is 1.18, a
+ *  `> name` reply 1.19 (or later). Sets `DeviceCapabilities.companionCli` and
+ *  resolves the level, or undefined when the radio has not reported ver code
+ *  14+ on this connection, the probe got no reply or RESP_ERR, or the reply
+ *  was neither. Never rejects. One probe per connection: a call while one is
+ *  in flight or answered shares it; a failed one is forgotten, so the next
+ *  call asks again. A probe whose link dropped before it settled sets
+ *  nothing and resolves undefined. While it waits, `rt.link.companionCliProbeWait`
+ *  lets the session give it up once a later command's answer shows its reply
+ *  was lost, so it does not hold the oldest RESP_ERR slot. */
+export function probeCompanionCli(ctx: FeatureContext): Promise<CompanionCliLevel | undefined> {
+  const link = ctx.rt.link;
+  if (link.companionCliProbe) return link.companionCliProbe;
+  if (link.firmwareVerCode < LOCAL_CLI_MIN_VER) return Promise.resolve(undefined);
+  const lost = new AbortController();
+  // The stamp the probe's request is about to get (runCli stamps it
+  // synchronously, before its first await).
+  const wait = { seq: ctx.rt.replyOrder.next, abort: (reason: Error) => lost.abort(reason) };
+  link.companionCliProbeWait = wait;
+  const probe: Promise<CompanionCliLevel | undefined> = runCli(ctx, COMPANION_CLI_PROBE_COMMAND, {}, lost.signal)
+    .then(
+      (reply): CompanionCliLevel | undefined => {
+        if (reply === LOCAL_CLI_UNKNOWN_COMMAND) return '1.18';
+        if (reply.startsWith('> ')) return '1.19';
+        ctx.log.debug(`companion CLI probe: unexpected reply ${JSON.stringify(reply)}`);
+        return undefined;
+      },
+      (err: unknown) => {
+        ctx.log.debug(`companion CLI probe: ${(err as Error).message}`);
+        return undefined;
+      },
+    )
+    .then((level) => {
+      if (link.companionCliProbeWait === wait) link.companionCliProbeWait = null;
+      // The teardown clears the slot: this probe's link is gone.
+      if (link.companionCliProbe !== probe) return undefined;
+      if (level === undefined) link.companionCliProbe = null;
+      else setCompanionCliCapability(ctx, level);
+      return level;
+    });
+  link.companionCliProbe = probe;
+  return probe;
+}
+
 // ---- tz.offset ----
 
 /** `get tz.offset`: hours east of UTC at the precision the radio prints.
@@ -394,20 +470,24 @@ export function formatTzOffset119(hours: number): string {
 }
 
 /** `set tz.offset <hours>`, -12..14. 1.18 stores an int8: it truncates a
- *  fraction yet answers OK. So after a fractional write the offset is read
- *  back. A reply printed without a decimal point (1.18's `%d`) rejects
- *  CompanionCliError saying the firmware keeps whole hours (the radio then
- *  holds the truncated value). 1.19 stores a float32 and prints it to one
- *  decimal (two for odd quarter hours), so the read-back must equal that
- *  print of `hours` (5.14999999 reads back as `5.2`); any other value rejects
- *  as changed by another write. The session's own calls run one at a time, so
- *  only a write from elsewhere (`runCli`, another app) can do that. */
+ *  fraction yet answers OK. So a fractional offset is checked against
+ *  `DeviceCapabilities.companionCli` first, probing for it when unknown
+ *  ({@link probeCompanionCli}): on `'1.18'` it rejects CompanionCliError
+ *  saying the firmware keeps whole hours, and nothing is written. Otherwise
+ *  it is written and read back. A reply printed without a decimal point
+ *  (1.18's `%d`, when the probe could not tell) rejects the same way, but
+ *  the radio then holds the truncated value. 1.19 stores a float32 and prints
+ *  it to one decimal (two for odd quarter hours), so the read-back must equal
+ *  that print of `hours` (5.14999999 reads back as `5.2`); any other value
+ *  rejects as changed by another write. The session's own calls run one at a
+ *  time, so only a write from elsewhere (`runCli`, another app) can do that. */
 export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
     return Promise.reject(new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`));
   }
   const rt = ctx.rt.companionCli;
-  const run = rt.tzWrites.then(() => writeTzOffset(ctx, hours));
+  const generation = ctx.rt.link.generation;
+  const run = rt.tzWrites.then(() => writeTzOffset(ctx, hours, generation));
   rt.tzWrites = run.then(
     () => {},
     () => {},
@@ -415,20 +495,39 @@ export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   return run;
 }
 
-async function writeTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
+/** Why a fractional tz.offset fails on 1.18. */
+const TZ_WHOLE_HOURS = 'this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)';
+
+/** `generation`: the link's when the call was made. A call still queued or
+ *  probing when that link drops rejects rather than going on to write on the
+ *  next connection, which may be to another radio. */
+async function writeTzOffset(ctx: FeatureContext, hours: number, generation: number): Promise<void> {
   const setCommand = `set tz.offset ${hours}`;
+  const sameLink = (what: string) => {
+    if (ctx.rt.link.generation !== generation) throw new Error(`link dropped ${what}`);
+  };
+  sameLink('before tz.offset was written');
+  if (!Number.isInteger(hours)) {
+    // A probe already in flight (the handshake's) may fail; then ask once
+    // more before falling back to the write and read-back.
+    const shared = ctx.rt.link.companionCliProbe !== null;
+    let level = await probeCompanionCli(ctx);
+    sameLink('before tz.offset was written');
+    if (level === undefined && shared) {
+      level = await probeCompanionCli(ctx);
+      sameLink('before tz.offset was written');
+    }
+    if (level === '1.18') throw new CompanionCliError(setCommand, '', `${TZ_WHOLE_HOURS}; not sent`);
+  }
   await runChecked(ctx, setCommand);
   if (Number.isInteger(hours)) return;
+  sameLink('before tz.offset was read back');
   const command = 'get tz.offset';
   const reply = await runChecked(ctx, command);
   const printed = replyValue(command, reply);
   const stored = numberOf(command, reply, printed);
   if (!printed.includes('.')) {
-    throw new CompanionCliError(
-      setCommand,
-      reply,
-      `radio stored ${stored}: this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)`,
-    );
+    throw new CompanionCliError(setCommand, reply, `radio stored ${stored}: ${TZ_WHOLE_HOURS}`);
   }
   const expected = formatTzOffset119(hours);
   if (printed !== expected) {

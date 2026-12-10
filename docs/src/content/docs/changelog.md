@@ -71,6 +71,17 @@ carry behaviour changes.
   `Models.flagsWithRemoteCli`, `Models.CONTACT_FLAG_REMOTE_CLI`.
   ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
 
+- **`DeviceCapabilities.companionCli` tells companion CLI 1.18 from 1.19.**
+  Both report `FIRMWARE_VER_CODE` 14. On ver code 14+ the handshake runs
+  `get ble.name` (a 1.19 key) once per connect: `Unknown command` sets
+  `'1.18'`, a name sets `'1.19'`, before `syncProgress` reaches `done`. It is
+  `undefined` below ver code 14, when the probe gets no answer (it stops
+  waiting once a later command is answered, so it never holds up the next
+  command's `RESP_ERR`), and after a disconnect, which now clears `gps` and
+  `companionCli` in one `deviceCapabilities` event. New `Features.CompanionCliLevel` type. See
+  [1.18 or 1.19](../guides/events-and-state/#118-or-119).
+  ([#133](https://github.com/andyshinn/meshcore-ts/issues/133))
+
 ### Changed
 
 - **`subscribeTelemetry` refuses a companion that drops pushes, and names
@@ -253,6 +264,16 @@ carry behaviour changes.
   Like `sendTelemetryReq` and the other admin requests, status now needs a
   companion with `CMD_SEND_BINARY_REQ` (v1.7.3 or later).
   ([#124](https://github.com/andyshinn/meshcore-ts/issues/124))
+
+- **`setCompanionTzOffset` no longer writes a fractional offset to a 1.18
+  radio.** 1.18 truncates it to whole hours and answers `OK`, so the old
+  read-back rejected only after the radio had stored the truncated value. On
+  `companionCli: '1.18'` (probed first if not yet known) a fractional offset
+  now rejects `CompanionCliError` without being sent. If the probe gets no
+  answer, the write and read-back run as before. A call whose link drops
+  before it writes (still queued behind another, or probing) now rejects
+  instead of writing on the next connection.
+  ([#130](https://github.com/andyshinn/meshcore-ts/issues/130))
 
 ### For consumers
 
