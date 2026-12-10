@@ -372,6 +372,33 @@ describe('setContactRemoteCli', () => {
     expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
   });
 
+  test('a change queued before a reconnect does not run on the new link', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+    const granted = radio.frameLog.mark('granted');
+
+    transport.faults.replyTo('ADD_UPDATE_CONTACT', { delay: 1_000 });
+    const revoke = session.setContactRemoteCli(keyOf(alice), false);
+    const regrant = session.setContactRemoteCli(keyOf(alice), true); // queued behind the revoke
+    const favourite = session.setContactFavourite(toHex(alice.publicKey), true).catch((e: unknown) => e);
+    await settle(10);
+    transport.faults.disconnect();
+    await settle(0);
+    transport.reconnect();
+    await advanceUntil(() => session.getSyncProgress().phase === 'done', { what: 'the second handshake' });
+
+    await expect(revoke).resolves.toBe(false);
+    await expect(regrant).resolves.toBe(false);
+    await expect(favourite).resolves.toEqual(new Error('the connection closed before the request was sent'));
+    await settle(3_000);
+    // Only the revoke reached the radio.
+    expect(radio.frameLog.since(granted).filter((f) => f.type === 'ADD_UPDATE_CONTACT' && f.dir === 'in')).toHaveLength(1);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+  });
+
   test('a radio refusal resolves false and leaves state alone', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     radio.knows(alice);

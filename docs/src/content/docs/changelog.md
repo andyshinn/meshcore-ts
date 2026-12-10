@@ -31,8 +31,8 @@ carry behaviour changes.
   the app showed it revoked. Calls for the same contact now run one after
   another, and so does the temporary zero-hop path an anonymous request to a
   flood contact (`repeaterRequestOwnerInfo` and friends) writes; calls for
-  different contacts are not held up. A call still queued when the session is
-  stopped and started again does not run on the new session:
+  different contacts are not held up. A call still queued when the link drops
+  (a disconnect, or `stop()`) does not run on the next connection:
   `setContactRemoteCli` / `setContactTelemetryPerms` resolve false and the
   others reject.
   ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))

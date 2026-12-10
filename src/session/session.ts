@@ -1916,8 +1916,8 @@ export class MeshCoreSession {
     return this.withContactRecordLock(
       contactKey,
       () => this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
-      async () => {
-        this.log.warn(`${op} dropped: the session was restarted while it waited`);
+      async (reason) => {
+        this.log.warn(`${op} not sent: ${reason}`);
         return false;
       },
     );
@@ -1966,17 +1966,20 @@ export class MeshCoreSession {
    *  other's old bits, so a revoked permission (remote CLI, say) could come
    *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key.
    *
-   *  A call queued before a stop() that is followed by a start() belongs to the
-   *  stopped session: when its turn comes it runs `stale` instead of `fn`
-   *  (default: reject SESSION_NOT_STARTED), so it can't write on the new one.
-   *  Without a restart, `fn` runs and sees the stopped session as usual. */
+   *  A call queued on one connection does not run on another: if the link was
+   *  torn down (a disconnect, or stop()) while it waited, it runs `stale`
+   *  instead of `fn` (default: reject with `reason`), so it can't land on a
+   *  reconnected or restarted session after the writes queued ahead of it
+   *  failed. Like requestCustomVars, which refuses to send across a
+   *  connection change for the same reason. */
   private async withContactRecordLock<T>(
     contactKey: string,
     fn: () => Promise<T>,
-    stale: () => Promise<T> = () => Promise.reject(new Error(SESSION_NOT_STARTED)),
+    stale: (reason: string) => Promise<T> = (reason) => Promise.reject(new Error(reason)),
   ): Promise<T> {
     const key = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
     const startGen = this.startGen;
+    const connectionGen = this.connectionGen;
     const prev = this.contactRecordLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => {
@@ -1986,7 +1989,9 @@ export class MeshCoreSession {
     this.contactRecordLocks.set(key, tail);
     await prev;
     try {
-      return await (startGen === this.startGen ? fn() : stale());
+      if (startGen !== this.startGen) return await stale(SESSION_NOT_STARTED);
+      if (connectionGen !== this.connectionGen) return await stale('the connection closed before the request was sent');
+      return await fn();
     } finally {
       release();
       if (this.contactRecordLocks.get(key) === tail) this.contactRecordLocks.delete(key);
