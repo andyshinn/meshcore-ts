@@ -1,9 +1,9 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkTimeoutMs, MAX_TIMER_DELAY_MS } from '../../src/features/timeoutOption';
 import { Errors, type Models } from '../../src/index.js';
 import { frameBuf } from '../support/frames';
-import { deliver, flush, makeSession } from '../support/harness';
+import { deliver, makeSession } from '../support/harness';
 
 // #123: every caller-supplied `timeoutMs` goes through the same check as the
 // telemetry subscriptions' `replyTimeoutMs` (#101). setTimeout fires at once
@@ -55,22 +55,6 @@ function readOnceOpts(ms: number): { readonly timeoutMs: number; reads: number }
       return this.reads === 1 ? ms : Number.NaN;
     },
   };
-}
-
-const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function isSettled(p: Promise<unknown>): Promise<boolean> {
-  let done = false;
-  p.then(
-    () => {
-      done = true;
-    },
-    () => {
-      done = true;
-    },
-  );
-  await flush();
-  return done;
 }
 
 describe('checkTimeoutMs', () => {
@@ -131,15 +115,39 @@ describe('timeoutMs is validated before anything is sent', () => {
 // The options are read once, when the method is called: a getter that turns
 // bad after its first read can't slip past the check into the timer.
 describe('timeoutMs is read once, at call time', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Assert `p` is still pending at 99 ms and rejects at 100 ms. The
+   *  rejection is observed before time advances, so it is never unhandled. */
+  async function timesOutAt100(p: Promise<unknown>): Promise<unknown> {
+    let outcome: { err: unknown } | undefined;
+    p.then(
+      () => {
+        outcome = { err: undefined };
+      },
+      (err: unknown) => {
+        outcome = { err };
+      },
+    );
+    await vi.advanceTimersByTimeAsync(99);
+    expect(outcome).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toBeDefined();
+    return outcome?.err;
+  }
+
   it('sendBinaryRequest waits the validated time for the reply', async () => {
     const { session, transport } = connected();
     const opts = readOnceOpts(100);
     const p = session.sendBinaryRequest(KEY, Buffer.from([0x05]), opts);
-    await flush();
+    await vi.advanceTimersByTimeAsync(0);
     deliver(transport, respSent('cafebabe'));
-    await pause(30);
-    expect(await isSettled(p)).toBe(false);
-    await expect(p).rejects.toThrow(/timed out after 100ms/);
+    expect(String(await timesOutAt100(p))).toMatch(/timed out after 100ms/);
     expect(opts.reads).toBe(1);
   });
 
@@ -147,9 +155,7 @@ describe('timeoutMs is read once, at call time', () => {
     const { session } = connected();
     const opts = readOnceOpts(100);
     const p = session.repeaterSendCli(KEY, 'ver', opts);
-    await pause(30);
-    expect(await isSettled(p)).toBe(false);
-    await expect(p).rejects.toThrow(/timed out after 100ms/);
+    expect(String(await timesOutAt100(p))).toMatch(/timed out after 100ms/);
     expect(opts.reads).toBe(1);
   });
 
@@ -157,9 +163,7 @@ describe('timeoutMs is read once, at call time', () => {
     const { session } = connected();
     const opts = readOnceOpts(100);
     const p = session.requestSelfTelemetry(opts);
-    await pause(30);
-    expect(await isSettled(p)).toBe(false);
-    await expect(p).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+    expect(await timesOutAt100(p)).toBeInstanceOf(Errors.ProtocolTimeoutError);
     expect(opts.reads).toBe(1);
   });
 
@@ -167,9 +171,7 @@ describe('timeoutMs is read once, at call time', () => {
     const { session } = connected();
     const opts = readOnceOpts(100);
     const p = session.runCli('ver', opts);
-    await pause(30);
-    expect(await isSettled(p)).toBe(false);
-    await expect(p).rejects.toBeInstanceOf(Errors.ProtocolTimeoutError);
+    expect(await timesOutAt100(p)).toBeInstanceOf(Errors.ProtocolTimeoutError);
     expect(opts.reads).toBe(1);
   });
 });
