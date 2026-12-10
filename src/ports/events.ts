@@ -44,6 +44,11 @@ export interface MeshCoreEventMap {
   rawPacket: (pkt: { hex: string; source: MeshSource; snr: number; rssi: number }) => void;
   channels: (channels: Channel[]) => void;
   channelPresence: (keys: string[]) => void;
+  /** Handshake and contact-walk progress. Every contact walk ends with
+   *  `contacts` settled at `{ done, total: done }` (records actually
+   *  delivered), whether the radio finished it or went 10s without a record
+   *  (idle timeout), and whether a caller or the library started it. Only a
+   *  complete walk is followed by {@link MeshCoreEventMap.contactsSynced}. */
   syncProgress: (progress: SyncProgress) => void;
   /** The full contact list. Coalesced during a bulk `GET_CONTACTS` sync: fires
    *  once at the end rather than once per contact. While that window is open,

@@ -78,6 +78,15 @@ session.events.on('contactsSynced', ({ count, mostRecentLastmod }) => {
 sync abandoned by a disconnect or a stalled radio still flushes its snapshots,
 so your list is never left stale — you just don't get a summary for it.
 
+Every walk also ends with `syncProgress` settled at `contacts: { done, total:
+done }`, where `done` is the number of records actually delivered. That holds
+for a walk the radio finished, one it went silent on (after 10 s without a
+record), and one the library started on its own (after an advert, say), so a
+"syncing contacts" indicator can clear on a settled count alone. To tell a
+walk that was cut short from a complete one, look for `contactsSynced`: only
+a complete walk emits it. If a stalled radio later resumes the walk, progress
+picks up from the settled count.
+
 `mostRecentLastmod` is the radio's newest contact modification time. Keep it and
 you can ask for an incremental sync next time instead of a full enumeration.
 

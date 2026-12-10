@@ -510,13 +510,17 @@ export function emitDiscovered(ctx: FeatureContext): void {
 }
 
 /** (Re)arm the idle watchdog so a radio that stops mid-iteration can't strand
- *  consumers on a stale list. */
+ *  consumers on a stale list. When it fires, the walk ends the way an END
+ *  would leave it for consumers: snapshots flushed, `syncProgress` settled at
+ *  `{ done, total: done }` (the records actually delivered), waiters released.
+ *  It never emits `contactsSynced`, which is how an app tells a walk the
+ *  watchdog cut short from a complete one. */
 function armBulkWatchdog(ctx: FeatureContext): void {
   const rt = ctx.rt.contactsIter;
   if (rt.bulkWatchdog) clearTimeout(rt.bulkWatchdog);
   rt.bulkWatchdog = setTimeout(() => {
     rt.bulkWatchdog = null;
-    ctx.log.warn('contacts bulk window timed out — flushing coalesced snapshots');
+    ctx.log.warn(`contacts walk went silent at ${rt.iterCount}/${rt.iterTotal} — ending it incomplete`);
     // Detached from any consumer call, so a throwing listener here would be an
     // uncaught exception in a timer callback. Log it instead, like the other
     // timers in this file.
@@ -525,9 +529,19 @@ function armBulkWatchdog(ctx: FeatureContext): void {
     } catch (err) {
       ctx.log.warn(`contacts bulk flush failed: ${(err as Error).message}`);
     } finally {
-      // The radio went silent mid-walk: stop making callers wait on it, and let
-      // the next walk go. The iteration itself stays open (see `iterOpen`).
-      if (rt.iterWalk) endWalk(ctx, rt.iterWalk);
+      try {
+        // Settle the progress bar, or a walk nobody awaits (one the library
+        // started after an advert) would leave it mid-count with no sign the
+        // walk is over (#128). The counters stay: the iteration is still open,
+        // so a late END or a resumed stream carries on from here.
+        ctx.contactsSync({ phase: 'done', done: rt.iterCount });
+      } catch (err) {
+        ctx.log.warn(`contacts progress update failed: ${(err as Error).message}`);
+      } finally {
+        // The radio went silent mid-walk: stop making callers wait on it, and
+        // let the next walk go. The iteration itself stays open (see `iterOpen`).
+        if (rt.iterWalk) endWalk(ctx, rt.iterWalk);
+      }
     }
   }, CONTACTS_BULK_IDLE_MS);
 }

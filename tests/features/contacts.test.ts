@@ -668,6 +668,27 @@ describe('contacts bulk sync: the window always closes', () => {
     expect(discovered).toBe(2);
   });
 
+  it('settles syncProgress at the delivered count, even past a throwing listener', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const { session, transport } = makeSession({ logger: { ...noopLogger, warn } });
+    const seen: Array<{ done: number; total: number }> = [];
+    session.events.on('syncProgress', (p) => seen.push(p.contacts));
+
+    openPartialSync(transport); // START declares 2, one record arrives
+    expect(seen.at(-1)).toEqual({ done: 1, total: 2 });
+
+    const throwing = () => {
+      throw new Error('progress boom');
+    };
+    session.events.on('syncProgress', throwing);
+    await expect(vi.advanceTimersByTimeAsync(11_000)).resolves.not.toThrow();
+
+    expect(seen.at(-1)).toEqual({ done: 1, total: 1 });
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+    expect(warn).toHaveBeenCalledWith('contacts progress update failed: progress boom');
+  });
+
   it('re-arms the watchdog on every RESP_CONTACT, not just at START', async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();
