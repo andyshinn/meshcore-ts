@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { probeCompanionCli } from '../../src/features/companionCli';
 import type { ReplyOrderRuntime } from '../../src/features/replyOrder';
 import type { Channel } from '../../src/model/types';
 import type { LoopbackTransport } from '../../src/ports/transport';
@@ -26,6 +27,8 @@ const K = `c:${PK}`;
 const RESP_OK = Buffer.from([0x00]);
 const RESP_ERR_TABLE_FULL = Buffer.from([0x01, 0x03]);
 const RESP_SENT = 0x06;
+const currTime = (epoch: number): Buffer =>
+  Buffer.from([0x09, epoch & 0xff, (epoch >>> 8) & 0xff, (epoch >>> 16) & 0xff, (epoch >>> 24) & 0xff]);
 const CMD_SEND_BINARY_REQ = 0x32;
 
 function sentReply(tag: number): Buffer {
@@ -209,19 +212,61 @@ describe('orphaned replies (#156)', () => {
     expect(order().orphanedReplies).toBe(0);
   });
 
+  /** Start the companion CLI probe (#155) as the handshake does, and return
+   *  its tagged reply. */
+  async function startCliProbe(): Promise<{ reply: Buffer; waiting: () => boolean }> {
+    const internals = session as unknown as {
+      ctx: Parameters<typeof probeCompanionCli>[0];
+      rt: { link: { firmwareVerCode: number; companionCliProbeWait: unknown } };
+    };
+    internals.rt.link.firmwareVerCode = 14;
+    void probeCompanionCli(internals.ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    const sent = Buffer.from(transport.sent.at(-1) ?? []);
+    expect(sent.subarray(4).toString()).toBe('get ble.name');
+    // RESP_CLI_REPLY carrying the command's `XX|` tag.
+    const reply = Buffer.concat([Buffer.from([0x1d]), sent.subarray(1, 4), Buffer.from('> MyRadio')]);
+    return { reply, waiting: () => internals.rt.link.companionCliProbeWait !== null };
+  }
+
   it("counts the companion CLI probe's reply when a doubtful later answer frees its slot", async () => {
     await markedWaiterTimesOut();
-    const link = (session as unknown as { rt: { link: { companionCliProbeWait: unknown } } }).rt.link;
-    const abort = vi.fn();
-    // A probe written just before C (its slots aren't needed for this).
-    link.companionCliProbeWait = { seq: order().next - 1, abort };
+    const probe = await startCliProbe();
     const { p: c } = await send('c');
     // This RESP_OK may be B's orphaned one rather than C's, so the probe's
     // reply may still come: freeing its slot orphans it too.
     deliver(transport, RESP_OK);
     expect((await c).ok).toBe(true);
-    expect(abort).toHaveBeenCalledTimes(1);
+    expect(probe.waiting()).toBe(false);
     expect(order().orphanedReplies).toBe(2);
+  });
+
+  it('does not count a companion CLI probe already answered in the same read', async () => {
+    await markedWaiterTimesOut();
+    const probe = await startCliProbe();
+    const { p: c } = await send('c');
+    deliver(transport, probe.reply);
+    deliver(transport, RESP_OK);
+    expect((await c).ok).toBe(true);
+    expect(order().orphanedReplies).toBe(1);
+  });
+
+  it('does not let a typed reply passed on by a tombstone free the CLI probe, and counts the displaced reply', async () => {
+    const first = track(session.getDeviceTime());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(first.error).toMatchObject({ name: 'ProtocolTimeoutError' });
+    const probe = await startCliProbe();
+    const second = track(session.getDeviceTime());
+    await vi.advanceTimersByTimeAsync(0);
+    // The first request's late reply clears its tombstone and goes on to the
+    // second. The radio answered the first, written before the probe, so the
+    // probe's reply may still come; the second's own reply is now one more
+    // than anything waits for.
+    deliver(transport, currTime(1_800_000_000));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second.settled).toBe(true);
+    expect(probe.waiting()).toBe(true);
+    expect(order().orphanedReplies).toBe(1);
   });
 
   it('forgets orphaned replies when the link goes', async () => {
