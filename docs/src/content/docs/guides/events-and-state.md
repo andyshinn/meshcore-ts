@@ -300,8 +300,8 @@ try {
 | `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on a board without an adjustable ADC. |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
-| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | |
-| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on. |
+| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | Updates `GpsConfig.enabled` and emits `gpsConfig` when it changed. |
+| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on, so `GpsConfig.enabled` becomes `true` (`gpsConfig` emitted when it changed). The period is not `GpsConfig.intervalSec`, which is the separate `gps_interval` setting. |
 | `getCompanionGpsFirstFixTimeout()` / `setCompanionGpsFirstFixTimeout(s)` | `gps firstfix` | Seconds, 0 = no limit, at most 86400. |
 | `getCompanionGpsFix()` | `gps fix` | `{ current, latitude?, longitude?, satellites?, ageSec?, acquiringSec? }` |
 | `companionGpsOnce({ syncClock })` | `gps once [-s]` | Resolves the firmware's state text, e.g. `'waking gps'`. |

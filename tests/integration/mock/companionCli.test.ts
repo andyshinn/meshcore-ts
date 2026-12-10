@@ -186,6 +186,24 @@ describe('typed companion CLI helpers on fw-1.19', () => {
     });
     await expect(drive(session.getCompanionGpsPeriod())).resolves.toBe(0);
   });
+
+  // The mock has no GPS board (andyshinn/meshcore-mock-radio#74), so only the
+  // refused path runs here; a successful `gps on|off|period N` updating
+  // GpsConfig is unit-tested in tests/features/companionCliHelpers.test.ts.
+  test('a refused gps on / gps period leaves GpsConfig alone', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const before = session.state.getGpsConfig();
+    const emitted: unknown[] = [];
+    session.events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await expect(drive(session.setCompanionGpsEnabled(true))).rejects.toMatchObject({
+      reply: 'Error, gps toggle not found',
+    });
+    await expect(drive(session.setCompanionGpsPeriod(600))).rejects.toMatchObject({
+      reply: 'Error, gps provider not found',
+    });
+    expect(session.state.getGpsConfig()).toEqual(before);
+    expect(emitted).toEqual([]);
+  });
 });
 
 describe('typed companion CLI helpers on fw-1.18', () => {

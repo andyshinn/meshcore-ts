@@ -2694,7 +2694,8 @@ export class MeshCoreSession {
     return companionCli.getGpsStatus(this.ctx);
   }
 
-  /** `gps on` / `gps off`. */
+  /** `gps on` / `gps off`. On success, updates GpsConfig.enabled and emits
+   *  `gpsConfig` when it changed. */
   async setCompanionGpsEnabled(on: boolean): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setGpsEnabled(this.ctx, on);
@@ -2706,7 +2707,8 @@ export class MeshCoreSession {
     return companionCli.getGpsPeriod(this.ctx);
   }
 
-  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on. */
+  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on, so on success
+   *  GpsConfig.enabled becomes true (`gpsConfig` emitted when it changed). */
   async setCompanionGpsPeriod(seconds: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setGpsPeriod(this.ctx, seconds);

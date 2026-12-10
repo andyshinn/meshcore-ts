@@ -7,6 +7,20 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **`setCompanionGpsEnabled` and `setCompanionGpsPeriod` now update
+  `GpsConfig`.** They changed the radio's GPS through its CLI but left the
+  session's mirror stale until the next custom-vars read. After an `OK`, the
+  session now sets `GpsConfig.enabled` (`true` for `gps on` and for any
+  `gps period N`, which also turns GPS on in firmware 1.19:
+  `src/helpers/CommonGpsPrefs.cpp` at `companion-v1.19.0`; `false` for
+  `gps off`) and emits `gpsConfig` when it changed. `intervalSec` is left
+  alone: the CLI period is a separate setting from `gps_interval`. A refused
+  command changes nothing. ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

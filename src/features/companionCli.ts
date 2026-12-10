@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { CompanionCliError, ProtocolError } from '../model/errors';
 import { LOCAL_CLI_TIMEOUT_MS } from '../model/timeouts';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
+import { foldGpsVars } from './customVars';
 import type { FeatureContext } from './feature';
 import { describeErrCode } from './repeaterAdmin';
 
@@ -563,9 +564,13 @@ export async function getGpsStatus(ctx: FeatureContext): Promise<CompanionGpsSta
   return status;
 }
 
-/** `gps on` / `gps off`. */
+/** `gps on` / `gps off`. On `OK`, updates GpsConfig.enabled and emits
+ *  `gpsConfig` when it changed: the CLI toggle and the `gps` custom var are
+ *  the same saved pref (fw: CommonGpsPrefs::setGpsEnabled, CompanionNodePrefs
+ *  `gps_enabled`). */
 export async function setGpsEnabled(ctx: FeatureContext, on: boolean): Promise<void> {
   await runChecked(ctx, on ? 'gps on' : 'gps off');
+  foldGpsVars(ctx, { gps: on ? '1' : '0' }, true);
 }
 
 /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -582,10 +587,15 @@ function checkSeconds(what: string, seconds: number, max: number): void {
   }
 }
 
-/** `gps period <seconds>`; 0 = continuous. The firmware also turns GPS on. */
+/** `gps period <seconds>`; 0 = continuous. The firmware also turns GPS on
+ *  (upstream companion-v1.19.0 src/helpers/CommonGpsPrefs.cpp, `gps period`),
+ *  so on `OK` GpsConfig.enabled becomes true, with `gpsConfig` emitted when it
+ *  changed. The period is a separate pref from `gps_interval`, so
+ *  GpsConfig.intervalSec is left alone. */
 export async function setGpsPeriod(ctx: FeatureContext, seconds: number): Promise<void> {
   checkSeconds('GPS period', seconds, 0xffffffff);
   await runChecked(ctx, `gps period ${seconds}`);
+  foldGpsVars(ctx, { gps: '1' }, true);
 }
 
 /** `gps firstfix`: how long a start waits for its first fix, in seconds;
