@@ -281,10 +281,6 @@ export class MeshCoreSession {
     settled: Promise<boolean>;
     gaveUp: boolean;
   } | null = null;
-  /** The handshake's companion CLI probe (`get ble.name`) while it awaits
-   *  its reply. `seq`: its write-order stamp. `abort` gives up the reply
-   *  slots once a command written after it is answered (noteLaterAnswer). */
-  private cliProbe: { seq: number; abort: (reason: Error) => void } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -1075,7 +1071,7 @@ export class MeshCoreSession {
     this.rt.link.generation += 1;
     // A probe still in flight sees its slot gone and sets nothing.
     this.rt.link.companionCliProbe = null;
-    this.cliProbe = null;
+    this.rt.link.companionCliProbeWait = null;
     // Both capabilities learned by asking the radio go with it, in one
     // `deviceCapabilities`.
     const caps = this.state.getDeviceCapabilities();
@@ -1209,9 +1205,9 @@ export class MeshCoreSession {
    *  RESP_ERR later in the same transport read reaches the command it
    *  answers, and end a given-up probe's hold on custom-vars reads. */
   private noteLaterAnswer(seq: number): void {
-    const cli = this.cliProbe;
+    const cli = this.rt.link.companionCliProbeWait;
     if (cli && seq > cli.seq) {
-      this.cliProbe = null;
+      this.rt.link.companionCliProbeWait = null;
       cli.abort(new Error('companion CLI probe reply lost'));
     }
     const probe = this.gpsProbe;
@@ -1548,14 +1544,8 @@ export class MeshCoreSession {
       // Like the GPS probe, it gives up its reply slots once a later
       // command's answer shows its reply was lost (noteLaterAnswer), so it
       // can't hold the oldest RESP_ERR slot for its whole timeout.
-      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER && this.rt.link.companionCliProbe === null) {
-        const cancel = new AbortController();
-        // The stamp requestTypedOrAck is about to give the probe.
-        const cliProbe = { seq: this.rt.replyOrder.next, abort: (reason: Error) => cancel.abort(reason) };
-        this.cliProbe = cliProbe;
-        void companionCli.probeCompanionCli(this.ctx, { release: cancel.signal }).then(() => {
-          if (this.cliProbe === cliProbe) this.cliProbe = null;
-        });
+      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER) {
+        void companionCli.probeCompanionCli(this.ctx);
         await sleep(WRITE_GAP_MS);
         live();
       }

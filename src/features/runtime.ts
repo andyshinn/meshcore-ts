@@ -27,6 +27,11 @@ export interface LinkRuntime {
    *  connection (see `probeCompanionCli`), in flight or answered; null until
    *  one is sent, after one fails, and after the link drops. */
   companionCliProbe: Promise<CompanionCliLevel | undefined> | null;
+  /** That probe while it awaits its reply: `seq` is its write-order stamp,
+   *  and `abort` gives up the reply and frees its slots. The session calls it
+   *  once a command written after the probe is answered (the radio answers in
+   *  order, so the probe's reply was lost). Null otherwise. */
+  companionCliProbeWait: { seq: number; abort: (reason: Error) => void } | null;
 }
 
 /** Per-session mutable state, replacing every former module-level global. */
@@ -52,7 +57,7 @@ export interface SessionRuntime {
  *  mutable state in one place, so nothing leaks across session instances. */
 export function createSessionRuntime(): SessionRuntime {
   return {
-    link: { firmwareVerCode: 0, generation: 0, companionCliProbe: null },
+    link: { firmwareVerCode: 0, generation: 0, companionCliProbe: null, companionCliProbeWait: null },
     meshObs: new MeshObservations(),
     dmObs: new DmObservations(),
     pendingChannelSends: new PendingChannelSends(),

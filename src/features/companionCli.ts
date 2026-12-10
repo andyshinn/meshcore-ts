@@ -402,16 +402,19 @@ export function setCompanionCliCapability(ctx: FeatureContext, level: CompanionC
  *  was neither. Never rejects. One probe per connection: a call while one is
  *  in flight or answered shares it; a failed one is forgotten, so the next
  *  call asks again. A probe whose link dropped before it settled sets
- *  nothing and resolves undefined. Aborting `release` gives up the reply
- *  and frees its slots, for when a later command's answer shows it was lost. */
-export function probeCompanionCli(
-  ctx: FeatureContext,
-  opts: { release?: AbortSignal } = {},
-): Promise<CompanionCliLevel | undefined> {
+ *  nothing and resolves undefined. While it waits, `rt.link.companionCliProbeWait`
+ *  lets the session give it up once a later command's answer shows its reply
+ *  was lost, so it does not hold the oldest RESP_ERR slot. */
+export function probeCompanionCli(ctx: FeatureContext): Promise<CompanionCliLevel | undefined> {
   const link = ctx.rt.link;
   if (link.companionCliProbe) return link.companionCliProbe;
   if (link.firmwareVerCode < LOCAL_CLI_MIN_VER) return Promise.resolve(undefined);
-  const probe: Promise<CompanionCliLevel | undefined> = runCli(ctx, COMPANION_CLI_PROBE_COMMAND, {}, opts.release)
+  const lost = new AbortController();
+  // The stamp the probe's request is about to get (runCli stamps it
+  // synchronously, before its first await).
+  const wait = { seq: ctx.rt.replyOrder.next, abort: (reason: Error) => lost.abort(reason) };
+  link.companionCliProbeWait = wait;
+  const probe: Promise<CompanionCliLevel | undefined> = runCli(ctx, COMPANION_CLI_PROBE_COMMAND, {}, lost.signal)
     .then(
       (reply): CompanionCliLevel | undefined => {
         if (reply === LOCAL_CLI_UNKNOWN_COMMAND) return '1.18';
@@ -425,6 +428,7 @@ export function probeCompanionCli(
       },
     )
     .then((level) => {
+      if (link.companionCliProbeWait === wait) link.companionCliProbeWait = null;
       // The teardown clears the slot: this probe's link is gone.
       if (link.companionCliProbe !== probe) return undefined;
       if (level === undefined) link.companionCliProbe = null;

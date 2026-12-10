@@ -176,6 +176,27 @@ describe('companion CLI 1.18 / 1.19 capability', () => {
     expect(Date.now() - asked).toBeLessThan(1_000);
   });
 
+  test('a probe a setter started during the handshake gives up its slots too', async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    let tz: Promise<unknown> | undefined;
+    const { session } = await connect(
+      { radio, transport },
+      {
+        beforeStart: (s) =>
+          s.events.on('deviceInfo', () => {
+            tz ??= s.setCompanionTzOffset(5.5).catch((e: unknown) => e);
+          }),
+      },
+    );
+    expect(tz).toBeDefined();
+    // The setter's probe went out first; the handshake shared it.
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => f.frame.command.slice(3))[0]).toBe('get ble.name');
+    const asked = Date.now();
+    await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
+    expect(Date.now() - asked).toBeLessThan(1_000);
+    await drive(tz as Promise<unknown>);
+  });
+
   test('a disconnect clears it; the reconnect asks again', async ({ radio, transport }) => {
     const { session, events } = await connect({ radio, transport });
     events.clear();
