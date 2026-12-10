@@ -21,12 +21,21 @@ export interface SubscriptionEntry {
   requestedSecs: number;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   renewTimer: ReturnType<typeof setTimeout> | null;
+  /** The app's lock for renewals (`autoRenew: { acquire }`), called with
+   *  `autoRenewThis` as `this`. Absent for `autoRenew: true` or off. */
+  acquireRenewal?: AcquireRenewal;
+  autoRenewThis?: unknown;
+  /** Aborts a renewal still waiting on `acquireRenewal`. Null when none is. */
+  renewAcquire: AbortController | null;
   /** Message of the last failed renewal. */
   lastError?: string;
   /** Set once the entry is no longer current (unsubscribed, replaced, ended),
    *  so a renewal still in flight doesn't reinstate it. */
   retired: boolean;
 }
+
+/** As `AutoRenewOptions.acquire` (features/telemetrySubscriptions). */
+export type AcquireRenewal = (info: { contactKey: string; signal: AbortSignal }) => PromiseLike<() => void>;
 
 export interface TelemetrySubsRuntime {
   /** Live subscriptions by contact key. A node keeps one subscription per
@@ -317,9 +326,17 @@ export async function untilTelemetryReqsResolved(
 
 export function clearEntryTimers(entry: SubscriptionEntry): void {
   if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
-  if (entry.renewTimer) clearTimeout(entry.renewTimer);
   entry.expiryTimer = null;
+  stopRenewal(entry);
+}
+
+/** Cancel a pending renewal: its timer, and any wait on the app's lock. */
+export function stopRenewal(entry: SubscriptionEntry): void {
+  if (entry.renewTimer) clearTimeout(entry.renewTimer);
   entry.renewTimer = null;
+  const pending = entry.renewAcquire;
+  entry.renewAcquire = null;
+  pending?.abort(new Error(`telemetry subscription renewal for ${entry.sub.contactKey} cancelled`));
 }
 
 /** Stop tracking `contactKey`'s subscription (if `entry` is still the current

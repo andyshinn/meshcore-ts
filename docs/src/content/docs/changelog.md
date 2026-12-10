@@ -7,6 +7,24 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Auto-renew under an app-supplied lock.** `subscribeTelemetry`'s
+  `autoRenew` also takes `{ acquire }`, a function the session calls before
+  each renewal (retries too) that resolves a release function once the
+  app's lock is held. The renewal goes out under that lock and the lock is
+  released once its reply is in or timed out, so a renewal can no longer
+  land in the middle of the app's login or status request to the node. The
+  `signal` passed to `acquire` aborts when the renewal is no longer wanted;
+  a rejected `acquire` counts as a failed renewal and is retried. An
+  `autoRenew` object without an `acquire` function rejects with `TypeError`
+  before sending. `autoRenew: true` is unchanged. New
+  `Features.AutoRenewOptions` type. See
+  [Renewing under your app's lock](../guides/telemetry-subscriptions/#renewing-under-your-apps-lock).
+  ([#135](https://github.com/andyshinn/meshcore-ts/issues/135))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
