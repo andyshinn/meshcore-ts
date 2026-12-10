@@ -11,7 +11,13 @@ import {
   resetAdmin,
   sendBinaryReq,
 } from '../../src/features/repeaterAdmin';
-import { pushTagHexOf, resetTelemetrySubscriptions, TELEMETRY_TAG_GUARD_MS } from '../../src/features/telemetryPushes';
+import {
+  guardTelemetryPushLeases,
+  listTelemetryPushLeases,
+  pushTagHexOf,
+  resetTelemetrySubscriptions,
+  TELEMETRY_TAG_GUARD_MS,
+} from '../../src/features/telemetryPushes';
 import {
   getTelemetrySubscription,
   listTelemetrySubscriptions,
@@ -21,7 +27,7 @@ import {
 } from '../../src/features/telemetrySubscriptions';
 import { ProtocolError, TelemetryPushAsLoginError, TelemetrySubscribeRefusedError } from '../../src/model/errors';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../src/model/timeouts';
-import type { TelemetryPushEvent, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
+import type { TelemetryPushEvent, TelemetryPushLease, TelemetrySubscriptionEndedEvent } from '../../src/model/types';
 import { CMD, ERR_CODE, PUSH, REQ_TYPE } from '../../src/protocol/codes';
 import { LPP_TYPE } from '../../src/protocol/telemetrySubscription';
 import { addContact, makeFeatureCtx, PK } from '../support/featureCtx';
@@ -892,21 +898,19 @@ describe('argument and abort checks change nothing', () => {
   });
 });
 
+/** PUSH_LOGIN_SUCCESS as the companion builds it from a push whose
+ *  timestamp low byte is 0: the push tag where the server clock goes, and
+ *  timestamp byte 2 as the permissions byte (0x17 → admin bits). */
+function loginSuccessFromPush(pushTagHex: string): Buffer {
+  return Buffer.concat([
+    Buffer.from([PUSH.LOGIN_SUCCESS, 0x17]),
+    Buffer.from(PK.slice(0, 12), 'hex'),
+    Buffer.from(pushTagHex, 'hex'),
+    Buffer.from([0x6b, 0x12]),
+  ]);
+}
+
 describe('push tags in other replies', () => {
-  const PREFIX = PK.slice(0, 12);
-
-  /** PUSH_LOGIN_SUCCESS as the companion builds it from a push whose
-   *  timestamp low byte is 0: the push tag where the server clock goes, and
-   *  timestamp byte 2 as the permissions byte (0x17 → admin bits). */
-  function loginSuccessFromPush(pushTagHex: string): Buffer {
-    return Buffer.concat([
-      Buffer.from([PUSH.LOGIN_SUCCESS, 0x17]),
-      Buffer.from(PREFIX, 'hex'),
-      Buffer.from(pushTagHex, 'hex'),
-      Buffer.from([0x6b, 0x12]),
-    ]);
-  }
-
   it('a SUBSCRIBE sent from a disconnect listener still bounds its tag guard', async () => {
     vi.useFakeTimers();
     const { ctx, events } = setup();
@@ -1594,5 +1598,168 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     void repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
     expect(loginWrites(writes)).toBe(1);
     void u;
+  });
+});
+
+// #126: a node keeps its lease after the app exits. The app saves the push
+// tags with getTelemetryPushLeases and guards them in the next process.
+describe('push leases across a restart', () => {
+  /** A subscription granted for `secs`, then the process exits (the link
+   *  drops with it). Returns the saved leases. */
+  async function leasesLeftBy(secs: number): Promise<{ leases: TelemetryPushLease[]; tagHex: string }> {
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: secs });
+    answer(ctx, grant(secs));
+    const sub = await p;
+    resetTelemetrySubscriptions(ctx, 'session stopped');
+    return { leases: listTelemetryPushLeases(ctx), tagHex: sub.pushTagHex };
+  }
+
+  it('lists a live subscription with its expiry, and keeps listing it after a disconnect', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 600 });
+    answer(ctx, grant(600));
+    const sub = await p;
+    const live = listTelemetryPushLeases(ctx);
+    expect(live).toEqual([{ contactKey: KEY, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt }]);
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(listTelemetryPushLeases(ctx)).toEqual(live);
+    // Listed through the guard margin, then dropped.
+    await vi.advanceTimersByTimeAsync(600_000 + TELEMETRY_TAG_GUARD_MS - 1);
+    expect(listTelemetryPushLeases(ctx)).toEqual(live);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
+  });
+
+  it('lists a lease a subscribe may have started without its grant arriving', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 3600 }).catch((e: unknown) => e);
+    sentOnly(ctx);
+    const tagHex = pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
+    // Still awaiting the grant: up to the time asked from now.
+    expect(listTelemetryPushLeases(ctx)).toEqual([
+      { contactKey: KEY, pushTagHex: tagHex, leaseEndsAt: Date.now() + 3_600_000 },
+    ]);
+    await vi.advanceTimersByTimeAsync(ADMIN_REPLY_TIMEOUT_MS);
+    expect(await p).toBeInstanceOf(Error);
+    // Gave up: up to the time asked from when it gave up.
+    expect(listTelemetryPushLeases(ctx)).toEqual([
+      { contactKey: KEY, pushTagHex: tagHex, leaseEndsAt: Date.now() + 3_600_000 },
+    ]);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a seeded tag makes a push taken as a login reply reject that login, until the lease ends', async () => {
+    vi.useFakeTimers();
+    const { leases, tagHex } = await leasesLeftBy(600);
+
+    // A new process without the saved leases: the push logs in as admin.
+    const bare = setup();
+    const fooled = repeaterLogin(bare.ctx, KEY, 'wrong');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), bare.ctx);
+    await expect(fooled).resolves.toMatchObject({ role: 'admin' });
+
+    const { ctx, admin } = setup();
+    guardTelemetryPushLeases(ctx, JSON.parse(JSON.stringify(leases)));
+    expect(listTelemetryPushLeases(ctx)).toEqual(leases);
+    await vi.advanceTimersByTimeAsync(590_000);
+    const login = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    expect(await login).toMatchObject({ name: 'TelemetryPushAsLoginError', contactKey: KEY, tagHex, kind: 'push' });
+    expect(admin.getSession(KEY)).toBeNull();
+    // A disconnect in the new process keeps the guard.
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    await vi.advanceTimersByTimeAsync(10_000 + TELEMETRY_TAG_GUARD_MS - 1);
+    const stillGuarded = repeaterLogin(ctx, KEY, 'wrong').catch((e: unknown) => e);
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    expect(await stillGuarded).toBeInstanceOf(TelemetryPushAsLoginError);
+    // Past the lease and its margin, a node clock equal to the tag logs in.
+    await vi.advanceTimersByTimeAsync(1);
+    const later = repeaterLogin(ctx, KEY, 'hunter2');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    await expect(later).resolves.toMatchObject({ role: 'admin' });
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
+  });
+
+  it('a new subscription avoids a seeded tag, and a refusal bounds its minted tag by the seeded lease', async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.25);
+    try {
+      const { leases, tagHex } = await leasesLeftBy(3600);
+      const { ctx } = setup();
+      guardTelemetryPushLeases(ctx, leases);
+      // Offered the seeded tag first, then another.
+      random.mockReturnValueOnce(0.25).mockReturnValue(0.75);
+      const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 }).catch((e: unknown) => e);
+      const minted = pushTagHexOf(ctx.rt.telemetrySubs.tagByContact.get(KEY) ?? 0);
+      expect(minted).not.toBe(tagHex);
+      answer(ctx, grant(0));
+      expect(await p).toBeInstanceOf(TelemetrySubscribeRefusedError);
+      // The node moved the old lease onto the minted tag: after a
+      // disconnect it stays guarded until that lease ends.
+      resetTelemetrySubscriptions(ctx, 'link lost');
+      expect(listTelemetryPushLeases(ctx)).toEqual(
+        expect.arrayContaining([{ contactKey: KEY, pushTagHex: minted, leaseEndsAt: leases[0].leaseEndsAt }]),
+      );
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it('an acknowledged unsubscribe ends the seeded leases for that node', async () => {
+    vi.useFakeTimers();
+    const { leases, tagHex } = await leasesLeftBy(3600);
+    const { ctx } = setup();
+    guardTelemetryPushLeases(ctx, leases);
+    const u = unsubscribeTelemetry(ctx, KEY);
+    answer(ctx, Buffer.alloc(10));
+    await u;
+    // Only a push already crossing the mesh is still covered.
+    expect(listTelemetryPushLeases(ctx)).toEqual([{ contactKey: KEY, pushTagHex: tagHex, leaseEndsAt: Date.now() }]);
+    await vi.advanceTimersByTimeAsync(TELEMETRY_TAG_GUARD_MS);
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
+    const login = repeaterLogin(ctx, KEY, 'hunter2');
+    repeaterAdminFeature.handle(PUSH.LOGIN_SUCCESS, loginSuccessFromPush(tagHex), ctx);
+    await expect(login).resolves.toMatchObject({ role: 'admin' });
+  });
+
+  it('skips leases already over and tags this session routes, and keeps a longer guard', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 600 });
+    answer(ctx, grant(600));
+    const sub = await p;
+    const now = Date.now();
+    guardTelemetryPushLeases(ctx, [
+      { contactKey: KEY, pushTagHex: sub.pushTagHex, leaseEndsAt: now + 7_200_000 },
+      { contactKey: KEY, pushTagHex: '010000c0', leaseEndsAt: now - TELEMETRY_TAG_GUARD_MS },
+      { contactKey: KEY, pushTagHex: '020000C0', leaseEndsAt: now + 60_000 },
+      { contactKey: KEY, pushTagHex: '020000c0', leaseEndsAt: now + 30_000 },
+    ]);
+    expect(ctx.rt.telemetrySubs.guardTags.has(sub.pushTagHex)).toBe(false);
+    expect(listTelemetryPushLeases(ctx)).toEqual([
+      { contactKey: KEY, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt },
+      { contactKey: KEY, pushTagHex: '020000c0', leaseEndsAt: now + 60_000 },
+    ]);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('rejects a malformed entry with RangeError and applies none of them', () => {
+    const { ctx } = setup();
+    const good = { contactKey: KEY, pushTagHex: '030000c0', leaseEndsAt: Date.now() + 60_000 };
+    const bad: unknown[] = [
+      { ...good, contactKey: '' },
+      { ...good, pushTagHex: 'c0' },
+      { ...good, pushTagHex: '030000cg' },
+      { ...good, leaseEndsAt: Number.NaN },
+      { ...good, leaseEndsAt: '1' },
+      null,
+    ];
+    for (const entry of bad) {
+      expect(() => guardTelemetryPushLeases(ctx, [good, entry as TelemetryPushLease])).toThrow(RangeError);
+    }
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
   });
 });

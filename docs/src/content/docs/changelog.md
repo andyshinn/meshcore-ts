@@ -7,6 +7,27 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Telemetry push tags survive an app restart.** A node keeps its
+  subscription lease (up to 1 h on a repeater) after the app exits, and a
+  push under it that lands during a `repeaterLogin` to that node could pass
+  as the login's reply in the next process (a failed login, or a successful
+  one when the push timestamp's low byte is 0). New
+  `session.getTelemetryPushLeases()` lists every push tag a node may still be
+  pushing under, as `Models.TelemetryPushLease`
+  (`{ contactKey, pushTagHex, leaseEndsAt }`, plain JSON), and
+  `session.guardTelemetryPushLeases(leases)` guards them in a new session
+  until each lease ends, plus 5 min, as a disconnect does within one
+  process: such a login rejects with `Errors.TelemetryPushAsLoginError`.
+  Seeded tags are not routed, and a fresh push tag avoids them. An
+  acknowledged `unsubscribeTelemetry` now also ends the guarded leases for
+  that node, since the node drops its one subscription per client. See
+  [across an app restart](../guides/telemetry-subscriptions/#across-an-app-restart).
+  ([#126](https://github.com/andyshinn/meshcore-ts/issues/126))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

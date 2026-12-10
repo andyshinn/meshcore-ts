@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer';
 import { ADMIN_REPLY_TIMEOUT_MS } from '../model/timeouts';
-import type { TelemetrySubscription, TelemetrySubscriptionEndReason } from '../model/types';
+import type { TelemetryPushLease, TelemetrySubscription, TelemetrySubscriptionEndReason } from '../model/types';
 import { parseTelemetryPush } from '../protocol/telemetrySubscription';
 import type { FeatureContext } from './feature';
 
@@ -387,4 +387,95 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   rt.subscribing.clear();
   rt.inFlightLeaseMs.clear();
   rt.unansweredLeaseEnd.clear();
+}
+
+// ---- Leases across a restart --------------------------------------------
+//
+// A node keeps a subscription for its whole lease (up to 1 h on a repeater)
+// whether or not the client that asked for it is still around. A new process
+// starts with no record of the push tags its predecessor handed out, so a
+// push under one of them, landing while a login to that node is pending,
+// would pass as the login's reply (see telemetryLoginImpostor). The app
+// carries the leases over: getTelemetryPushLeases() before it exits,
+// guardTelemetryPushLeases() in the next session.
+
+/** The latest a node may push under the tag routed for `contactKey`: the
+ *  tracked lease, one a SUBSCRIBE or renewal may have started without its
+ *  grant reaching us, or one an earlier connection's lease moved onto it.
+ *  0 when the session knows of none. */
+function routedLeaseEnd(rt: TelemetrySubsRuntime, contactKey: string, now: number): number {
+  const inFlight = rt.inFlightLeaseMs.get(contactKey);
+  return Math.max(
+    rt.byContact.get(contactKey)?.sub.expiresAt ?? 0,
+    rt.unansweredLeaseEnd.get(contactKey) ?? 0,
+    inFlight !== undefined ? now + inFlight : 0,
+  );
+}
+
+/** Every push tag a node may still be pushing under, or pushed under
+ *  recently enough for the push to still be crossing the mesh: routed tags
+ *  with a lease, and push tags guarded after an unsubscribe, a disconnect,
+ *  or {@link guardTelemetryPushLeases}. One entry per tag. */
+export function listTelemetryPushLeases(ctx: FeatureContext): TelemetryPushLease[] {
+  const rt = ctx.rt.telemetrySubs;
+  const now = Date.now();
+  const byTag = new Map<string, TelemetryPushLease>();
+  for (const [contactKey, tag] of rt.tagByContact) {
+    const pushTagHex = pushTagHexOf(tag);
+    const leaseEndsAt = routedLeaseEnd(rt, contactKey, now);
+    if (leaseEndsAt > 0 && leaseEndsAt + TELEMETRY_TAG_GUARD_MS > now) {
+      byTag.set(pushTagHex, { contactKey, pushTagHex, leaseEndsAt });
+    }
+  }
+  for (const [pushTagHex, g] of rt.guardTags) {
+    if (g.kind !== 'push' || !(g.until > now) || byTag.has(pushTagHex)) continue;
+    byTag.set(pushTagHex, { contactKey: g.contactKey, pushTagHex, leaseEndsAt: g.until - TELEMETRY_TAG_GUARD_MS });
+  }
+  return [...byTag.values()];
+}
+
+/** Guard push tags an earlier session handed out (from
+ *  {@link listTelemetryPushLeases}) against login replies until each lease
+ *  ends, plus {@link TELEMETRY_TAG_GUARD_MS}, as a disconnect does for this
+ *  session's own. A fresh push tag avoids them, and a subscribe to the node
+ *  bounds what it may move onto the new tag by them. They are not routed:
+ *  pushes under them don't fire `telemetryPush`. Leases already over (past
+ *  the margin) and tags this session routes are skipped; a tag already
+ *  guarded longer keeps its guard. Validates every entry before applying
+ *  any: RangeError for a contact key that isn't a non-empty string, a tag
+ *  that isn't 8 hex digits, or a lease end that isn't a finite number. */
+export function guardTelemetryPushLeases(ctx: FeatureContext, leases: Iterable<TelemetryPushLease>): void {
+  const valid: TelemetryPushLease[] = [];
+  for (const lease of leases) {
+    const { contactKey, pushTagHex, leaseEndsAt } = lease ?? ({} as Partial<TelemetryPushLease>);
+    if (typeof contactKey !== 'string' || contactKey === '') {
+      throw new RangeError(`telemetry push lease contactKey must be a non-empty string, got ${String(contactKey)}`);
+    }
+    if (typeof pushTagHex !== 'string' || !/^[0-9a-f]{8}$/i.test(pushTagHex)) {
+      throw new RangeError(`telemetry push lease pushTagHex must be 8 hex digits, got ${String(pushTagHex)}`);
+    }
+    if (typeof leaseEndsAt !== 'number' || !Number.isFinite(leaseEndsAt)) {
+      throw new RangeError(`telemetry push lease leaseEndsAt must be a finite number, got ${String(leaseEndsAt)}`);
+    }
+    valid.push({ contactKey, pushTagHex: pushTagHex.toLowerCase(), leaseEndsAt });
+  }
+  const rt = ctx.rt.telemetrySubs;
+  const now = Date.now();
+  for (const { contactKey, pushTagHex, leaseEndsAt } of valid) {
+    const until = leaseEndsAt + TELEMETRY_TAG_GUARD_MS;
+    if (until <= now || rt.contactByTag.has(pushTagHex)) continue;
+    const existing = rt.guardTags.get(pushTagHex);
+    if (existing && existing.until >= until) continue;
+    guardTag(ctx, pushTagHex, { contactKey, kind: 'push', until });
+  }
+}
+
+/** The node acknowledged an UNSUBSCRIBE: it holds no lease for us any more,
+ *  so push tags guarded for `contactKey` (an earlier connection's or
+ *  session's) need cover only for a push already crossing the mesh. */
+export function endGuardedPushLeases(ctx: FeatureContext, contactKey: string): void {
+  const until = Date.now() + TELEMETRY_TAG_GUARD_MS;
+  for (const g of ctx.rt.telemetrySubs.guardTags.values()) {
+    if (g.kind === 'push' && g.contactKey === contactKey && g.until > until) g.until = until;
+  }
 }

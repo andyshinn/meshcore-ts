@@ -529,6 +529,21 @@ export interface TelemetrySubscription {
   minDeltas: Array<{ channel: number; type: number; delta: number }>;
 }
 
+/** A push tag a node may still be pushing under, and until when (see
+ *  `MeshCoreSession.getTelemetryPushLeases`). Plain data, safe to persist as
+ *  JSON and hand to `guardTelemetryPushLeases` in a later session. */
+export interface TelemetryPushLease {
+  contactKey: string;
+  /** The push tag, lowercase hex in wire (little-endian) byte order, as
+   *  `TelemetrySubscription.pushTagHex`. */
+  pushTagHex: string;
+  /** Wall-clock ms: the latest the node may still push under the tag (its
+   *  lease end, as far as the session knows; never earlier than the node's).
+   *  May be in the past for a lease that just ended: a push sent before
+   *  then may still be crossing the mesh. */
+  leaseEndsAt: number;
+}
+
 /** One telemetry push from a subscribed node. */
 export interface TelemetryPushEvent {
   contactKey: string;

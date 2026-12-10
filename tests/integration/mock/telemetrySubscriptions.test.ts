@@ -1,7 +1,7 @@
 import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect } from 'vitest';
-import { Errors, Protocol } from '../../../src/index.js';
+import { Errors, type Models, Protocol } from '../../../src/index.js';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../../src/model/timeouts';
 import { reconnect } from './support/drive';
 import { connect, keyOf, settle, test } from './support/mockRadio';
@@ -310,6 +310,77 @@ describe('a login while an UNSUBSCRIBE has lost its RESP_SENT (#97)', () => {
     await expect(untilSettled(login)).resolves.toMatchObject({ role: 'admin' });
     expect(logins()).toBe(before + 1);
     expect(session.admin.getSession(key)).toMatchObject({ role: 'admin' });
+  });
+});
+
+// #126: the node keeps a lease after the app exits. The companion matches a
+// pending login by the node's 4-byte key prefix only (MyMesh.cpp
+// onContactResponse), so a push under the old lease that lands while a new
+// process logs in to the node becomes the login's reply: a successful login
+// when the push timestamp's low byte is 0. A new process knows the old push
+// tag only if the app carried it over.
+describe('telemetry push leases across an app restart (#126)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  /** Subscribe in one session, save its leases, exit, and start a new
+   *  session on the same radio (guarding the saved leases unless `guard` is
+   *  false). Then make the node push, with a timestamp whose low byte is 0,
+   *  while a login with a wrong password to it is pending. */
+  async function loginDuringOldLeasePush(fixtures: Fixtures, guard: boolean) {
+    const first = await repeaterLoggedIn(fixtures);
+    const { hill, key } = first;
+    const sub = await untilSettled(first.session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    // Through JSON, as an app would persist them.
+    const saved: Models.TelemetryPushLease[] = JSON.parse(JSON.stringify(first.session.getTelemetryPushLeases()));
+    expect(saved).toEqual([{ contactKey: key, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt }]);
+
+    const next = await reconnect(fixtures.radio, first.session, fixtures.transport, {
+      beforeStart: (s) => (guard ? s.guardTelemetryPushLeases(saved) : undefined),
+    });
+    // The node reads every 60 s of its clock; pick a read whose push
+    // timestamp has a 0 low byte, and move the watched value just before it.
+    let readAt = hill.state.lastReadTime;
+    while (readAt % 256 !== 0 || readAt < hill.rtc.now() + 70) readAt += 60;
+    await settle((readAt - hill.rtc.now()) * 1000 - 2_000);
+    hill.state.battMv = 3500;
+    await settle(1_500 - (hill.rtc.nowMs() % 1_000));
+    const login = next.session.repeaterLogin(key, 'wrong').catch((e: unknown) => e);
+    return { ...next, key, hill, sub, saved, login: await untilSettled(login) };
+  }
+
+  test('without the saved leases, the old push logs the new session in', async ({ world, radio, transport }) => {
+    const { login, logs } = await loginDuringOldLeasePush({ world, radio, transport }, false);
+    expect(login).toMatchObject({ role: 'readWrite' });
+    expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
+  });
+
+  test('guarded saved leases reject that login, and an unsubscribe ends them', async ({ world, radio, transport }) => {
+    const { session, login, key, hill, sub, saved, events } = await loginDuringOldLeasePush(
+      { world, radio, transport },
+      true,
+    );
+    expect(login).toBeInstanceOf(Errors.TelemetryPushAsLoginError);
+    expect(login).toMatchObject({ contactKey: key, tagHex: sub.pushTagHex, kind: 'push' });
+    expect(session.admin.getSession(key)).toBeNull();
+    // Not routed: the old lease's pushes fire no telemetryPush.
+    expect(events.of('telemetryPush')).toEqual([]);
+    expect(session.getTelemetryPushLeases()).toEqual(saved);
+
+    // The node keeps one subscription per client, so an UNSUBSCRIBE from the
+    // new session ends the old lease; only a push already crossing the mesh
+    // is still covered.
+    await untilSettled(session.repeaterLogin(key, 'hunter2'));
+    await untilSettled(session.unsubscribeTelemetry(key));
+    expect(session.getTelemetryPushLeases()).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, leaseEndsAt: Date.now() },
+    ]);
+    const pushes = () => radio.frameLog.ofType('BINARY_RESPONSE', 'out').length;
+    const before = pushes();
+    hill.state.battMv = 3000;
+    await settle(120_000);
+    expect(pushes()).toBe(before);
+    await settle(5 * 60_000); // the guard margin
+    expect(session.getTelemetryPushLeases()).toEqual([]);
   });
 });
 
