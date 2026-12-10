@@ -169,7 +169,11 @@ async function sendTelemetryReq(
   } catch (err) {
     // The reply wait ran out (not an abort, disconnect or RESP_ERR): say so
     // with a type an app can word as "no reply".
-    if (err instanceof AdminReplyTimeoutError) throw new TelemetryNoReplyError(contactKey, kind, err.timeoutMs);
+    // An abort rejects with the caller's reason, which could itself be an
+    // earlier request's timeout: keep that as it is.
+    if (err instanceof AdminReplyTimeoutError && err !== opts.signal?.reason) {
+      throw new TelemetryNoReplyError(contactKey, kind, err.timeoutMs);
+    }
     throw err;
   } finally {
     gaveUp = !answered;
@@ -330,7 +334,8 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
  *  that isn't a number from 0 to 2147483647, or min deltas the
  *  node would refuse, and with TelemetryPushesUnsupportedError when the
  *  companion's ver code (read this connection) is below
- *  TELEMETRY_PUSH_MIN_VER: all before anything is queued or sent. Rejects
+ *  TELEMETRY_PUSH_MIN_VER: all before anything is queued or sent (the ver
+ *  code is checked again when a queued call's turn comes). Rejects
  *  with TelemetrySubscribeRefusedError when the node answers with a 0
  *  lifetime, and TelemetryNoReplyError when it doesn't answer: a guest
  *  login, or firmware without subscriptions (repeaters before 1.19), gets no
@@ -367,17 +372,15 @@ export function subscribeTelemetry(
     checkReplyTimeout(opts.replyTimeoutMs);
     // Validate before anything is queued or goes on the air.
     buildSubscribeReqData({ pushTag: 0x80000000, timeoutSecs, minDeltas });
-    // A companion that drops pushes would let the node push for up to an
-    // hour into nothing. DEVICE_INFO from this connection only, as runCli:
-    // 0 = not read yet on this connection, so send and let it be.
-    const verCode = ctx.rt.link.firmwareVerCode;
-    if (verCode !== 0 && verCode < TELEMETRY_PUSH_MIN_VER) {
-      throw new TelemetryPushesUnsupportedError(verCode, TELEMETRY_PUSH_MIN_VER);
-    }
   } catch (err) {
     return Promise.reject(err);
   }
   if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
+  try {
+    assertPushesSupported(ctx);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const generation = ctx.rt.telemetrySubs.generation;
   return runQueued(ctx, contactKey, opts.signal, async () => {
     // Before marking the contact as subscribing: a stale call must not touch
@@ -385,6 +388,16 @@ export function subscribeTelemetry(
     assertGeneration(ctx, generation);
     return whileSubscribing(ctx, contactKey, () => subscribeNow(ctx, contactKey, generation, timeoutSecs, minDeltas, opts));
   });
+}
+
+/** Throw TelemetryPushesUnsupportedError when the companion drops pushes: a
+ *  node would push for up to an hour into nothing. DEVICE_INFO from this
+ *  connection only, as runCli: 0 = not read yet, so send and let it be. */
+function assertPushesSupported(ctx: FeatureContext): void {
+  const verCode = ctx.rt.link.firmwareVerCode;
+  if (verCode !== 0 && verCode < TELEMETRY_PUSH_MIN_VER) {
+    throw new TelemetryPushesUnsupportedError(verCode, TELEMETRY_PUSH_MIN_VER);
+  }
 }
 
 async function subscribeNow(
@@ -396,6 +409,8 @@ async function subscribeNow(
   opts: SubscribeTelemetryOptions,
 ): Promise<TelemetrySubscription> {
   assertGeneration(ctx, generation);
+  // Again at its turn: DEVICE_INFO may have arrived while this was queued.
+  assertPushesSupported(ctx);
   // Fail before a push tag is reserved for a request that can't be sent.
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);

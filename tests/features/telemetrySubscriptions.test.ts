@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AdminReplyTimeoutError } from '../../src/features/adminSessions';
 import { directMessagesFeature } from '../../src/features/directMessages';
 import type { FeatureContext } from '../../src/features/feature';
 import {
@@ -1620,10 +1621,39 @@ describe('companion firmware gate and no-reply error (#134)', () => {
     expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
   });
 
-  it('argument errors still come first', async () => {
+  it('argument errors and an aborted signal still come first', async () => {
     const { ctx } = setup();
     ctx.rt.link.firmwareVerCode = 13;
     await expect(subscribeTelemetry(ctx, KEY, { minDeltas: [] })).rejects.toThrow(RangeError);
+    const reason = new Error('caller gave up');
+    await expect(subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: AbortSignal.abort(reason) })).rejects.toBe(
+      reason,
+    );
+  });
+
+  it('rechecks at its turn: DEVICE_INFO may report 13 while it is queued', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const u = unsubscribeTelemetry(ctx, KEY).catch((e: unknown) => e);
+    const s = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS }).catch((e: unknown) => e);
+    ctx.rt.link.firmwareVerCode = 13;
+    answer(ctx, Buffer.from([0]));
+    await u;
+    expect(await s).toBeInstanceOf(TelemetryPushesUnsupportedError);
+    expect(binaryReqs(writes)).toHaveLength(1); // the UNSUBSCRIBE only
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+  });
+
+  it('keeps a caller abort reason that is itself an earlier timeout', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const earlier = new AdminReplyTimeoutError('tag:deadbeef', 1); // what an earlier request's wait rejected with
+    const ac = new AbortController();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, signal: ac.signal }).catch((e: unknown) => e);
+    sentOnly(ctx);
+    ac.abort(earlier);
+    expect(await p).toBe(earlier);
+    resetTelemetrySubscriptions(ctx);
   });
 
   it.each([14, 0])('sends on ver code %i (0: DEVICE_INFO not read on this connection)', async (verCode) => {
