@@ -311,8 +311,8 @@ try {
 | `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. A board without an adjustable ADC answers `Error: unsupported` (`unsupported: true`). |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
-| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | |
-| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on. |
+| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | Updates `GpsConfig.enabled` and emits `gpsConfig` when it changed. |
+| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on, so `GpsConfig.enabled` becomes `true` (`gpsConfig` emitted when it changed). The period is not `GpsConfig.intervalSec`, which is the separate `gps_interval` setting. |
 | `getCompanionGpsFirstFixTimeout()` / `setCompanionGpsFirstFixTimeout(s)` | `gps firstfix` | Seconds, 0 = no limit, at most 86400. |
 | `getCompanionGpsFix()` | `gps fix` | `{ current, latitude?, longitude?, satellites?, ageSec?, acquiringSec? }` |
 | `companionGpsOnce({ syncClock })` | `gps once [-s]` | Resolves the firmware's state text, e.g. `'waking gps'`. |
@@ -446,6 +446,19 @@ radio didn't answer, or the firmware doesn't support the command, and it stays
 gets an answer. A `deviceCapabilities` event follows every change. The firmware
 detects a GPS module at boot only: one attached after boot reads as `false`
 until the radio reboots.
+
+## GPS operations run one at a time
+
+Every call that writes or reads the GPS settings and updates `GpsConfig` is
+queued per session: `setCompanionGpsEnabled`, `setCompanionGpsPeriod`,
+`setGpsConfig`, `setCustomVar` for `gps` / `gps_interval`,
+`requestCustomVars`, and each `watchRadioSettings` poll. Each one is written
+only after the one before it has been answered and folded into `GpsConfig`,
+so `GpsConfig` follows the order the radio applied them, even when the calls
+overlap. A call still waiting when the link drops resolves `false` (or rejects,
+for the methods that reject) without writing anything, and the next
+connection starts with an empty queue. Other custom vars and
+the read-only `gps …` CLI helpers are not queued.
 
 ## Settings changed on the radio itself
 

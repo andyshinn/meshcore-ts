@@ -24,6 +24,31 @@ carry behaviour changes.
   servers set it too, not just repeaters and sensors.
   ([#137](https://github.com/andyshinn/meshcore-ts/issues/137))
 
+### Fixed
+
+- **`setCompanionGpsEnabled` and `setCompanionGpsPeriod` now update
+  `GpsConfig`.** They changed the radio's GPS through its CLI but left the
+  session's mirror stale until the next custom-vars read. After an `OK`, the
+  session now sets `GpsConfig.enabled` (`true` for `gps on` and for any
+  `gps period N`, which also turns GPS on in firmware 1.19:
+  `src/helpers/CommonGpsPrefs.cpp` at `companion-v1.19.0`; `false` for
+  `gps off`) and emits `gpsConfig` when it changed. `intervalSec` is left
+  alone: the CLI period is a separate setting from `gps_interval`. A refused
+  command changes nothing, and neither does a reply that lands after the link
+  dropped. ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
+
+- **GPS operations now run one at a time, so `GpsConfig` follows the radio.**
+  `setCompanionGpsEnabled`, `setCompanionGpsPeriod`, `setGpsConfig`,
+  `setCustomVar` for `gps` / `gps_interval`, `requestCustomVars` and the
+  `watchRadioSettings` poll each update `GpsConfig` after their reply, with a
+  different number of steps in between. Two of them in flight together could
+  have both replies land in one transport read and their updates applied in
+  the wrong order, leaving `GpsConfig.enabled` opposite to the radio. They now
+  share a per-session queue: each is written only after the previous one was
+  answered and applied. A queued call whose link drops before its turn sends
+  nothing (`false`, or a rejection for the methods that reject).
+  ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

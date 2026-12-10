@@ -282,6 +282,77 @@ describe('companionCli: gps', () => {
     await expect(cli.setGpsPeriod(ctx, 1.5)).rejects.toBeInstanceOf(RangeError);
   });
 
+  it('gps on / off update the GpsConfig mirror, emitting gpsConfig on a change', async () => {
+    const { ctx, state, events } = cliCtx({ 'gps on': 'OK', 'gps off': 'OK' });
+    const emitted: unknown[] = [];
+    events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await cli.setGpsEnabled(ctx, true);
+    expect(state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 300 });
+    await cli.setGpsEnabled(ctx, true);
+    await cli.setGpsEnabled(ctx, false);
+    expect(state.getGpsConfig()).toEqual({ enabled: false, intervalSec: 300 });
+    expect(emitted).toEqual([
+      { enabled: true, intervalSec: 300 },
+      { enabled: false, intervalSec: 300 },
+    ]);
+  });
+
+  it('gps period turns the GpsConfig mirror on, as the firmware does', async () => {
+    const { ctx, state, events } = cliCtx({ 'gps period 600': 'OK', 'gps period 0': 'OK' });
+    state.setGpsConfig({ enabled: false, intervalSec: 120 });
+    const emitted: unknown[] = [];
+    events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await cli.setGpsPeriod(ctx, 600);
+    // The period is its own pref, not gps_interval: intervalSec stays.
+    expect(state.getGpsConfig()).toEqual({ enabled: true, intervalSec: 120 });
+    await cli.setGpsPeriod(ctx, 0);
+    expect(emitted).toEqual([{ enabled: true, intervalSec: 120 }]);
+  });
+
+  it('a reply landing after the link dropped resolves but leaves GpsConfig alone', async () => {
+    const { ctx, state, events } = cliCtx({ 'gps on': 'OK', 'gps period 600': 'OK' });
+    const emitted: unknown[] = [];
+    events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    // Up when the call writes, gone by the time the reply is folded.
+    const dropsAfterWrite = () => {
+      let checks = 0;
+      return () => ++checks === 1;
+    };
+    await cli.setGpsEnabled(ctx, true, { live: dropsAfterWrite() });
+    await cli.setGpsPeriod(ctx, 600, { live: dropsAfterWrite() });
+    expect(state.getGpsConfig()).toEqual({ enabled: false, intervalSec: 300 });
+    expect(emitted).toEqual([]);
+  });
+
+  it('a call whose connection is gone before it writes rejects without sending', async () => {
+    const { ctx, state, commands } = cliCtx({ 'gps on': 'OK' });
+    await expect(cli.setGpsEnabled(ctx, true, { live: () => false })).rejects.toThrow(
+      'the connection closed before the command was sent',
+    );
+    expect(commands).toEqual([]);
+    expect(state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it('GPS setters run one at a time, folding in order', async () => {
+    const { ctx, state, commands } = cliCtx({ 'gps on': 'OK', 'gps off': 'OK', 'gps period 60': 'OK' });
+    await Promise.all([cli.setGpsEnabled(ctx, true), cli.setGpsEnabled(ctx, false), cli.setGpsPeriod(ctx, 60)]);
+    expect(commands).toEqual(['gps on', 'gps off', 'gps period 60']);
+    expect(state.getGpsConfig().enabled).toBe(true);
+  });
+
+  it('a refused gps on / period leaves the GpsConfig mirror alone', async () => {
+    const { ctx, state, events } = cliCtx({
+      'gps on': 'Error, gps toggle not found',
+      'gps period 600': 'Error, gps provider not found',
+    });
+    const emitted: unknown[] = [];
+    events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await expect(cli.setGpsEnabled(ctx, true)).rejects.toBeInstanceOf(Errors.CompanionCliError);
+    await expect(cli.setGpsPeriod(ctx, 600)).rejects.toBeInstanceOf(Errors.CompanionCliError);
+    expect(state.getGpsConfig()).toEqual({ enabled: false, intervalSec: 300 });
+    expect(emitted).toEqual([]);
+  });
+
   it('surfaces "Error, gps provider not found"', async () => {
     const { ctx } = cliCtx({ gps: 'Error, gps provider not found' });
     await expect(cli.getGpsStatus(ctx)).rejects.toMatchObject({ reply: 'Error, gps provider not found' });

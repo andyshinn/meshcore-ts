@@ -36,6 +36,8 @@ import {
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
+  queueGpsOp,
+  resetGpsQueue,
   setGpsCapability,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
@@ -293,6 +295,8 @@ export class MeshCoreSession {
   /** Intervals requested by active watchRadioSettings() subscribers. */
   private readonly settingsWatchers = new Set<{ intervalMs: number }>();
   private settingsTimer: ReturnType<typeof setInterval> | null = null;
+  /** A settings poll tick is waiting in (or running from) the GPS queue. */
+  private settingsPollQueued = false;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
   private syncOps = 0;
   /** Why the last teardown happened: what an ack waiter it settled rejects
@@ -1071,6 +1075,9 @@ export class MeshCoreSession {
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
     this.connectionGen += 1;
+    // GPS operations still queued fail without writing (their connection is
+    // gone); the next connection's queue doesn't wait on this one's.
+    resetGpsQueue(this.ctx);
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
     setGpsCapability(this.ctx, undefined);
@@ -1322,8 +1329,25 @@ export class MeshCoreSession {
 
   private async pollRadioSettings(): Promise<void> {
     // Stay out of the way of the handshake and other device-sync operations.
-    if (!this.isCommandable() || this.syncOps > 0) return;
+    if (!this.isCommandable() || this.syncOps > 0 || this.settingsPollQueued) return;
     const gen = this.connectionGen;
+    // A GPS operation: it runs after any GPS write in flight, so its read
+    // can't be folded ahead of (or behind) a write the radio applied around
+    // it. One tick at a time waits in the queue.
+    this.settingsPollQueued = true;
+    try {
+      await queueGpsOp(this.ctx, () => this.pollRadioSettingsNow(gen));
+    } finally {
+      this.settingsPollQueued = false;
+    }
+  }
+
+  private async pollRadioSettingsNow(gen: number): Promise<void> {
+    // Re-checked after the wait: the link may have gone, a sync started, or
+    // the last subscriber stopped watching.
+    if (gen !== this.connectionGen || !this.isCommandable() || this.syncOps > 0 || this.settingsWatchers.size === 0) {
+      return;
+    }
     if (this.gpsProbe?.gaveUp) {
       // The handshake's GPS probe was given up on and its reply may still
       // come. A custom-vars read now could take that reply, leaving the hold
@@ -2257,9 +2281,22 @@ export class MeshCoreSession {
    *  toggle has already taken effect, so a refused interval keeps the previous
    *  `intervalSec` but does not fail the call. The firmware stores any
    *  interval in [0, 86400] (polling at 1s for 0); we clamp to [60, 86400] so
-   *  a stray small value can't keep the GPS polling near continuously. */
+   *  a stray small value can't keep the GPS polling near continuously.
+   *
+   *  Like every GPS operation (see "GPS operations run one at a time" in the
+   *  events-and-state guide), it starts once those already in flight have
+   *  finished; resolves false without writing when the link dropped while it
+   *  waited. */
   async setGpsConfig(cfg: { enabled: boolean; intervalSec: number }): Promise<boolean> {
     if (!this.isCommandable()) return false;
+    const live = this.liveGuard();
+    return queueGpsOp(this.ctx, () => (live() ? this.writeGpsConfig(cfg, live) : Promise.resolve(false)));
+  }
+
+  /** setGpsConfig's writes. `live` is the caller's connection: once it is
+   *  gone, an accepted toggle still resolves true but is neither folded into
+   *  GpsConfig nor followed by the interval write on the next connection. */
+  private async writeGpsConfig(cfg: { enabled: boolean; intervalSec: number }, live: () => boolean): Promise<boolean> {
     const interval = Math.min(86400, Math.max(60, Math.floor(cfg.intervalSec)));
     const ack1 = this.awaitAck();
     try {
@@ -2270,10 +2307,12 @@ export class MeshCoreSession {
       return false;
     }
     if (!(await ack1.promise).ok) return false;
+    if (!live()) return true;
     // The toggle has taken effect on the radio: record it now, whatever
     // happens to the interval.
     foldGpsVars(this.ctx, { gps: cfg.enabled ? '1' : '0' });
     await sleep(WRITE_GAP_MS);
+    if (!live()) return true;
     let ack2: AckResult;
     try {
       ack2 = await this.writeAckedFrame(encodeSetCustomVar('gps_interval', interval));
@@ -2282,7 +2321,7 @@ export class MeshCoreSession {
       return true;
     }
     if (ack2.ok) {
-      foldGpsVars(this.ctx, { gps_interval: String(interval) });
+      if (live()) foldGpsVars(this.ctx, { gps_interval: String(interval) });
     } else {
       this.log.debug(`gps_interval not applied: ${repeaterAdmin.describeErrCode(ack2.errorCode)}`);
     }
@@ -2334,13 +2373,24 @@ export class MeshCoreSession {
    *  ProtocolTimeoutError if the handshake gives up on it, or an Error if the
    *  link drops meanwhile. Once given up on, that read's reply may still come,
    *  so calls keep rejecting ProtocolTimeoutError until it does, the radio
-   *  answers a later command, or the link drops.
+   *  answers a later command, or the link drops. A GPS operation too: it is
+   *  written once GPS writes already in flight have finished, and rejects an
+   *  Error without writing if the link drops while it waits.
    *
    *  @param key Ignored by the firmware, which always returns every setting.
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     const gen = this.connectionGen;
+    // A GPS operation: it waits for any GPS write in flight, so its reply is
+    // folded into GpsConfig in the order the radio answered.
+    return queueGpsOp(this.ctx, () => this.readCustomVars(key, gen));
+  }
+
+  private async readCustomVars(key: string, gen: number): Promise<Record<string, string>> {
+    if (gen !== this.connectionGen || !this.isCommandable()) {
+      throw new Error('the connection closed before the request was sent');
+    }
     // While the handshake's probe waits for its reply, a second read can't be
     // told apart from it: if the probe's reply is lost, the probe would take
     // this one's, and if this one were written after the probe gave up, a
@@ -2368,13 +2418,26 @@ export class MeshCoreSession {
    *  (anything else): the firmware starts the GPS for any value but `'0'` yet
    *  persists it as on only for `'1'`. A successful `gps` / `gps_interval`
    *  write also updates GpsConfig and emits `gpsConfig`. Throws when `key` is
-   *  empty or contains `:`, which the firmware uses as the separator. */
+   *  empty or contains `:`, which the firmware uses as the separator. A `gps`
+   *  / `gps_interval` write is a GPS operation: it starts once those already
+   *  in flight have finished, and resolves false without writing when the
+   *  link dropped while it waited. */
   async setCustomVar(key: string, value: string): Promise<boolean> {
     if (key.length === 0 || key.includes(':')) {
       throw new Error(`invalid custom var key ${JSON.stringify(key)}: must be non-empty and contain no ':'`);
     }
     if (!this.isCommandable()) return false;
     const wire = key === 'gps' ? (value === '0' || value === 'false' ? '0' : '1') : value;
+    const live = this.liveGuard();
+    if (key !== 'gps' && key !== 'gps_interval') return this.writeCustomVar(key, wire, live);
+    // A GPS write: queued behind any GPS operation in flight, so GpsConfig
+    // follows the order the radio applied them.
+    return queueGpsOp(this.ctx, () => (live() ? this.writeCustomVar(key, wire, live) : Promise.resolve(false)));
+  }
+
+  /** setCustomVar's write. An accepted value is folded into GpsConfig only
+   *  while the caller's connection (`live`) is still up. */
+  private async writeCustomVar(key: string, wire: string, live: () => boolean): Promise<boolean> {
     let ack: AckResult;
     try {
       ack = await this.writeAckedFrame(encodeSetCustomVar(key, wire));
@@ -2383,7 +2446,7 @@ export class MeshCoreSession {
       return false;
     }
     if (!ack.ok) return false;
-    foldGpsVars(this.ctx, { [key]: wire });
+    if (live()) foldGpsVars(this.ctx, { [key]: wire });
     return true;
   }
 
@@ -2696,10 +2759,12 @@ export class MeshCoreSession {
     return companionCli.getGpsStatus(this.ctx);
   }
 
-  /** `gps on` / `gps off`. */
+  /** `gps on` / `gps off`. On success, updates GpsConfig.enabled and emits
+   *  `gpsConfig` when it changed. A GPS operation: it runs once those already
+   *  in flight have finished. */
   async setCompanionGpsEnabled(on: boolean): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsEnabled(this.ctx, on);
+    return companionCli.setGpsEnabled(this.ctx, on, { live: this.liveGuard() });
   }
 
   /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -2708,10 +2773,12 @@ export class MeshCoreSession {
     return companionCli.getGpsPeriod(this.ctx);
   }
 
-  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on. */
+  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on, so on success
+   *  GpsConfig.enabled becomes true (`gpsConfig` emitted when it changed). A
+   *  GPS operation: it runs once those already in flight have finished. */
   async setCompanionGpsPeriod(seconds: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsPeriod(this.ctx, seconds);
+    return companionCli.setGpsPeriod(this.ctx, seconds, { live: this.liveGuard() });
   }
 
   /** `gps firstfix`: first-fix timeout in seconds; 0 = no limit. */
