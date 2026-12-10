@@ -1,5 +1,5 @@
 import { type GpsSensorSettings, gpsSensorSettings, type MockRadio } from '@andyshinn/meshcore-mock-radio';
-import { describe, expect } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
 
 // watchRadioSettings(): a GET_CUSTOM_VARS poll for settings that change on
@@ -146,6 +146,22 @@ describe('on a radio with GPS settings', () => {
       stopSlow();
     },
   );
+
+  gpsTest('a wall-clock correction does not move the next tick', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const stopSlow = session.watchRadioSettings({ intervalMs: 60_000 });
+    await settle(5_000);
+    // The system clock is set back an hour; the timer's phase must hold.
+    vi.setSystemTime(Date.now() - 3_600_000);
+    const t1 = Date.now();
+    const before = radio.frameLog.ofType('GET_CUSTOM_VARS', 'in').length;
+    const stopFast = session.watchRadioSettings({ intervalMs: 10_000 });
+    await settle(15_000);
+    const polls = radio.frameLog.ofType('GET_CUSTOM_VARS', 'in').slice(before);
+    expect(polls.map((f) => f.at - t1)).toEqual([5_000, 15_000]);
+    stopFast();
+    stopSlow();
+  });
 
   gpsTest('a poll whose reply is lost is skipped; the next tick polls again', async ({ radio, transport }) => {
     const { session, events, logs } = await connect({ radio, transport });

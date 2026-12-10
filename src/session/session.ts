@@ -1327,13 +1327,14 @@ export class MeshCoreSession {
     if (this.settingsTimer && ms === this.settingsPollMs) return;
     this.stopSettingsPoll();
     this.settingsPollMs = ms;
-    this.settingsPollAnchor ??= Date.now();
-    this.armSettingsTick(Math.max(0, this.settingsPollAnchor + ms - Date.now()));
+    // Monotonic clock: a wall-clock correction must not move the next tick.
+    this.settingsPollAnchor ??= performance.now();
+    this.armSettingsTick(Math.max(0, this.settingsPollAnchor + ms - performance.now()));
   }
 
   private armSettingsTick(delayMs: number): void {
     this.settingsTimer = setTimeout(() => {
-      this.settingsPollAnchor = Date.now();
+      this.settingsPollAnchor = performance.now();
       this.armSettingsTick(this.settingsPollMs);
       void this.pollRadioSettings();
     }, delayMs);
