@@ -2624,8 +2624,8 @@ export class MeshCoreSession {
    *  precision the radio prints (1.19 keeps fractions: 5.125 reads back as
    *  5.1; 1.18 keeps whole hours). The typed companion CLI helpers run over
    *  `runCli` and reject `Errors.CompanionCliError` on an error reply
-   *  (`unknownCommand` when the firmware or board lacks the key) or one they
-   *  can't parse. */
+   *  (`unknownCommand` when the firmware or board lacks the key, `unsupported`
+   *  when the board lacks the hardware behind it) or one they can't parse. */
   async getCompanionTzOffset(): Promise<number> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.getTzOffset(this.ctx);
@@ -2661,14 +2661,16 @@ export class MeshCoreSession {
   }
 
   /** `get adc.multiplier` (1.19+): the battery ADC multiplier. Rejects
-   *  `Errors.CompanionCliError` ("Error: unsupported") on a board without one. */
+   *  `Errors.CompanionCliError` with `unsupported: true` ("Error: unsupported")
+   *  on a board without an adjustable ADC. */
   async getCompanionAdcMultiplier(): Promise<number> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.getAdcMultiplier(this.ctx);
   }
 
   /** `set adc.multiplier <value>` (1.19+), 0..10; 0 returns to the board
-   *  default. */
+   *  default. Rejects `Errors.CompanionCliError` with `unsupported: true` on a
+   *  board without an adjustable ADC. */
   async setCompanionAdcMultiplier(value: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setAdcMultiplier(this.ctx, value);

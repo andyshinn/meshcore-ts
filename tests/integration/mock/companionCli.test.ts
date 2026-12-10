@@ -179,10 +179,18 @@ describe('typed companion CLI helpers on fw-1.19', () => {
       name: 'CompanionCliError',
       reply: 'Error: unsupported',
       unknownCommand: false,
+      unsupported: true,
     });
-    await expect(drive(session.getCompanionBuzzer())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.setCompanionAdcMultiplier(2))).rejects.toMatchObject({
+      command: 'set adc.multiplier 2',
+      reply: 'Error: unsupported',
+      unsupported: true,
+    });
+    await expect(drive(session.getCompanionBuzzer())).rejects.toMatchObject({ unknownCommand: true, unsupported: false });
     await expect(drive(session.getCompanionGpsStatus())).rejects.toMatchObject({
       reply: 'Error, gps provider not found',
+      unknownCommand: false,
+      unsupported: false,
     });
     await expect(drive(session.getCompanionGpsPeriod())).resolves.toBe(0);
   });
@@ -203,7 +211,10 @@ describe('typed companion CLI helpers on fw-1.18', () => {
   test('the 1.19-only keys reject with unknownCommand', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.getCompanionBleName())).rejects.toMatchObject({ unknownCommand: true });
-    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({
+      unknownCommand: true,
+      unsupported: false,
+    });
   });
 });
 

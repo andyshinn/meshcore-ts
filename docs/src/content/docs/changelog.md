@@ -9,6 +9,15 @@ carry behaviour changes.
 
 ## Unreleased
 
+### Added
+
+- **`Errors.CompanionCliError` flags `unsupported`.** It is true when the
+  firmware knows the key but the board lacks the hardware behind it and
+  answers `Error: unsupported`: `getCompanionAdcMultiplier` /
+  `setCompanionAdcMultiplier` on a board without an adjustable ADC. Before,
+  only the reply text told this apart from a refused value. See
+  [Typed CLI helpers](../guides/events-and-state/#typed-cli-helpers).
+
 ### Docs
 
 - `Protocol.ERR_EVENT.DIAG1` and the 0.12.0 note on it now say that 1.19 room

@@ -98,9 +98,12 @@ export class TelemetryPushAsLoginError extends Error {
  *  ("Error, …", "Error: …" or "Unknown command"), or a reply it could not
  *  parse. `reply` is the firmware's text. `unknownCommand` is true when the
  *  firmware or board lacks the setting: a 1.19 key on 1.18, or `buzzer` on a
- *  board built without one. */
+ *  board built without one. `unsupported` is true when the firmware knows the
+ *  key but the board lacks the hardware behind it ("Error: unsupported"):
+ *  `adc.multiplier` on a board without an adjustable ADC. */
 export class CompanionCliError extends Error {
   readonly unknownCommand: boolean;
+  readonly unsupported: boolean;
   constructor(
     public readonly command: string,
     public readonly reply: string,
@@ -109,5 +112,6 @@ export class CompanionCliError extends Error {
     super(`companion CLI "${command}": ${message ? `${message} (reply: ${JSON.stringify(reply)})` : reply}`);
     this.name = 'CompanionCliError';
     this.unknownCommand = reply === 'Unknown command';
+    this.unsupported = reply === 'Error: unsupported';
   }
 }
