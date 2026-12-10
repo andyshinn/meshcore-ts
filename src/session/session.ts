@@ -289,6 +289,8 @@ export class MeshCoreSession {
     abort: (reason: Error) => void;
     settled: Promise<boolean>;
     gaveUp: boolean;
+    /** Its slots were freed by a later answer (see noteLaterAnswer). */
+    released: boolean;
   } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
@@ -1248,7 +1250,10 @@ export class MeshCoreSession {
   private noteLaterAnswer(seq: number): void {
     const probe = this.gpsProbe;
     if (!probe || seq <= probe.seq) return;
-    if (!probe.gaveUp && this.rt.replyOrder.orphanedReplies > 0) noteReplyOrphaned(this);
+    // Once only: the probe stays set until its promise settles, so a second
+    // answer in the same transport read finds it again.
+    if (!probe.gaveUp && !probe.released && this.rt.replyOrder.orphanedReplies > 0) noteReplyOrphaned(this);
+    probe.released = true;
     probe.abort(new Error('GET_CUSTOM_VARS reply lost'));
     if (probe.gaveUp) this.gpsProbe = null;
   }
@@ -1577,6 +1582,7 @@ export class MeshCoreSession {
         abort: (reason: Error) => probe.abort(reason),
         settled: probeSettled,
         gaveUp: false,
+        released: false,
       };
       this.gpsProbe = gpsProbe;
       await probeWrite;

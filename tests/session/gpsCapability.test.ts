@@ -221,11 +221,15 @@ describe('the handshake GPS probe', () => {
     expect((session as unknown as { gpsProbe: { gaveUp: boolean } | null }).gpsProbe?.gaveUp).toBe(false);
 
     const set = session.setCustomVar('gps', '1');
+    const again = session.setCustomVar('gps', '0');
     await vi.advanceTimersByTimeAsync(0);
     // It may be the auto-add read's orphaned reply, not the setter's: the
-    // probe's reply may still come, so freeing its slot orphans it too.
+    // probe's reply may still come, so freeing its slot orphans it too. Once,
+    // though a second answer comes in the same read.
+    deliver(transport, Buffer.from([RESP_OK]));
     deliver(transport, Buffer.from([RESP_OK]));
     await expect(set).resolves.toBe(true);
+    await expect(again).resolves.toBe(true);
     expect(order().orphanedReplies).toBe(2);
   });
 
