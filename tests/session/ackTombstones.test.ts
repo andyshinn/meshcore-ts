@@ -364,8 +364,10 @@ describe('getContactByKey tombstones', () => {
     expect((await c).errorCode).toBe(0x02);
   });
 
-  it("keeps a lookup's tombstone when a matching record may be a contacts-walk row", async () => {
-    deliver(transport, Buffer.from([0x02, ...u32le(2)])); // RESP_CONTACTS_START: a walk is open
+  it("keeps a lookup's tombstone when a matching record may be a row of an iteration no walk of ours runs", async () => {
+    // A START nobody asked for (or a walk the idle watchdog gave up) leaves an
+    // iteration open that the library does not hold lookups for.
+    deliver(transport, Buffer.from([0x02, ...u32le(2)])); // RESP_CONTACTS_START
     await timedOutLookup(PK_A);
 
     deliver(transport, contactFrame(PK_A, 'Alice')); // a walk row, not the lookup's answer
@@ -491,5 +493,289 @@ describe('getContactByKey tombstones', () => {
     transport.setState('idle');
     await expect(retry).resolves.toBeNull();
     expect(lookupsWritten()).toBe(1);
+  });
+});
+
+// A RESP_CONTACT names its key but not its request, so a lookup and a
+// contacts walk never run at the same time (#116): a lookup requested while a
+// walk is in flight or queued is written once it is over, and a walk waits
+// while a lookup or its tombstone is queued.
+describe('getContactByKey lookups and contacts walks', () => {
+  let session: MeshCoreSession;
+  let transport: LoopbackTransport;
+  const PK_A = 'aa'.repeat(32);
+  const PK_B = 'bb'.repeat(32);
+  const NOT_FOUND = Buffer.from([0x01, 0x02]);
+  const START = (n: number) => Buffer.from([0x02, ...u32le(n)]);
+  const END = Buffer.from([0x04, ...u32le(0)]);
+
+  function contactFrame(pubkeyHex: string, name: string): Buffer {
+    const frame = Buffer.alloc(148);
+    frame[0] = 0x03; // RESP_CONTACT
+    Buffer.from(pubkeyHex, 'hex').copy(frame, 1);
+    frame[33] = 1; // chat
+    frame[35] = 0xff;
+    Buffer.from(name, 'utf8').copy(frame, 100);
+    return frame;
+  }
+
+  const lookupsWritten = () => transport.sent.filter((f) => f[0] === 0x1e).length;
+  const walksWritten = () => transport.sent.filter((f) => f[0] === 0x04).length;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(MeshCoreSession.prototype as unknown as { handshake: () => Promise<void> }, 'handshake').mockResolvedValue(
+      undefined,
+    );
+    ({ session, transport } = makeSession());
+    transport.setState('connected');
+    session.state.setChannels([channel]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function send(text: string) {
+    const p = session.sendChannelText(channel.key, text);
+    await vi.advanceTimersByTimeAsync(0);
+    return { p, state: track(p) };
+  }
+
+  it('writes a lookup requested mid-walk only once the walk is over', async () => {
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(1));
+
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(0);
+    // Held past its own 5 s timeout, which starts only once it is written.
+    await vi.advanceTimersByTimeAsync(6_000);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // a walk row
+    deliver(transport, END);
+    expect((await walk).map((c) => c.name)).toEqual(['Alice']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1);
+
+    deliver(transport, contactFrame(PK_A, 'Alice-2')); // the lookup's own answer
+    expect((await lookup)?.name).toBe('Alice-2');
+  });
+
+  it('holds a walk behind a lookup in flight', async () => {
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(0);
+
+    deliver(transport, NOT_FOUND); // the lookup's answer
+    await expect(lookup).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await expect(walk).resolves.toEqual([]);
+  });
+
+  it("lets a timed-out lookup's late RESP_CONTACT clear its tombstone, since no walk can be running", async () => {
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(lookup).resolves.toBeNull();
+
+    // The walk waits for the tombstone to leave the queue...
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(0);
+    deliver(transport, contactFrame(PK_A, 'Alice')); // ...which the late answer does
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(1));
+    deliver(transport, contactFrame(PK_A, 'Alice'));
+    deliver(transport, END);
+    await walk;
+
+    // No tombstone is left to take a later command's error.
+    const removal = session.removeContactFromRadio(PK_B).catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, NOT_FOUND);
+    expect(await removal).toBeUndefined(); // NOT_FOUND counts as removed
+  });
+
+  it('holds a walk until the tombstone of a lost answer expires', async () => {
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(lookup).resolves.toBeNull();
+
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(walksWritten()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await expect(walk).resolves.toEqual([]);
+
+    const { p: b } = await send('b');
+    deliver(transport, NOT_FOUND);
+    expect((await b).errorCode).toBe(0x02);
+  });
+
+  it('holds lookups requested while a walk waits behind others, so the walk is not starved', async () => {
+    const a = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0); // the walk queues behind A
+    const b = session.getContactByKey(PK_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1);
+
+    deliver(transport, contactFrame(PK_A, 'Alice')); // A's answer: the walk goes, not B
+    expect((await a)?.name).toBe('Alice');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    expect(lookupsWritten()).toBe(1);
+
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await walk;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(2);
+    deliver(transport, contactFrame(PK_B, 'Bob'));
+    expect((await b)?.name).toBe('Bob');
+  });
+
+  it('writes lookups held behind a walk before the walk queued next', async () => {
+    const first = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    const lookup = session.getContactByKey(PK_A);
+    // A refused advert queues a background re-sync behind the first walk. It
+    // must not overtake the lookup that has waited longer.
+    const refused = contactFrame('ee'.repeat(32), 'Rita');
+    refused[0] = 0x8a; // PUSH_NEW_ADVERT
+    deliver(transport, refused);
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(walksWritten()).toBe(1);
+
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await first;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(1);
+    expect(walksWritten()).toBe(1);
+
+    deliver(transport, NOT_FOUND); // the lookup's answer: now the re-sync goes
+    await expect(lookup).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(2);
+  });
+
+  /** Queue a background re-sync walk behind the walk in flight. */
+  async function queueResync() {
+    const refused = contactFrame('ee'.repeat(32), 'Rita');
+    refused[0] = 0x8a; // PUSH_NEW_ADVERT the radio refused
+    deliver(transport, refused);
+    await vi.advanceTimersByTimeAsync(1_600);
+  }
+
+  it('writes every lookup held behind a walk before the next walk, even one answered as it is written', async () => {
+    const first = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    const a = session.getContactByKey(PK_A);
+    const b = session.getContactByKey(PK_B);
+    await queueResync();
+    // The radio answers A before its write even returns.
+    const send = transport.send.bind(transport);
+    transport.send = (bytes) => {
+      const p = send(bytes);
+      if (bytes[0] === 0x1e && Buffer.from(bytes).subarray(1).toString('hex') === PK_A) deliver(transport, NOT_FOUND);
+      return p;
+    };
+
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await first;
+    await expect(a).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    // B went out before the re-sync, which still waits for B's answer.
+    expect(lookupsWritten()).toBe(2);
+    expect(walksWritten()).toBe(1);
+
+    deliver(transport, contactFrame(PK_B, 'Bob'));
+    expect((await b)?.name).toBe('Bob');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(2);
+  });
+
+  it("does not let a timed-out lookup's late record overwrite the walk it releases", async () => {
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(lookup).resolves.toBeNull();
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(0);
+
+    // The radio answers the walk as soon as it is written, with Alice's
+    // current record.
+    const send = transport.send.bind(transport);
+    transport.send = (bytes) => {
+      const p = send(bytes);
+      if (bytes[0] === 0x04) {
+        deliver(transport, START(1));
+        deliver(transport, contactFrame(PK_A, 'Alice-new'));
+        deliver(transport, END);
+      }
+      return p;
+    };
+    deliver(transport, contactFrame(PK_A, 'Alice-old')); // the lookup's late answer
+    expect((await walk).map((c) => c.name)).toEqual(['Alice-new']);
+    expect(session.state.getContact(`c:${PK_A}`)?.name).toBe('Alice-new');
+  });
+
+  it('writes same-key lookups in the order they were made, across a walk', async () => {
+    const a1 = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    const a2 = session.getContactByKey(PK_A); // held behind A1
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0); // queued behind A1
+    const a3 = session.getContactByKey(PK_A); // held behind the walk
+
+    deliver(transport, contactFrame(PK_A, 'r1'));
+    expect((await a1)?.name).toBe('r1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await walk;
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'r2'));
+    expect((await a2)?.name).toBe('r2');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'r3'));
+    expect((await a3)?.name).toBe('r3');
+  });
+
+  it('resolves a lookup held behind a walk as a miss on disconnect, without writing it', async () => {
+    void session.getContacts().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    transport.setState('idle');
+    await expect(lookup).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(0);
+  });
+
+  it('resolves a lookup held behind a walk as a miss on stop(), without writing it', async () => {
+    void session.getContacts().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    session.stop();
+    await expect(lookup).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lookupsWritten()).toBe(0);
   });
 });
