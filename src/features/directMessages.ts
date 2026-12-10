@@ -490,9 +490,10 @@ export async function sendDmTextWithRetry(
     // Phase 1: try the known path.
     for (let i = 0; i < knownAttempts; i += 1) {
       if (signal?.aborted) return abandon(signal);
-      const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
+      const r = await unlessAborted(sendDmText(ctx, contactKey, text, messageId, { attempt }), signal);
+      if (!r) return abandon(signal as AbortSignal);
       attempt += 1;
-      if (!r.ok) continue;
+      if (!r.value.ok) continue;
       if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS, signal)) === 'ack') {
         return { ok: true };
       }
@@ -505,21 +506,23 @@ export async function sendDmTextWithRetry(
         // CMD_RESET_PATH answers RESP_OK; the sink consumes it. Local state
         // follows only once the radio confirms, and the discovered row too, so a
         // later full-record rewrite doesn't put the dead path back.
-        await ctx.writeAckSink(encodeResetPath(initial.publicKeyHex), (ack) => {
+        const reset = ctx.writeAckSink(encodeResetPath(initial.publicKeyHex), (ack) => {
           if (!ack.ok) return;
           ctx.state.discovered.setOutPath(initial.publicKeyHex, 0xff, '');
           const current = ctx.state.getContact(contactKey) ?? initial;
           upsertContact(ctx, { ...current, outPathHex: undefined, hops: undefined, pathManual: false });
         });
+        if (!(await unlessAborted(reset, signal))) return abandon(signal as AbortSignal);
       } catch (err) {
         ctx.log.warn(`resetContactPath during retry failed: ${(err as Error).message}`);
       }
     }
     for (let i = 0; i < floodAttempts; i += 1) {
       if (signal?.aborted) return abandon(signal);
-      const r = await sendDmText(ctx, contactKey, text, messageId, { attempt });
+      const r = await unlessAborted(sendDmText(ctx, contactKey, text, messageId, { attempt }), signal);
+      if (!r) return abandon(signal as AbortSignal);
       attempt += 1;
-      if (!r.ok) continue;
+      if (!r.value.ok) continue;
       if ((await awaitDmOutcome(ctx, messageId, PER_ATTEMPT_TIMEOUT_MS, signal)) === 'ack') {
         // Firmware pushes PATH_UPDATED and then SEND_CONFIRMED back to back
         // (BaseChatMesh::onContactPathRecv); the new path only arrives with the
@@ -571,6 +574,29 @@ function abandonDmRetry(
   return { ok: false, error };
 }
 
+/** Settle with `p`'s value (as `{ value }`), or with undefined if `signal`
+ *  aborts first, so a stop doesn't leave the retry waiting on a transport
+ *  write that never settles. An abandoned `p` runs on and cleans up after
+ *  itself when it settles (a failed write still frees its FIFO slot); its
+ *  rejection is handled here. */
+function unlessAborted<T>(p: Promise<T>, signal?: AbortSignal): Promise<{ value: T } | undefined> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    p.then(
+      (value) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve({ value });
+      },
+      (err: unknown) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+    if (signal?.aborted) resolve(undefined);
+    else signal?.addEventListener('abort', onAbort);
+  });
+}
+
 /** Result of waiting on a single DM attempt: the radio confirmed delivery, or
  *  we gave up (terminal failure, timeout or abort — all mean "retry/abort"). */
 type DmOutcome = 'ack' | 'timeout';
@@ -578,7 +604,9 @@ type DmOutcome = 'ack' | 'timeout';
 /** Resolve when `messageId` reaches a terminal state ('ack' or 'failed'),
  *  when `timeoutMs` elapses, or when `signal` aborts. Used by
  *  sendDmTextWithRetry to know when an attempt has succeeded vs. when to
- *  retry (or, aborted, stop). */
+ *  retry (or, aborted, stop). An abort settles a microtask later, so a stop()
+ *  from a `messageState` listener ahead of this one, on the ACK itself, still
+ *  lets the ACK win. */
 function awaitDmOutcome(
   ctx: FeatureContext,
   messageId: string,
@@ -588,8 +616,10 @@ function awaitDmOutcome(
   if (signal?.aborted) return Promise.resolve('timeout');
   return new Promise((resolve) => {
     const onAbort = () => {
-      cleanup();
-      resolve('timeout');
+      queueMicrotask(() => {
+        cleanup();
+        resolve('timeout');
+      });
     };
     const handler = (id: string, state: MessageState) => {
       if (id !== messageId) return;
@@ -911,12 +941,11 @@ function handleSentFrame(frame: Buffer, ctx: FeatureContext): void {
   // also fires the send's own onState hook — which is where a fire-and-forget
   // CLI send resolves, the instant the radio confirms it.
   const cli = ctx.rt.dm.cliSends.get(messageId);
-  emitSendState(ctx, messageId, 'sent');
-  ctx.log.debug(
-    `${cli ? 'cli' : 'dm'} sent id=${messageId} flood=${sent.flood} ack=${sent.expectedAckHex} timeout=${sent.estTimeoutMs}ms`,
-  );
-
-  if (sent.expectedAckHex !== '00000000') {
+  const expectsAck = sent.expectedAckHex !== '00000000';
+  // Registered before 'sent' is emitted: a listener that stops the session
+  // from that event clears pendingDmAcks, and a mapping added after it would
+  // outlive the teardown and credit a late ACK after a restart.
+  if (expectsAck) {
     const timer = setTimeout(() => {
       ctx.rt.dm.pendingDmAcks.delete(sent.expectedAckHex);
       // The ack never came — stop tracking the CLI send too, so the tag map
@@ -924,10 +953,13 @@ function handleSentFrame(frame: Buffer, ctx: FeatureContext): void {
       ctx.rt.dm.cliSends.delete(messageId);
     }, ACK_RETENTION_MS);
     ctx.rt.dm.pendingDmAcks.set(sent.expectedAckHex, { messageId, timer });
-  } else {
-    // No ack will follow; 'sent' was this send's final state.
-    ctx.rt.dm.cliSends.delete(messageId);
   }
+  emitSendState(ctx, messageId, 'sent');
+  ctx.log.debug(
+    `${cli ? 'cli' : 'dm'} sent id=${messageId} flood=${sent.flood} ack=${sent.expectedAckHex} timeout=${sent.estTimeoutMs}ms`,
+  );
+  // No ack will follow; 'sent' was this send's final state.
+  if (!expectsAck) ctx.rt.dm.cliSends.delete(messageId);
 }
 
 function handleSendConfirmed(frame: Buffer, ctx: FeatureContext): void {

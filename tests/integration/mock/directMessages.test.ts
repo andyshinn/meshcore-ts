@@ -371,6 +371,54 @@ describe('sendDmTextWithRetry', () => {
     expect(events.of('messageState')).toEqual([['m1', 'failed']]);
   });
 
+  test('stop() from a listener on the ACK itself still resolves ok', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    // Registered before the retry's own listener, so it runs first.
+    session.events.on('messageState', (_id, state) => {
+      if (state === 'ack') session.stop();
+    });
+
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1'));
+
+    expect(result).toEqual({ ok: true });
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'ack'],
+    ]);
+  });
+
+  test("stop() and start() from the 'sent' listener: the old ACK is not credited after the restart", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    session.events.on('messageState', (_id, state) => {
+      if (state !== 'sent') return;
+      session.stop();
+      session.start();
+    });
+
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1'));
+    expect(result).toEqual({ ok: false, error: 'session stopped' });
+    // Alice acks; the radio pushes SEND_CONFIRMED to the restarted session.
+    await advanceUntil(() => radio.frameLog.ofType('SEND_CONFIRMED', 'out').length > 0, { what: "Alice's ACK" });
+    await settle(1_000);
+
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    session.stop();
+  });
+
   test('refuses oversize text up front', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, alice, { snr: 8, rssi: -80 });

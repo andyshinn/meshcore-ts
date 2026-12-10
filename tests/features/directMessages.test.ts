@@ -326,6 +326,57 @@ describe('directMessages: sendDmTextWithRetry pathLearned after a flood', () => 
   });
 });
 
+// #121: the session aborts the retry's signal on stop(). The retry must not
+// wait on a transport write that never settles (an unresponsive BLE write).
+describe('directMessages: sendDmTextWithRetry aborted during a pending write', () => {
+  it('settles on abort while an attempt is still being written, and the write cleans up later', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    let failWrite!: (err: Error) => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((_, reject) => {
+        failWrite = reject;
+      });
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+
+    stop.abort(new Error('session stopped'));
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    expect(messageStates).toEqual([{ id: 'm1', state: 'failed' }]);
+
+    // The abandoned write fails later and still frees its FIFO slot.
+    failWrite(new Error('write timed out'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('settles on abort while the path reset is being written, and floods nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, writes } = makeCtx();
+      addContact(state, { outPathHex: 'aabb' });
+      ctx.writeAckSink = async (frame: Buffer) => {
+        writes.push(frame);
+        await new Promise<void>(() => {});
+      };
+      const stop = new AbortController();
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+      await vi.advanceTimersByTimeAsync(3 * 30_000);
+      expect(writes.at(-1)?.[0]).toBe(0x0d); // CMD_RESET_PATH, still pending
+
+      stop.abort(new Error('session stopped'));
+      expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+      await vi.advanceTimersByTimeAsync(5 * 30_000);
+      expect(writes.filter((w) => w[0] === 0x02).map((w) => w[2])).toEqual([0, 1, 2]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // The radio answers every DM send with RESP_SENT or RESP_ERR, so a DM slot
 // gets the admin queue's tombstone scheme: a slot with no answer within
 // ADMIN_SENT_TIMEOUT_MS stays 5 s as a tombstone that drops the late answer,

@@ -19,9 +19,12 @@ carry behaviour changes.
   once: the call resolves `ok: false` with error `session stopped`, the
   message is marked `'failed'` (once; a send still waiting for `RESP_SENT`
   is already failed by the stop), and no further attempt or path reset is
-  written, even after a later `start()`. A send whose ACK
-  (`PUSH_SEND_CONFIRMED`) arrived before the `stop()` still resolves
-  `ok: true`.
+  written, even after a later `start()`. It settles even while a transport
+  write it made has not. A send whose ACK (`PUSH_SEND_CONFIRMED`) arrived
+  before the `stop()`, including a `stop()` from a listener on that `'ack'`,
+  still resolves `ok: true`. A `stop()` and `start()` from a listener on a
+  DM's `'sent'` event no longer leave its ACK to be credited on the
+  restarted session.
   ([#121](https://github.com/andyshinn/meshcore-ts/issues/121))
 
 ## 0.12.0
