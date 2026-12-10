@@ -399,4 +399,37 @@ describe("a lost RESP_SENT and the next RESP_SENT taker's timeout (#119)", () =>
     await settle(100);
     expect(b.error).toEqual(refusedClockSet);
   });
+
+  test("a timed-out path discovery's tombstone doesn't keep a DM send from being flagged", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const hill = world.repeater({ name: 'Hilltop' });
+    world.link(radio, hill, { snr: 9.5, rssi: -72 });
+    radio.knows(hill);
+    const { session } = await connect({ radio, transport });
+
+    // DM A and two path discoveries lose their RESP_SENT and time out into
+    // tombstones.
+    transport.faults.replyTo('SEND_TXT_MSG', { drop: true });
+    transport.faults.replyTo('SEND_PATH_DISCOVERY_REQ', { drop: true });
+    transport.faults.replyTo('SEND_PATH_DISCOVERY_REQ', { drop: true });
+    await session.sendDmText(keyOf(hill), 'a', 'dm-a');
+    void session.sendPathDiscoveryReq(keyOf(hill)).catch(() => {});
+    void session.sendPathDiscoveryReq(keyOf(hill)).catch(() => {});
+    await settle(REQUEST_TIMEOUT_MS);
+    expect(radio.frameLog.ofType('SEND_PATH_DISCOVERY_REQ', 'in')).toHaveLength(2);
+
+    // DM B's RESP_SENT clears the first discovery's tombstone and goes on to
+    // A's tombstone, which drops it. B is flagged, though the second
+    // discovery's tombstone sits between them, so it leaves no tombstone
+    // when it times out.
+    await session.sendDmText(keyOf(hill), 'b', 'dm-b');
+    await settle(REQUEST_TIMEOUT_MS);
+
+    const c = track(session.setDeviceTime(PAST_SECS));
+    await settle(100);
+    expect(c.error).toEqual(refusedClockSet);
+  });
 });

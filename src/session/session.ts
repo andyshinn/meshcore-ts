@@ -1038,8 +1038,8 @@ export class MeshCoreSession {
    *  - RESP_OK: ack waiters, except the `errOnly` ones.
    *  - RESP_ERR: ack waiters, admin sends, DM sends, and lookups when the
    *    error is one a lookup can get (contactByKeyTakesErr).
-   *  - RESP_SENT: admin sends, DM sends, and typed RESP_SENT waiters (their
-   *    ack slots, `takesSent`). */
+   *  - RESP_SENT: admin sends, DM sends, and live typed RESP_SENT waiters
+   *    (their ack slots, `takesSent`). */
   private noteReplyDropped(code: number, errorCode?: number): void {
     const acks = this.pendingAcks;
     const admin = this.rt.adminCorr.adminSentQueue;
@@ -1050,8 +1050,11 @@ export class MeshCoreSession {
       const lookups = contactByKeyTakesErr(errorCode) ? this.rt.contactsIter.pendingContactByKey : [];
       markNextReplyMaybeTaken(acks, admin, dm, lookups);
     } else if (code === RESP.SENT) {
+      // A typed waiter's tombstone lets a RESP_SENT go on to the queues
+      // (onPacket's step 0) rather than dropping it, so only a live one can
+      // be the waiter the dropped reply belonged to.
       markNextReplyMaybeTaken(
-        acks.filter((e) => e.takesSent),
+        acks.filter((e) => e.takesSent && !e.tombstone),
         admin,
         dm,
       );
