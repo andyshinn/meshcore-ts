@@ -672,6 +672,91 @@ describe('getContactByKey lookups and contacts walks', () => {
     expect(walksWritten()).toBe(2);
   });
 
+  /** Queue a background re-sync walk behind the walk in flight. */
+  async function queueResync() {
+    const refused = contactFrame('ee'.repeat(32), 'Rita');
+    refused[0] = 0x8a; // PUSH_NEW_ADVERT the radio refused
+    deliver(transport, refused);
+    await vi.advanceTimersByTimeAsync(1_600);
+  }
+
+  it('writes every lookup held behind a walk before the next walk, even one answered as it is written', async () => {
+    const first = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    const a = session.getContactByKey(PK_A);
+    const b = session.getContactByKey(PK_B);
+    await queueResync();
+    // The radio answers A before its write even returns.
+    const send = transport.send.bind(transport);
+    transport.send = (bytes) => {
+      const p = send(bytes);
+      if (bytes[0] === 0x1e && Buffer.from(bytes).subarray(1).toString('hex') === PK_A) deliver(transport, NOT_FOUND);
+      return p;
+    };
+
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await first;
+    await expect(a).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    // B went out before the re-sync, which still waits for B's answer.
+    expect(lookupsWritten()).toBe(2);
+    expect(walksWritten()).toBe(1);
+
+    deliver(transport, contactFrame(PK_B, 'Bob'));
+    expect((await b)?.name).toBe('Bob');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(2);
+  });
+
+  it("does not let a timed-out lookup's late record overwrite the walk it releases", async () => {
+    const lookup = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(lookup).resolves.toBeNull();
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(0);
+
+    // The radio answers the walk as soon as it is written, with Alice's
+    // current record.
+    const send = transport.send.bind(transport);
+    transport.send = (bytes) => {
+      const p = send(bytes);
+      if (bytes[0] === 0x04) {
+        deliver(transport, START(1));
+        deliver(transport, contactFrame(PK_A, 'Alice-new'));
+        deliver(transport, END);
+      }
+      return p;
+    };
+    deliver(transport, contactFrame(PK_A, 'Alice-old')); // the lookup's late answer
+    expect((await walk).map((c) => c.name)).toEqual(['Alice-new']);
+    expect(session.state.getContact(`c:${PK_A}`)?.name).toBe('Alice-new');
+  });
+
+  it('writes same-key lookups in the order they were made, across a walk', async () => {
+    const a1 = session.getContactByKey(PK_A);
+    await vi.advanceTimersByTimeAsync(0);
+    const a2 = session.getContactByKey(PK_A); // held behind A1
+    const walk = session.getContacts();
+    await vi.advanceTimersByTimeAsync(0); // queued behind A1
+    const a3 = session.getContactByKey(PK_A); // held behind the walk
+
+    deliver(transport, contactFrame(PK_A, 'r1'));
+    expect((await a1)?.name).toBe('r1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(walksWritten()).toBe(1);
+    deliver(transport, START(0));
+    deliver(transport, END);
+    await walk;
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'r2'));
+    expect((await a2)?.name).toBe('r2');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, contactFrame(PK_A, 'r3'));
+    expect((await a3)?.name).toBe('r3');
+  });
+
   it('resolves a lookup held behind a walk as a miss on disconnect, without writing it', async () => {
     void session.getContacts().catch(() => undefined);
     await vi.advanceTimersByTimeAsync(0);
