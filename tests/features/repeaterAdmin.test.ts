@@ -507,6 +507,21 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     expect(seen.map((s) => s.payloadHex)).toEqual([statusBlob(4100).toString('hex')]);
   });
 
+  it("waits as long as the radio's estimate when that is longer than the reply timeout", async () => {
+    vi.useFakeTimers();
+    const { ctx, seen } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    const sent = sentTag('51515151');
+    sent.writeUInt32LE(30_000, 6); // est_timeout: a slow multi-hop route
+    directMessagesFeature.handle(0x06, sent, ctx);
+    await vi.advanceTimersByTimeAsync(25_000);
+
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', statusBlob(4200)), ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2 });
+  });
+
   it('stops waiting on the tag after the reply timeout', async () => {
     vi.useFakeTimers();
     const { ctx, seen } = setup();

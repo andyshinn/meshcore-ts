@@ -135,14 +135,13 @@ one's reply. Requests to different nodes don't wait for each other.
   shared read-only password, and leaves location out of that login's pushes.
   A client saved in the sensor's ACL as read-only is not restricted this way
   (see [login roles](../events-and-state/#repeater-and-sensor-login-roles)).
-- **A push or subscription reply lands as a login or status reply.** The
-  companion matches a pending login or `GET_STATUS` reply by the node's
-  4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by
-  tag. If the node sends a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while
-  one of those replies is pending, the companion delivers it as that reply.
-  The radio then stops waiting for the real reply, so that request fails:
-  - Usually it becomes a failed login, or a status response holding the
-    push bytes.
+- **A push or subscription reply lands as a login reply.** The companion
+  matches a pending login reply by the node's 4-byte key prefix only
+  (companion `MyMesh.cpp` `onContactResponse`), not by tag. If the node sends
+  a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while a login to it is
+  pending, the companion delivers it as the login reply. The radio then stops
+  waiting for the real reply, so the login fails:
+  - Usually it becomes a failed login.
   - When the byte after its tag is 0, it becomes a *successful* login. That
     happens when a push timestamp's low byte is 0, when a granted lifetime's
     low byte is 0 (256 s, 512 s, …), and on every UNSUBSCRIBE reply. Its
@@ -184,8 +183,14 @@ one's reply. Requests to different nodes don't wait for each other.
     rare case that the node's clock equals one of those tags, a real login
     is rejected; log in again.
 
-  Avoid logging in again or polling status on a node while it is pushing or
-  a subscribe or unsubscribe to it is in flight.
+  Avoid logging in again on a node while it is pushing or a subscribe or
+  unsubscribe to it is in flight.
+
+  Status requests aren't affected. The companion has the same key-prefix
+  match for `CMD_SEND_STATUS_REQ`, so `sendStatusReq` sends `GET_STATUS` as a
+  binary request instead (the same bytes on the air), whose reply the
+  companion matches by tag. A push that arrives first still reaches
+  `telemetryPush`.
 
 ## Expiry and renewal
 

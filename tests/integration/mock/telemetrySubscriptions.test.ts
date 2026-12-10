@@ -1,4 +1,4 @@
-import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshcore-mock-radio';
+import { handleStatusReq, PERM_ACL, REQ_TYPE, type RepeaterRequestEvent, toHex } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
 import { describe, expect, vi } from 'vitest';
 import { Errors, type Models, Protocol } from '../../../src/index.js';
@@ -582,5 +582,52 @@ describe('sensor telemetry subscription (fw-1.18)', () => {
     expect(events.of('telemetryPush')).toHaveLength(1);
     await untilSettled(session.unsubscribeTelemetry(key));
     expect(events.of('telemetrySubscriptionEnded').map(([e]) => e.reason)).toEqual(['unsubscribed']);
+  });
+});
+
+// #124: sent as CMD_SEND_STATUS_REQ, a status request is matched by the node's
+// 4-byte key prefix only, and the companion strips the first 4 bytes of
+// whatever that node sends next (companion MyMesh.cpp onContactResponse), so a
+// push that arrived first became the STATUS_RESPONSE, without its push tag.
+// The session sends it as CMD_SEND_BINARY_REQ, matched by tag, so the push
+// comes over unmatched under its push tag.
+describe('a push that arrives while a status request is pending (#124)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('is emitted as telemetryPush, and the status is reported', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
+    // The status reply leaves 15 s late, so the next push overtakes it.
+    const built: string[] = [];
+    hill.requestHandlers.set(REQ_TYPE.GET_STATUS, (req, node) => {
+      const reply = handleStatusReq(req, node);
+      if (!reply) throw new Error('no status reply');
+      built.push(toHex(reply));
+      return { reply, delay: 15_000 };
+    });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    const pushes = () => events.of('telemetryPush').map(([p]) => p);
+    await advanceUntil(() => pushes().length === 1, { what: 'the first push', timeoutMs: 70_000, stepMs: 250 });
+
+    // The next read, about 60 s after the first, pushes the new voltage.
+    hill.state.battMv = 3900;
+    await settle(50_000);
+    expect(await session.sendStatusReq(key)).toEqual({ ok: true });
+    await advanceUntil(() => pushes().length === 2, { what: 'the second push', timeoutMs: 15_000, stepMs: 100 });
+    expect(events.of('repeaterStatus')).toEqual([]);
+    await advanceUntil(() => events.of('repeaterStatus').length > 0, {
+      what: 'the status reply',
+      timeoutMs: 20_000,
+      stepMs: 100,
+    });
+
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
+    expect(pushes()[1]).toMatchObject({ contactKey: key, pushTagHex: sub.pushTagHex });
+    expect(pushes()[1].fields[0]).toMatchObject({ channel: 1, name: 'Voltage', value: 3.9 });
+    const statuses = events.of('repeaterStatus').map(([s]) => s);
+    expect(built).toHaveLength(1);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].payloadHex.startsWith(built[0])).toBe(true);
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 3.9 });
+    expect(pushes()).toHaveLength(2);
   });
 });

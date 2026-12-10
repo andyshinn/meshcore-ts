@@ -21,8 +21,8 @@ import {
   buildSendBinaryReq,
   buildSendLogin,
   buildSendSelfTelemetryReq,
-  buildSendStatusReq,
   buildSendTracePath,
+  buildStatusReqData,
   decodeStatusFields,
   type LocalStats,
   type LoginSuccess,
@@ -694,7 +694,21 @@ export async function sendAnonReq(
 
 /** Request a status snapshot from a repeater/room/contact. Returns ok on
  *  transport-level write; the actual `RepeaterStatusSnapshot` arrives later
- *  via PUSH_STATUS_RESPONSE → emit.repeaterStatus(). */
+ *  as emit.repeaterStatus().
+ *
+ *  Sent as CMD_SEND_BINARY_REQ carrying REQ_TYPE_GET_STATUS
+ *  (buildStatusReqData), not CMD_SEND_STATUS_REQ: the request on the air is
+ *  the same, but the companion then matches the reply by its tag
+ *  (`pending_req`) instead of by the node's 4-byte key prefix
+ *  (`pending_status`, companion MyMesh.cpp onContactResponse). Under the key
+ *  match, whatever the node sent next took the status reply's place with its
+ *  first 4 bytes stripped: a telemetry push from a subscribed node (#124), or
+ *  a late reply to an earlier request (every request clears the radio's
+ *  pending ones). Matched by tag, those come over as unmatched
+ *  PUSH_BINARY_RESPONSEs carrying their own tags, so a push still routes by
+ *  its push tag and an earlier request's reply still reaches its waiter. The
+ *  status reply comes as PUSH_BINARY_RESPONSE under this request's tag
+ *  (see awaitStatusByTag). */
 export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Promise<{ ok: boolean; error?: string }> {
   const contact = ctx.state.getContact(contactKey);
   if (!contact) return { ok: false, error: `unknown contact ${contactKey}` };
@@ -702,20 +716,20 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     return { ok: false, error: `contact ${contactKey} has no full 32B public key` };
   }
   // The radio answers with RESP_SENT (or RESP_ERR), which must not be credited
-  // to another send; the snapshot itself arrives later as PUSH_STATUS_RESPONSE.
+  // to another send; the snapshot itself arrives later, under RESP_SENT's tag.
   const slot = parkAdminSent(ctx, 'status request', {
     // Nothing waits on a status reply here (it surfaces as an event), but the
     // request still takes the radio's one mesh-request slot.
     onSent: (sent) => {
       claimMeshRequestSlot(ctx, () => {});
-      awaitStatusByTag(ctx, contactKey, contact.kind, sent.expectedAckHex);
+      awaitStatusByTag(ctx, contactKey, contact.kind, sent.expectedAckHex, sent.estTimeoutMs);
     },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
     },
   });
   try {
-    await ctx.writeFrame(buildSendStatusReq(contact.publicKeyHex));
+    await ctx.writeFrame(buildSendBinaryReq(contact.publicKeyHex, buildStatusReqData()));
     return { ok: true };
   } catch (err) {
     unparkAdminSent(ctx, slot);
@@ -723,15 +737,20 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
   }
 }
 
-/** The firmware matches a status reply to the pending status request by the
- *  repeater's key alone, and hands any reply it doesn't match over as an
- *  unmatched PUSH_BINARY_RESPONSE carrying the tag from the request's RESP_SENT
- *  (companion MyMesh.cpp onContactResponse). A status request's own reply goes
- *  that way when an older request's late reply took the key match first, or
- *  when a newer mesh request cleared the radio's pending status. Wait on the
- *  tag too, so that reply is still reported. Only the newest status request to
- *  a contact waits: an older one's reply would report a stale snapshot. */
-function awaitStatusByTag(ctx: FeatureContext, contactKey: string, kind: ContactKind, tagHex: string): void {
+/** Wait for a status request's reply under the tag from its RESP_SENT. The
+ *  companion hands it over as PUSH_BINARY_RESPONSE with that tag: matched
+ *  while the request is the radio's pending one, unmatched once a newer mesh
+ *  request has replaced it (companion MyMesh.cpp onContactResponse). Only the
+ *  newest status request to a contact waits: an older one's reply would
+ *  report a stale snapshot. It waits ADMIN_REPLY_TIMEOUT_MS, or the radio's
+ *  own estimate from RESP_SENT when that is longer (a slow multi-hop route). */
+function awaitStatusByTag(
+  ctx: FeatureContext,
+  contactKey: string,
+  kind: ContactKind,
+  tagHex: string,
+  estTimeoutMs = 0,
+): void {
   const tags = ctx.rt.adminCorr.statusTags;
   const previous = tags.get(contactKey);
   if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
@@ -740,7 +759,7 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, kind: Contact
     if (tags.get(contactKey) === tagHex) tags.delete(contactKey);
   };
   ctx.admin
-    .awaitTag<Buffer>(tagHex, ADMIN_REPLY_TIMEOUT_MS)
+    .awaitTag<Buffer>(tagHex, Math.max(ADMIN_REPLY_TIMEOUT_MS, estTimeoutMs))
     .then((payload) => {
       release();
       ctx.log.debug(`status response for ${contactKey} matched by tag ${tagHex}`);

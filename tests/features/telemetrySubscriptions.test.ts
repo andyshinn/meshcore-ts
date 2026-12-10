@@ -11,6 +11,7 @@ import {
   repeaterTracePath,
   resetAdmin,
   sendBinaryReq,
+  sendStatusReq,
 } from '../../src/features/repeaterAdmin';
 import {
   guardTelemetryPushLeases,
@@ -2214,5 +2215,77 @@ describe('push leases after a local expiry', () => {
       guardTelemetryPushLeases(ctx, [{ contactKey: KEY, pushTagHex: '84cb1c6a', leaseEndsAt: Date.now() + 60_000 }]),
     ).toThrow(RangeError);
     expect(listTelemetryPushLeases(ctx)).toEqual([]);
+  });
+});
+
+// #124: a status request goes out as CMD_SEND_BINARY_REQ, so the companion
+// matches its reply by tag, and a push or another request's reply from the
+// same node keeps its own tag instead of being key-matched as the status.
+describe('telemetry replies while a status request is pending', () => {
+  function statusResponse(body: Buffer): Buffer {
+    return Buffer.concat([Buffer.from([PUSH.STATUS_RESPONSE, 0]), Buffer.from(PK.slice(0, 12), 'hex'), body]);
+  }
+
+  /** A fw-1.19 RepeaterStats blob, padded to its 16-byte block as decrypted. */
+  function statusBlob(battMv: number): Buffer {
+    const b = Buffer.alloc(60);
+    b.writeUInt16LE(battMv, 0);
+    b.writeInt16LE(-110, 4);
+    return b;
+  }
+
+  function setupWithStatus() {
+    const h = setup();
+    const statuses: Array<{ contactKey: string; payloadHex: string; fields: Array<{ name: string; value: unknown }> }> = [];
+    h.events.on('repeaterStatus', (s) => statuses.push(s));
+    return { ...h, statuses };
+  }
+
+  it('a push routes by its tag and the status reply by its own', async () => {
+    const { ctx, writes, pushes, statuses } = setupWithStatus();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    const sub = await p;
+    await sendStatusReq(ctx, KEY);
+    const statusWrite = writes.at(-1);
+    expect(statusWrite?.[0]).toBe(CMD.SEND_BINARY_REQ);
+    expect(statusWrite?.subarray(33, 38).toString('hex')).toBe('0100000000');
+    const statusTag = sentOnly(ctx);
+
+    reply(ctx, sub.pushTagHex, pushBody(1_780_000_000, '01740192'));
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toMatchObject({ contactKey: KEY, pushTagHex: sub.pushTagHex, timestamp: 1_780_000_000 });
+    expect(statuses).toEqual([]);
+
+    reply(ctx, statusTag, statusBlob(4100));
+    await flush();
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toMatchObject({ contactKey: KEY, payloadHex: statusBlob(4100).toString('hex') });
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.1 });
+    expect(pushes).toHaveLength(1);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('a SUBSCRIBE reply that lands after a status request still answers the subscribe', async () => {
+    const { ctx, statuses } = setupWithStatus();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    await flush();
+    const subTag = sentOnly(ctx);
+    await sendStatusReq(ctx, KEY);
+    const statusTag = sentOnly(ctx);
+    reply(ctx, subTag, grant(600));
+    await expect(p).resolves.toMatchObject({ contactKey: KEY, grantedSecs: 600 });
+    expect(statuses).toEqual([]);
+    reply(ctx, statusTag, statusBlob(4100));
+    await flush();
+    expect(statuses).toHaveLength(1);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('still reports a PUSH_STATUS_RESPONSE it did not ask for (another app on the radio)', () => {
+    const { ctx, statuses } = setupWithStatus();
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(statusBlob(4200)), ctx);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2 });
   });
 });

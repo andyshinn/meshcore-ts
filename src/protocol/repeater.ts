@@ -357,7 +357,10 @@ export function parseLocalStats(frame: Buffer): LocalStats | null {
 // CMD_SEND_STATUS_REQ (firmware: companion_radio/MyMesh.cpp):
 //   [0x1b][32B recipient pub_key]
 // Radio replies with RESP_SENT (tag + est_timeout). The actual status payload
-// arrives later as PUSH_STATUS_RESPONSE.
+// arrives later as PUSH_STATUS_RESPONSE, matched by the node's key prefix
+// only, so whatever that node sends next (a telemetry push, a late reply to an
+// earlier request) is handed over as the status. The session sends status
+// requests with CMD_SEND_BINARY_REQ and buildStatusReqData instead.
 export function buildSendStatusReq(destPublicKeyHex: string): Buffer {
   const pubkey = parsePublicKey(destPublicKeyHex, 'status req');
   const out = Buffer.alloc(1 + 32);
@@ -418,6 +421,20 @@ export function buildTelemetryReqData(
   const out = Buffer.alloc(9);
   out[0] = REQ_TYPE.GET_TELEMETRY_DATA;
   out[1] = ~bits & 0xff;
+  random.copy(out, 5, 0, 4);
+  return out;
+}
+
+// REQ_TYPE_GET_STATUS request body for CMD_SEND_BINARY_REQ:
+//   [0x01][0][0][0][0][4B random]
+// The same bytes the companion puts after the tag for CMD_SEND_STATUS_REQ
+// (BaseChatMesh::sendRequest(recipient, req_type, ...): req_type, 4 reserved
+// zero bytes, 4 random bytes), so the request on the air is the same. Sent
+// this way, the companion matches the reply by its tag (`pending_req`) rather
+// than by the node's key prefix, and hands it over as PUSH_BINARY_RESPONSE.
+export function buildStatusReqData(random: Buffer = randomBytes4()): Buffer {
+  const out = Buffer.alloc(9);
+  out[0] = REQ_TYPE.GET_STATUS;
   random.copy(out, 5, 0, 4);
   return out;
 }
