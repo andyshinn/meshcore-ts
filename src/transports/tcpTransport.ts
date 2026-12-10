@@ -58,10 +58,12 @@ export class TcpTransport implements Transport {
   private dataCb?: (chunk: Uint8Array) => void;
   private stateCb?: (s: TransportState) => void;
   private state: TransportState = 'idle';
-  /** Writes to the current socket whose callbacks have not run. Writes to a
-   *  socket count as settled once it is released: a destroyed socket drops
-   *  what it had not handed to the OS. */
-  private readonly writes = new WriteTracker(false);
+  /** Writes to the current socket whose callbacks have not run, one tracker
+   *  per socket, so whether a socket calls write callbacks is judged on its
+   *  own and an old socket's late callback can't touch a newer socket's
+   *  writes. A socket's writes count as settled once it is released: a
+   *  destroyed socket drops what it had not handed to the OS. */
+  private writes?: WriteTracker;
   /** The in-flight dial, so a second connect() while dialing can join it. */
   private pendingConnect?: Promise<void>;
 
@@ -97,7 +99,7 @@ export class TcpTransport implements Transport {
     const socket = this.createSocket(this.host, this.port);
     this.socket = socket;
     // net.Socket always calls write callbacks; trust any Writable the same way.
-    if (isNodeWritable(socket)) this.writes.trustCallbacks();
+    this.writes = new WriteTracker(isNodeWritable(socket));
 
     socket.on('data', (chunk) => {
       if (this.socket !== socket) return;
@@ -176,7 +178,7 @@ export class TcpTransport implements Transport {
    *  the host: net.Socket buffers writes (and, while dialing, holds them until
    *  the connection opens). */
   async send(bytes: Uint8Array): Promise<void> {
-    if (!this.socket) throw new Error('TcpTransport.send: not connected');
+    if (!this.socket || !this.writes) throw new Error('TcpTransport.send: not connected');
     const write = this.writes.issue();
     try {
       this.socket.write(encodeSerialFrame(bytes), write.callback);
@@ -191,9 +193,9 @@ export class TcpTransport implements Transport {
    *  because its socket closed or the dial failed. Not the radio receiving it:
    *  the OS may still buffer the bytes. A socket that is not a Node.js
    *  Writable stream (a custom `createSocket`) is waited on for at most
-   *  10 seconds until it first calls a write callback. */
+   *  10 seconds until that socket first calls a write callback. */
   whenWritten(): Promise<void> {
-    return this.writes.whenWritten();
+    return this.writes?.whenWritten() ?? Promise.resolve();
   }
 
   onData(cb: (chunk: Uint8Array) => void): void {
@@ -213,7 +215,8 @@ export class TcpTransport implements Transport {
     if (this.socket !== socket) return false;
     this.socket = undefined;
     // Its unsent writes are dropped with it and can no longer reach the radio.
-    this.writes.settleAll();
+    this.writes?.settleAll();
+    this.writes = undefined;
     // The byte stream ended, so any buffered partial frame is now garbage.
     // Without this the stale tail splices itself into the first bytes of the
     // next connection: push() only resyncs on an INVALID header, and a partial

@@ -30,11 +30,6 @@ export class WriteTracker {
     this.reportsWrites = reportsWrites;
   }
 
-  /** Mark the writer as known to call write callbacks. */
-  trustCallbacks(): void {
-    this.reportsWrites = true;
-  }
-
   /** Start tracking a write. Pass `callback` to `write()`; call `settle` if
    *  `write()` throws (nothing was queued). */
   issue(): { callback: () => void; settle: () => void } {

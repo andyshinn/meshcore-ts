@@ -512,6 +512,41 @@ describe('TcpTransport.whenWritten', () => {
     expect(await isSettled(written)).toBe(true);
   });
 
+  it('judges each socket on its own: a reconnect to a socket that never calls back gets the grace', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const first = new FakeSocket(); // custom, not a Writable: starts untrusted
+    const reporting = Object.assign(first, {
+      callbacks: [] as ((err?: Error | null) => void)[],
+      write(bytes: Uint8Array, cb?: (err?: Error | null) => void): boolean {
+        if (cb) reporting.callbacks.push(cb);
+        first.writes.push(bytes);
+        return true;
+      },
+    });
+    const silent = new FakeSocket();
+    const sockets: FakeSocket[] = [reporting, silent];
+    let i = 0;
+    const t = new TcpTransport({ host: '127.0.0.1', port: 5000, createSocket: () => sockets[i++] });
+    let dial = t.connect();
+    reporting.emit('connect');
+    await dial;
+    await t.send(Uint8Array.from([1]));
+    await t.send(Uint8Array.from([2]));
+    reporting.callbacks.shift()?.(null); // the first socket proves it calls back
+    reporting.destroy();
+
+    dial = t.connect();
+    silent.emit('connect');
+    await dial;
+    await t.send(Uint8Array.from([3]));
+    const written = t.whenWritten();
+    reporting.callbacks.shift()?.(new Error('ERR_STREAM_DESTROYED')); // late, from the old socket
+    vi.advanceTimersByTime(WRITE_CALLBACK_GRACE_MS - 1);
+    expect(await isSettled(written)).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(await isSettled(written)).toBe(true);
+  });
+
   it('gives up after the grace on a socket that never calls back', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const socket = new FakeSocket(); // not a Writable stream; ignores the callback
@@ -595,23 +630,28 @@ describe('TcpTransport (real localhost socket)', () => {
     });
 
     const t = new TcpTransport({ host: '127.0.0.1', port });
-    await t.connect();
-    await t.send(Uint8Array.from([1]));
-    await t.whenWritten(); // the real socket calls back
+    try {
+      await t.connect();
+      await t.send(Uint8Array.from([1]));
+      await t.whenWritten(); // the real socket calls back
 
-    // Fill the socket until a write stays queued in node.
-    const big = new Uint8Array(60_000);
-    let written: Promise<void> | undefined;
-    for (let i = 0; i < 2_000 && !written; i++) {
-      await t.send(big);
-      await new Promise((r) => setImmediate(r));
-      const w = t.whenWritten();
-      if (!(await isSettled(w))) written = w;
+      // Fill the socket until a write stays queued in node.
+      const big = new Uint8Array(60_000);
+      let written: Promise<void> | undefined;
+      for (let i = 0; i < 2_000 && !written; i++) {
+        await t.send(big);
+        await new Promise((r) => setImmediate(r));
+        const w = t.whenWritten();
+        if (!(await isSettled(w))) written = w;
+      }
+      expect(written).toBeDefined();
+
+      await t.close();
+      expect(await isSettled(written as Promise<void>)).toBe(true);
+    } finally {
+      // Let the server close even when an assertion above failed.
+      await t.close();
+      for (const p of peers) p.destroy();
     }
-    expect(written).toBeDefined();
-
-    await t.close();
-    expect(await isSettled(written as Promise<void>)).toBe(true);
-    for (const p of peers) p.destroy();
   });
 });
