@@ -112,6 +112,20 @@ carry behaviour changes.
   at most 10 seconds until it first calls one. No command's timing changes.
   ([#120](https://github.com/andyshinn/meshcore-ts/issues/120))
 
+- **Room server status replies decode their post counters.** A room server's
+  status struct (`ServerStats`, `simple_room_server/MyMesh.cpp:26-40`) matches
+  the repeater's for its first 48 bytes, then ends with two `u16` counters,
+  `n_posted` and `n_post_push`, where a repeater sends `RX airtime` and
+  `RX errors` (`u32` each). Every reply was decoded with the repeater layout,
+  so a room showed a bogus `RX airtime` such as 131075 s. The
+  `repeaterStatus` event now decodes a room's tail as **`Posted`** and
+  **`Post pushes`**. `Protocol.decodeStatusFields(b, kind?)` and
+  `Protocol.parseStatusResponse(frame, kind?)` take an optional
+  `Protocol.StatusNodeKind` (a contact's `kind`); `'room'` selects the room
+  layout and anything else, or none, keeps the repeater one. Sensors have no
+  binary status reply, so there is no sensor layout.
+  ([#125](https://github.com/andyshinn/meshcore-ts/issues/125))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

@@ -419,8 +419,9 @@ export const DEFAULT_DEVICE_CAPABILITIES: DeviceCapabilities = {
 
 /** Decoded admin-response payload surfaced from a repeater. `payloadHex` is
  *  always populated so raw bytes can be shown when decoding can't make sense of
- *  them; `fields` is the best-effort decode (status: well-known firmware
- *  layout; telemetry: CayenneLPP). */
+ *  them; `fields` is the best-effort decode (status: the firmware stats struct
+ *  for the sender's contact kind, repeater or room server; telemetry:
+ *  CayenneLPP). */
 export interface RepeaterStatusSnapshot {
   contactKey: string;
   receivedAt: number;

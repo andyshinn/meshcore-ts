@@ -151,6 +151,33 @@ describe('repeater administration', () => {
     }
   });
 
+  it("decodes a room server's PUSH_STATUS_RESPONSE with the room layout", async () => {
+    const { session, transport } = makeSession();
+    session.state.upsertContact({ ...repeater(), name: 'Room-1', kind: 'room' });
+
+    const events: Array<{ fields: Array<{ name: string; value: number | string }> }> = [];
+    const on = (s: (typeof events)[number]) => events.push(s);
+    session.events.on('repeaterStatus', on);
+    try {
+      await session.sendStatusReq(`c:${PK}`);
+      // ServerStats (room-server-v1.19.0): repeater prefix to byte 48, then
+      // u16 n_posted, u16 n_post_push. 3 | 2 << 16 read as a repeater's u32
+      // RX airtime would be 131075 s.
+      const stats = Buffer.alloc(52);
+      stats.writeUInt16LE(4020, 0);
+      stats.writeUInt16LE(3, 48);
+      stats.writeUInt16LE(2, 50);
+      deliver(transport, Buffer.concat([Buffer.from([0x87, 0x00]), Buffer.from(PREFIX, 'hex'), stats]));
+      const fields = new Map(events.at(-1)?.fields.map((f) => [f.name, f.value]));
+      expect(fields.get('Battery')).toBe(4.02);
+      expect(fields.get('Posted')).toBe(3);
+      expect(fields.get('Post pushes')).toBe(2);
+      expect(fields.has('RX airtime')).toBe(false);
+    } finally {
+      session.events.off('repeaterStatus', on);
+    }
+  });
+
   it('emits repeaterTelemetry via the binary-req path (sendTelemetryReq → RESP_SENT → BINARY_RESPONSE)', async () => {
     const { session, transport } = makeSession();
     session.state.upsertContact(repeater());
