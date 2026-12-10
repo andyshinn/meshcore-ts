@@ -479,6 +479,10 @@ It is off unless you subscribe, so a client that never calls it sees no extra
 frames. Each tick sends `CMD_GET_CUSTOM_VARS`; `customVars` is emitted on every
 reply, but `gpsConfig` only when the value actually changed. All subscribers
 share one timer using the shortest requested interval (default 60 s, minimum
-10 s). Ticks are skipped while the handshake or another device sync is running,
+10 s). The timer keeps its phase as subscribers come and go: a new
+subscription's first poll is due one interval after the last poll on this
+connection (at once if that has already passed), not one interval after it
+subscribed, so a subscriber that comes and goes often can't hold the poll off.
+Ticks are skipped while the handshake or another device sync is running,
 the timer stops on disconnect and resumes on reconnect while subscribers
 remain. `stop()` may be called more than once.

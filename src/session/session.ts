@@ -294,7 +294,14 @@ export class MeshCoreSession {
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   /** Intervals requested by active watchRadioSettings() subscribers. */
   private readonly settingsWatchers = new Set<{ intervalMs: number }>();
-  private settingsTimer: ReturnType<typeof setInterval> | null = null;
+  private settingsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Period the armed settings timer runs at. */
+  private settingsPollMs = 0;
+  /** When the settings poll last ticked (or was first armed) on this
+   *  connection; the next tick is due one period after it. Kept while
+   *  subscribers come and go so churn can't postpone the tick; cleared on
+   *  disconnect. */
+  private settingsPollAnchor: number | null = null;
   /** A settings poll tick is waiting in (or running from) the GPS queue. */
   private settingsPollQueued = false;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
@@ -1085,6 +1092,7 @@ export class MeshCoreSession {
     this.gpsProbe = null;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
+    this.settingsPollAnchor = null;
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
     resetDrain(this.ctx);
     // Likewise for the four RX-side correlation buffers. Anything we sent
@@ -1312,17 +1320,36 @@ export class MeshCoreSession {
   }
 
   /** (Re)arm the shared settings poll from the current subscribers: no timer
-   *  without subscribers or a connection, otherwise the shortest interval. */
+   *  without subscribers or a connection, otherwise the shortest interval.
+   *  The timer keeps its phase: adding or removing a subscriber leaves it
+   *  alone unless the shortest interval changes, and then (or when a first
+   *  subscriber arrives) the next tick is due one new period after the last
+   *  tick on this connection, at once if that has passed. */
   private syncSettingsPoll(): void {
-    this.stopSettingsPoll();
-    if (!this.connected || this.settingsWatchers.size === 0) return;
+    if (!this.connected || this.settingsWatchers.size === 0) {
+      this.stopSettingsPoll();
+      return;
+    }
     const ms = Math.min(...Array.from(this.settingsWatchers, (w) => w.intervalMs));
-    this.settingsTimer = setInterval(() => void this.pollRadioSettings(), ms);
+    if (this.settingsTimer && ms === this.settingsPollMs) return;
+    this.stopSettingsPoll();
+    this.settingsPollMs = ms;
+    // Monotonic clock: a wall-clock correction must not move the next tick.
+    this.settingsPollAnchor ??= performance.now();
+    this.armSettingsTick(Math.max(0, this.settingsPollAnchor + ms - performance.now()));
+  }
+
+  private armSettingsTick(delayMs: number): void {
+    this.settingsTimer = setTimeout(() => {
+      this.settingsPollAnchor = performance.now();
+      this.armSettingsTick(this.settingsPollMs);
+      void this.pollRadioSettings();
+    }, delayMs);
   }
 
   private stopSettingsPoll(): void {
     if (this.settingsTimer) {
-      clearInterval(this.settingsTimer);
+      clearTimeout(this.settingsTimer);
       this.settingsTimer = null;
     }
   }
@@ -1381,8 +1408,10 @@ export class MeshCoreSession {
    *  extra traffic. Each tick sends CMD_GET_CUSTOM_VARS; `customVars` is
    *  emitted on every reply, `gpsConfig` only when the value changed. Ticks are
    *  skipped while the handshake or another device-sync is in flight. One timer
-   *  is shared by all subscribers (shortest interval wins); it stops on
-   *  disconnect and resumes on reconnect while subscribers remain.
+   *  is shared by all subscribers (shortest interval wins) and keeps its
+   *  phase as subscribers come and go: a new subscriber's first tick is due
+   *  one interval after the last tick, not one interval after it subscribed.
+   *  It stops on disconnect and resumes on reconnect while subscribers remain.
    *
    *  @param opts.intervalMs Poll period, default 60 s, floor 10 s.
    *  @returns A stop function; calling it more than once is a no-op. */
