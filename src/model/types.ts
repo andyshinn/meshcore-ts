@@ -504,6 +504,26 @@ export interface CliUnmatchedEvent {
   stale?: boolean;
 }
 
+/** An inbound CLI command (txt_type CLI_COMMAND) from a contact the radio
+ *  did not let run it: companion firmware ≥ v1.18 runs a CLI_COMMAND only from
+ *  a contact with the remote-CLI permission flag, and queues any other to the
+ *  app instead. The command was not run and no reply went back. These are
+ *  never inserted into the message store; render them as "X tried to run a
+ *  command on your radio", not as a chat line. */
+export interface CliCommandReceivedEvent {
+  /** Set when the sender prefix matches a known contact; absent otherwise. No
+   *  placeholder contact is synthesised for CLI traffic. */
+  contactKey?: string;
+  /** 6-byte sender public-key prefix, lowercase hex. */
+  senderPrefixHex: string;
+  /** The command text, as sent. */
+  command: string;
+  /** Sender timestamp (the sender's clock), ms since the epoch. */
+  ts: number;
+  /** Wall-clock ms at which the command was decoded. */
+  receivedAt: number;
+}
+
 /** A live telemetry subscription on a repeater or sensor, as the session
  *  tracks it (see `MeshCoreSession.subscribeTelemetry`). */
 export interface TelemetrySubscription {

@@ -7,6 +7,23 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Inbound CLI commands surface on `cliCommandReceived`.** Companion firmware
+  v1.18+ queues a CLI command (`TXT_TYPE_CLI_COMMAND`, 3) from a contact
+  without the remote-CLI permission to the app instead of running it. The
+  session used to store it as an ordinary DM whose text was the command. It
+  now emits `cliCommandReceived` (`{ contactKey, senderPrefixHex, command, ts,
+  receivedAt }`) and keeps it out of the message store, the way a stray CLI
+  reply goes to `cliUnmatched`, so an app can show "X tried to run a command
+  on your radio" instead of a chat line. New `Protocol.TXT_TYPE.CLI_COMMAND`,
+  `Models.CliCommandReceivedEvent` and `Ports.EventName.CLI_COMMAND_RECEIVED`.
+  Firmware v1.17 drops these commands, so the event never fires there. See
+  [CLI sends are not DMs](../guides/events-and-state/#cli-sends-are-not-dms).
+  ([#131](https://github.com/andyshinn/meshcore-ts/issues/131))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

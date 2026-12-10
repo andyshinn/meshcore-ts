@@ -707,6 +707,28 @@ function handleContactMsg(code: number, frame: Buffer, ctx: FeatureContext): voi
     return;
   }
 
+  // A CLI command from a contact without the remote-CLI permission: companion
+  // firmware ≥ v1.18 queues it to the app instead of running it
+  // (MyMesh::onCLICommandRecv). It is an attempt to run a command on this
+  // radio, not a chat line, so it surfaces on its own event and stays out of
+  // the message store, like a CLI reply.
+  if (parsed.txtType === TXT_TYPE.CLI_COMMAND) {
+    const senderPrefixHex = parsed.senderPubKeyPrefixHex.toLowerCase();
+    const known = ctx.state.getContacts().find((c) => c.publicKeyHex.toLowerCase().startsWith(senderPrefixHex));
+    ctx.events.emit('cliCommandReceived', {
+      contactKey: known?.key,
+      senderPrefixHex,
+      command: parsed.body,
+      ts: parsed.timestampUnix * 1000,
+      receivedAt: Date.now(),
+    });
+    ctx.log.debug(`cli command from=${senderPrefixHex} body=${JSON.stringify(parsed.body.slice(0, 60))}`);
+    // Drop its teed flood receptions, as for a CLI reply above.
+    takeDmObservations(parsed, senderPrefixHex, ctx);
+    if (drain.isDraining(ctx)) drain.pumpAfterRecv(ctx);
+    return;
+  }
+
   const prefix = parsed.senderPubKeyPrefixHex;
   let contact = ctx.state.getContacts().find((c) => c.publicKeyHex.toLowerCase().startsWith(prefix.toLowerCase()));
 

@@ -4,6 +4,7 @@ import type { ContactRecord, ContactSource } from '../model/contactTypes';
 import type {
   AutoAddConfig,
   Channel,
+  CliCommandReceivedEvent,
   CliSendStateEvent,
   CliUnmatchedEvent,
   Contact,
@@ -113,6 +114,10 @@ export interface MeshCoreEventMap {
   /** A CLI reply that matched no pending awaiter — a late answer to a
    *  timed-out or cancelled command, or unsolicited repeater output. */
   cliUnmatched: (e: CliUnmatchedEvent) => void;
+  /** A CLI command (txt_type CLI_COMMAND) from a contact without the
+   *  remote-CLI permission, which the radio queued instead of running
+   *  (companion firmware ≥ v1.18). Never enters the message store. */
+  cliCommandReceived: (e: CliCommandReceivedEvent) => void;
   owner: (owner: Owner | null) => void;
   radioSettings: (settings: RadioSettings) => void;
   repeaterStatus: (snap: RepeaterStatusSnapshot) => void;
@@ -163,6 +168,7 @@ export const EventName = {
   MESSAGE_PATH_HEARD: 'messagePathHeard',
   CLI_SEND_STATE: 'cliSendState',
   CLI_UNMATCHED: 'cliUnmatched',
+  CLI_COMMAND_RECEIVED: 'cliCommandReceived',
   OWNER: 'owner',
   RADIO_SETTINGS: 'radioSettings',
   REPEATER_STATUS: 'repeaterStatus',
