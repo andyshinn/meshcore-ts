@@ -282,8 +282,7 @@ parse. The error carries `command`, the firmware's `reply`, and
 1.19 keys on a 1.18 radio, or `buzzer` on a board without one. `unsupported:
 true` means the firmware has the key but the board lacks the hardware behind
 it (`Error: unsupported`): `adc.multiplier` on a board without an adjustable
-ADC. A build without GPS answers the GPS helpers with `Error, gps provider
-not found` instead, which sets neither flag.
+ADC.
 
 ```ts
 import { Errors } from '@andyshinn/meshcore-ts';
@@ -323,7 +322,8 @@ try {
 
 A build without GPS answers most `gps` commands with
 `Error, gps provider not found`, and `gps on` / `gps off` with
-`Error, gps toggle not found`. `gps period` still answers with the saved
+`Error, gps toggle not found`; neither sets `unknownCommand` or
+`unsupported`. `gps period` still answers with the saved
 period, so `getCompanionGpsPeriod()` resolves even without GPS. The firmware prints ages and durations
 rounded down to one unit (`45s`, `12m`, `3h`), so a `lastFixAgeSec` of 720
 means 12 to 13 minutes.
