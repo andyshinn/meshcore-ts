@@ -926,6 +926,9 @@ export class MeshCoreSession {
     // whichever send it is credited to (see ReplyOrderRuntime.orphanedReplies).
     if (code === RESP.SENT && this.rt.replyOrder.orphanedReplies > 0) noteSentDisturbance(this);
     let tookAck = false;
+    // A path discovery's tombstone cleared by this RESP_SENT, which still goes
+    // on to the RESP_SENT queues below.
+    let passedOn = false;
     // RESP_DISABLED also answers a key export, which has its own queue: an
     // export written before the import owns it.
     const exportSeq = code === RESP.DISABLED ? deviceAdmin.exportHeadSeq(this.ctx) : undefined;
@@ -936,9 +939,21 @@ export class MeshCoreSession {
       // RESP_SENT queues are out of step (see ReplyOrderRuntime).
       if (code === RESP.SENT && entry.tombstone) noteSentDisturbance(this);
       tookAck = true;
+      passedOn = code === RESP.SENT && entry.tombstone === true && !entry.consumeAnswer;
       this.takeAck(answered, { ok: entry.answerOk ?? true, answeredBy: code }, answers);
       if (code !== RESP.CUSTOM_VARS) this.noteLaterAnswer(entry.seq);
       if (entry.consumeAnswer) return;
+      // Passed on, the one reply fills two slots: the tombstone's, and the
+      // send (or tombstone) it is credited to below. That send's own reply is
+      // then one more than the queues wait for: an orphaned reply.
+      if (
+        passedOn &&
+        ((this.pendingTyped.get(RESP.SENT)?.length ?? 0) > 0 ||
+          repeaterAdmin.adminSentHeadSeq(this.ctx) !== undefined ||
+          directMessages.dmSendHeadSeq(this.ctx) !== undefined)
+      ) {
+        noteReplyOrphaned(this);
+      }
     }
 
     // (1) Solicited typed replies (ctx.request with `expect`) get first crack:
@@ -956,8 +971,9 @@ export class MeshCoreSession {
         if (typedQueue.length === 0) this.pendingTyped.delete(code);
         clearTimeout(entry.timer);
         // A RESP_CUSTOM_VARS may be the GPS probe's own late reply, so it
-        // shows nothing about the probe.
-        if (code !== RESP.CUSTOM_VARS) this.noteLaterAnswer(entry.seq);
+        // shows nothing about the probe. Nor does a RESP_SENT a tombstone
+        // passed on: it may be an older command's.
+        if (code !== RESP.CUSTOM_VARS && !passedOn) this.noteLaterAnswer(entry.seq);
         entry.resolve(frame);
         return;
       }
@@ -1225,10 +1241,14 @@ export class MeshCoreSession {
    *  it was written after the handshake's GPS probe, the probe's reply is no
    *  longer coming: free the probe's slots now, in this frame's turn, so a
    *  RESP_ERR later in the same transport read reaches the command it
-   *  answers, and end a given-up probe's hold on custom-vars reads. */
+   *  answers, and end a given-up probe's hold on custom-vars reads. While an
+   *  orphaned reply may still come, the answer may be that one instead, so
+   *  the probe's reply may still come too: it is counted as orphaned (a
+   *  given-up probe already was). */
   private noteLaterAnswer(seq: number): void {
     const probe = this.gpsProbe;
     if (!probe || seq <= probe.seq) return;
+    if (!probe.gaveUp && this.rt.replyOrder.orphanedReplies > 0) noteReplyOrphaned(this);
     probe.abort(new Error('GET_CUSTOM_VARS reply lost'));
     if (probe.gaveUp) this.gpsProbe = null;
   }

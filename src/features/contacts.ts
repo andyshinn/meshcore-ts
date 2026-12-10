@@ -1118,8 +1118,10 @@ function retireContactByKey(ctx: FeatureContext, entry: PendingContactByKey): vo
  *  link goes or an unclaimed RESP_OK / ERR / SENT comes. */
 function orphanContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
   if (!ctx.rt.contactsIter.pendingContactByKey.includes(entry)) return;
-  removePendingContactByKey(ctx, entry);
+  // Count it first: removing it writes the same-key lookups held behind it,
+  // and a write that drops the link tears down (and zeroes the count) at once.
   noteReplyOrphaned(ctx);
+  removePendingContactByKey(ctx, entry);
 }
 
 /** Resolve a pending getContactByKey whose pubkey matches this RESP_CONTACT

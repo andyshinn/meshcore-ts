@@ -166,6 +166,69 @@ describe('the handshake GPS probe', () => {
     await expect(vars).resolves.toEqual({ gps: '1' });
   });
 
+  it("a path discovery's late RESP_SENT passed on to a later discovery does not free the probe's slot (#156)", async () => {
+    vi.useFakeTimers();
+    const harness = makeSession({ syncTimeOnConnect: false });
+    const { session, transport } = harness;
+    const PK = 'ab'.repeat(32);
+    session.state.upsertContact({ key: `c:${PK}`, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+    transport.setState('connected');
+    // Written before the probe: its tombstone passes its late RESP_SENT on.
+    const early = session.sendPathDiscoveryReq(`c:${PK}`);
+    early.catch(() => {});
+    let answeredAutoAdd = false;
+    for (let i = 0; i < 100 && !transport.sent.some((f) => f[0] === CMD_GET_CUSTOM_VARS); i++) {
+      if (!answeredAutoAdd && transport.sent.some((f) => f[0] === CMD_GET_AUTO_ADD_CONFIG)) {
+        answeredAutoAdd = true;
+        deliver(transport, Buffer.from([RESP_AUTOADD_CONFIG, 0x00]));
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(early).rejects.toMatchObject({ name: 'ProtocolTimeoutError' });
+
+    // Written after the probe. The early discovery's late RESP_SENT clears its
+    // tombstone and goes on to this one, but the radio answered the early
+    // one: it says nothing about the probe, whose reply may still come.
+    const later = session.sendPathDiscoveryReq(`c:${PK}`);
+    later.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, Buffer.from([0x06, 0, 1, 2, 3, 4, 0, 0, 0, 0]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // So the probe still holds its slots, and a read waits for its answer.
+    const vars = session.requestCustomVars();
+    vars.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(1);
+    deliver(transport, gpsOff()); // the probe's reply
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.filter((f) => f[0] === CMD_GET_CUSTOM_VARS)).toHaveLength(2);
+    deliver(transport, gpsOn());
+    await expect(vars).resolves.toEqual({ gps: '1' });
+  });
+
+  it("counts the probe's reply as orphaned when a later answer frees its slot while another reply is orphaned (#156)", async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession({ syncTimeOnConnect: false });
+    const order = () => (session as unknown as { rt: { replyOrder: { orphanedReplies: number } } }).rt.replyOrder;
+    transport.setState('connected');
+    // The auto-add read goes unanswered: its tombstone expires before the
+    // probe, written after it, is given up on.
+    await untilSent(transport, CMD_GET_CUSTOM_VARS);
+    for (let i = 0; i < 400 && order().orphanedReplies === 0; i++) await vi.advanceTimersByTimeAsync(25);
+    expect(order().orphanedReplies).toBe(1);
+    expect((session as unknown as { gpsProbe: { gaveUp: boolean } | null }).gpsProbe?.gaveUp).toBe(false);
+
+    const set = session.setCustomVar('gps', '1');
+    await vi.advanceTimersByTimeAsync(0);
+    // It may be the auto-add read's orphaned reply, not the setter's: the
+    // probe's reply may still come, so freeing its slot orphans it too.
+    deliver(transport, Buffer.from([RESP_OK]));
+    await expect(set).resolves.toBe(true);
+    expect(order().orphanedReplies).toBe(2);
+  });
+
   it('a requestCustomVars() queued behind a probe that is given up on rejects without writing', async () => {
     const { session, transport } = await untilProbeSent();
     const vars = session.requestCustomVars();

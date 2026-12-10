@@ -181,6 +181,34 @@ describe('orphaned replies (#156)', () => {
     expect(order().orphanedReplies).toBe(1);
   });
 
+  it("counts the displaced reply when a path discovery's late RESP_SENT is passed on to a send", async () => {
+    const discovery = track(session.sendPathDiscoveryReq(K));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(discovery.error).toMatchObject({ name: 'ProtocolTimeoutError' });
+    await session.sendDmText(K, 'hi', 'm1');
+    // The discovery's late RESP_SENT clears its tombstone and is credited to
+    // the DM too, so the DM's own RESP_SENT is one more than anything waits for.
+    deliver(transport, sentReply(0x01020304));
+    expect(order().orphanedReplies).toBe(1);
+    deliver(transport, sentReply(0x05060708)); // the DM's own
+    expect(order().orphanedReplies).toBe(0);
+  });
+
+  it('counts an expired lookup tombstone even when releasing the next lookup drops the link', async () => {
+    const first = session.getContactByKey(PK);
+    const held = session.getContactByKey(PK);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(first).resolves.toBeNull();
+    // Writing the held lookup drops the link in the same turn.
+    vi.spyOn(transport, 'send').mockImplementationOnce(() => {
+      transport.setState('idle');
+      return Promise.resolve();
+    });
+    await vi.advanceTimersByTimeAsync(5_000); // the tombstone expires
+    await expect(held).resolves.toBeNull();
+    expect(order().orphanedReplies).toBe(0);
+  });
+
   it('forgets orphaned replies when the link goes', async () => {
     await markedWaiterTimesOut();
     expect(order().orphanedReplies).toBe(1);
