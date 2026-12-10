@@ -689,6 +689,51 @@ describe('contacts bulk sync: the window always closes', () => {
     expect(warn).toHaveBeenCalledWith('contacts progress update failed: progress boom');
   });
 
+  it('a walk that resumes after the watchdog and stalls again settles progress again', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    deliver(transport, contactsStart(3));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+
+    deliver(transport, contactFrame('bb'.repeat(32), 'Bob')); // the radio resumes...
+    expect(session.getSyncProgress().contacts).toEqual({ done: 2, total: 3 });
+    await vi.advanceTimersByTimeAsync(11_000); // ...and goes silent again
+    expect(session.getSyncProgress().contacts).toEqual({ done: 2, total: 2 });
+  });
+
+  it('does not overwrite the settled progress of an END a snapshot listener delivered', async () => {
+    vi.useFakeTimers();
+    const { session, transport } = makeSession();
+    const synced: unknown[] = [];
+    session.events.on('contactsSynced', (s) => synced.push(s));
+    let ended = false;
+    session.events.on('contacts', () => {
+      if (ended) return;
+      ended = true;
+      deliver(transport, endOfContacts(0)); // the late END, delivered mid-flush
+    });
+    deliver(transport, contactsStart(1));
+    deliver(transport, contactFrame('aa'.repeat(32), 'Alice'));
+    await vi.advanceTimersByTimeAsync(11_000);
+
+    expect(synced).toHaveLength(1);
+    expect(session.getSyncProgress().contacts).toEqual({ done: 1, total: 1 });
+  });
+
+  it('logs a non-Error thrown by a syncProgress listener', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const { session, transport } = makeSession({ logger: { ...noopLogger, warn } });
+    openPartialSync(transport);
+    session.events.on('syncProgress', () => {
+      throw null;
+    });
+    await expect(vi.advanceTimersByTimeAsync(11_000)).resolves.not.toThrow();
+    expect(warn).toHaveBeenCalledWith('contacts progress update failed: null');
+  });
+
   it('re-arms the watchdog on every RESP_CONTACT, not just at START', async () => {
     vi.useFakeTimers();
     const { session, transport } = makeSession();

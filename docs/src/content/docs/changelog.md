@@ -18,7 +18,8 @@ carry behaviour changes.
   records actually delivered. Before, the bar stayed mid-count, and for a
   walk the library started itself (after an advert) the app had no sign the
   walk was over. A walk cut short still emits no `contactsSynced`, which is
-  how to tell it from a complete one.
+  how to tell it from a complete one. A walk the radio resumes after that is
+  watched again, so a second stall settles progress too.
   ([#128](https://github.com/andyshinn/meshcore-ts/issues/128))
 
 ## 0.12.0
