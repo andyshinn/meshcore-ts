@@ -553,7 +553,9 @@ interface StatDescriptor {
 // Firmware ≥ v1.19 saturates the u16 dup counters at 65535 instead of letting
 // the u32 table counts wrap (simple_repeater/MyMesh.cpp:313-314), and sets
 // err_events bit 8 (ERR_EVENT_DIAG1, Dispatcher.h:113) when it dropped an
-// inbound text that failed its UTF-8 check (MyMesh.cpp:837-839).
+// inbound text that failed its UTF-8 check (MyMesh.cpp:837-839). Room servers
+// (simple_room_server/MyMesh.cpp:452-454) and sensors
+// (simple_sensor/SensorMesh.cpp:736-738) set the same bit at the same check.
 const STATUS_FIELDS: StatDescriptor[] = [
   { name: 'Battery', offset: 0, size: 2, read: (b, o) => b.readUInt16LE(o) / 1000, unit: 'V' }, // batt_milli_volts
   { name: 'TX queue', offset: 2, size: 2, read: (b, o) => b.readUInt16LE(o) }, // curr_tx_queue_len

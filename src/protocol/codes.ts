@@ -465,8 +465,9 @@ export const ERR_EVENT = {
   CAD_TIMEOUT: 1 << 1,
   /** The radio was out of receive mode for over 8 seconds. */
   STARTRX_TIMEOUT: 1 << 2,
-  /** Role-specific. Firmware 1.19+ repeaters and sensors set it when they drop
-   *  an inbound text or CLI command that is not valid UTF-8, has a control
-   *  character other than tab, LF and CR, or has non-zero padding. */
+  /** Role-specific. Firmware 1.19+ repeaters, room servers and sensors set it
+   *  when they drop an inbound text, room post or CLI command that is not
+   *  valid UTF-8, has a control character other than tab, LF and CR, or has
+   *  non-zero padding. */
   DIAG1: 1 << 8,
 } as const;
