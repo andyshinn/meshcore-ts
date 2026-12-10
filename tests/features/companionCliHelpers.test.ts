@@ -32,6 +32,9 @@ function cliCtx(replies: Record<string, string>) {
   return { ...h, commands };
 }
 
+/** How 1.19 answers the 1.18/1.19 probe with no BLE name set. */
+const BLE_NAME_119 = { 'get ble.name': '> MeshCore-node' };
+
 describe('companionCli: tz.offset', () => {
   it('parses 1.19 float and 1.18 int replies', async () => {
     for (const [reply, value] of [
@@ -51,22 +54,61 @@ describe('companionCli: tz.offset', () => {
     await cli.setTzOffset(whole.ctx, -5);
     expect(whole.commands).toEqual(['set tz.offset -5']);
 
-    const fw119 = cliCtx({ 'set tz.offset 5.75': 'OK', 'get tz.offset': '> 5.75' });
+    const fw119 = cliCtx({ ...BLE_NAME_119, 'set tz.offset 5.75': 'OK', 'get tz.offset': '> 5.75' });
     await cli.setTzOffset(fw119.ctx, 5.75);
-    expect(fw119.commands).toEqual(['set tz.offset 5.75', 'get tz.offset']);
+    expect(fw119.commands).toEqual(['get ble.name', 'set tz.offset 5.75', 'get tz.offset']);
+    expect(fw119.state.getDeviceCapabilities().companionCli).toBe('1.19');
 
     // 1.19 prints anything but an odd quarter hour to one decimal.
-    const eighth = cliCtx({ 'set tz.offset 5.125': 'OK', 'get tz.offset': '> 5.1' });
+    const eighth = cliCtx({ ...BLE_NAME_119, 'set tz.offset 5.125': 'OK', 'get tz.offset': '> 5.1' });
     await cli.setTzOffset(eighth.ctx, 5.125);
-    const neg = cliCtx({ 'set tz.offset -0.3': 'OK', 'get tz.offset': '> -0.3' });
+    const neg = cliCtx({ ...BLE_NAME_119, 'set tz.offset -0.3': 'OK', 'get tz.offset': '> -0.3' });
     await cli.setTzOffset(neg.ctx, -0.3);
+  });
 
-    // 1.18 truncates to int8 and still answers OK.
-    const fw118 = cliCtx({ 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 5' });
+  it('refuses a fraction on 1.18 without writing it', async () => {
+    // 1.18 does not know `get ble.name`, and would truncate 5.5 to int8 5.
+    const fw118 = cliCtx({ 'set tz.offset 5.5': 'OK', 'set tz.offset 5': 'OK' });
+    const err = await cli.setTzOffset(fw118.ctx, 5.5).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.CompanionCliError);
+    expect((err as Error).message).toMatch(/whole hours only.*not sent/);
+    expect((err as Errors.CompanionCliError).unknownCommand).toBe(false);
+    expect(fw118.state.getDeviceCapabilities().companionCli).toBe('1.18');
+    // One probe per connection; a whole hour needs none.
+    await expect(cli.setTzOffset(fw118.ctx, 0.25)).rejects.toThrow(/not sent/);
+    await cli.setTzOffset(fw118.ctx, 5);
+    expect(fw118.commands).toEqual(['get ble.name', 'set tz.offset 5']);
+  });
+
+  it('falls back to the read-back when the probe cannot tell', async () => {
+    // A reply that is neither "Unknown command" nor "> name": no capability.
+    const fw118 = cliCtx({ 'get ble.name': '', 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 5' });
     await expect(cli.setTzOffset(fw118.ctx, 5.5)).rejects.toThrow(/stored 5.*whole hours only/);
-    // An eighth-hour offset 1.18 truncates is caught by the "%d" format too.
-    const fw118eighth = cliCtx({ 'set tz.offset 0.125': 'OK', 'get tz.offset': '> 0' });
+    expect(fw118.commands).toEqual(['get ble.name', 'set tz.offset 5.5', 'get tz.offset']);
+    expect(fw118.state.getDeviceCapabilities().companionCli).toBeUndefined();
+    // An eighth-hour offset 1.18 truncates is caught by the "%d" format too;
+    // the failed probe is forgotten, so this call asks again.
+    const fw118eighth = cliCtx({ 'get ble.name': '', 'set tz.offset 0.125': 'OK', 'get tz.offset': '> 0' });
     await expect(cli.setTzOffset(fw118eighth.ctx, 0.125)).rejects.toThrow(/whole hours only/);
+    await expect(cli.setTzOffset(fw118eighth.ctx, 0.125)).rejects.toThrow(/whole hours only/);
+    expect(fw118eighth.commands.filter((c) => c === 'get ble.name')).toHaveLength(2);
+  });
+
+  it('does not probe below ver code 14 or before DEVICE_INFO', async () => {
+    const h = cliCtx({ 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 5.5' });
+    h.ctx.rt.link.firmwareVerCode = 0;
+    await expect(cli.probeCompanionCli(h.ctx)).resolves.toBeUndefined();
+    await cli.setTzOffset(h.ctx, 5.5);
+    expect(h.commands).toEqual(['set tz.offset 5.5', 'get tz.offset']);
+  });
+
+  it('sets nothing when the link dropped while the probe was in flight', async () => {
+    const h = cliCtx({});
+    const probe = cli.probeCompanionCli(h.ctx);
+    expect(cli.probeCompanionCli(h.ctx)).toBe(probe); // shared while in flight
+    h.ctx.rt.link.companionCliProbe = null; // as the session's teardown does
+    await expect(probe).resolves.toBeUndefined();
+    expect(h.state.getDeviceCapabilities().companionCli).toBeUndefined();
   });
 
   it('refuses an out-of-range offset before writing', async () => {
@@ -90,7 +132,9 @@ describe('companionCli: tz.offset read-back (float32, printed precision)', () =>
       const cmd = sent.slice(3);
       commands.push(cmd);
       let reply = 'Unknown command';
-      if (cmd.startsWith('set tz.offset ')) {
+      if (cmd === 'get ble.name') {
+        reply = BLE_NAME_119['get ble.name'];
+      } else if (cmd.startsWith('set tz.offset ')) {
         tz = Math.fround(Number(cmd.slice(14)));
         reply = 'OK';
       } else if (cmd === 'get tz.offset') {
@@ -127,11 +171,15 @@ describe('companionCli: tz.offset read-back (float32, printed precision)', () =>
       undefined,
       undefined,
     ]);
-    expect(commands).toEqual(['set tz.offset 5.5', 'get tz.offset', 'set tz.offset 5.75', 'get tz.offset']);
+    expect(commands).toEqual(['get ble.name', 'set tz.offset 5.5', 'get tz.offset', 'set tz.offset 5.75', 'get tz.offset']);
   });
 
   it('keeps going after a failed write', async () => {
-    const { ctx } = cliCtx({ 'set tz.offset 5.5': 'Error, must be from -12 to +14', 'set tz.offset 1': 'OK' });
+    const { ctx } = cliCtx({
+      ...BLE_NAME_119,
+      'set tz.offset 5.5': 'Error, must be from -12 to +14',
+      'set tz.offset 1': 'OK',
+    });
     const first = cli.setTzOffset(ctx, 5.5);
     const second = cli.setTzOffset(ctx, 1);
     await expect(first).rejects.toBeInstanceOf(Errors.CompanionCliError);
@@ -139,7 +187,7 @@ describe('companionCli: tz.offset read-back (float32, printed precision)', () =>
   });
 
   it('reports a read-back changed by another writer, not "whole hours"', async () => {
-    const { ctx } = cliCtx({ 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 3.0' });
+    const { ctx } = cliCtx({ ...BLE_NAME_119, 'set tz.offset 5.5': 'OK', 'get tz.offset': '> 3.0' });
     const err = await cli.setTzOffset(ctx, 5.5).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Errors.CompanionCliError);
     expect((err as Error).message).toMatch(/reads back 3.0, expected 5.5: another write/);

@@ -70,7 +70,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     log: noopLogger,
     admin,
     rt: {
-      link: { firmwareVerCode: 0 },
+      link: { firmwareVerCode: 0, companionCliProbe: null },
       meshObs: new MeshObservations(),
       dmObs: new DmObservations(),
       pendingChannelSends: new PendingChannelSends(),

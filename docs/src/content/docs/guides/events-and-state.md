@@ -317,15 +317,41 @@ rounded down to one unit (`45s`, `12m`, `3h`), so a `lastFixAgeSec` of 720
 means 12 to 13 minutes.
 
 Firmware 1.18 stores `tz.offset` as whole hours: `set tz.offset 5.5` answers
-`OK` but stores 5. `setCompanionTzOffset` reads a fractional value back and
-rejects `CompanionCliError` when the radio didn't keep it (the radio then
-holds the truncated value). 1.19 stores the value as a 32-bit float and
+`OK` but stores 5. So on a radio whose `companionCli` capability is `'1.18'`
+(see below), `setCompanionTzOffset` rejects a fractional value with
+`CompanionCliError` without sending it. If the capability is not known yet,
+it runs the probe first. If the probe gets no answer, the value is written and
+read back, and a radio that didn't keep it rejects too, but then the radio
+holds the truncated value. 1.19 stores the value as a 32-bit float and
 prints it to one decimal, two for odd quarter hours like 5.75, so
 `getCompanionTzOffset()` reads 5.125 back as 5.1, and 5.14999999 (5.15 as a
 float) as 5.2. The read-back must match the radio's print of the value you
 set; if it shows something else, another writer changed the offset in
 between, and the error says so. The session runs its own
 `setCompanionTzOffset` calls one at a time, each with its read-back.
+
+### 1.18 or 1.19
+
+Firmware 1.18 and 1.19 both report `FIRMWARE_VER_CODE` 14, so `DeviceInfo`
+can't tell them apart. `state.getDeviceCapabilities().companionCli` (and the
+`deviceCapabilities` event) does, so an app can grey out the 1.19 keys up
+front:
+
+- `'1.19'`: the radio knows `ble.name`, `adc.multiplier`, `buzzer`, the
+  `gps …` family and fractional `tz.offset` (1.19 or later). `buzzer`,
+  `gps …` and `adc.multiplier` still depend on the board and build: without a
+  buzzer, a location provider or an adjustable ADC they answer
+  `Unknown command` or an error.
+- `'1.18'`: none of those keys, and `tz.offset` keeps whole hours.
+- `undefined`: not known yet, a ver code below 14 (no CLI), no answer to the
+  probe, or no radio connected.
+
+The handshake finds out by sending `get ble.name` (a 1.19 key, read-only)
+once per connect on ver code 14 or later. The radio answers before
+`syncProgress` reaches `done`; 1.18 answers `Unknown command`. A probe that
+gets no answer leaves it `undefined`; `setCompanionTzOffset` asks again when
+it needs to know. The firmware version string in `DeviceInfo` is not used: a
+build sets it to anything.
 
 ## Repeater and sensor login roles
 

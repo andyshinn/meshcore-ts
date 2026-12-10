@@ -363,6 +363,65 @@ export function parseCliDuration(text: string): number | undefined {
   return Number(m[1]) * (m[2] === 'h' ? 3600 : m[2] === 'm' ? 60 : 1);
 }
 
+// ---- 1.18 / 1.19 ----
+
+/** Which companion CLI a radio runs: `DeviceCapabilities.companionCli`. */
+export type CompanionCliLevel = '1.18' | '1.19';
+
+/** The command {@link probeCompanionCli} sends: a read of a key 1.19 added
+ *  (fw-1.19: companion_radio/MyMesh.cpp:2160-2167) that 1.18 does not know
+ *  (`Unknown command`). It changes nothing on the radio. */
+export const COMPANION_CLI_PROBE_COMMAND = 'get ble.name';
+
+/** Set (or, with `undefined`, clear) `DeviceCapabilities.companionCli` and
+ *  emit `deviceCapabilities` when it changed. */
+export function setCompanionCliCapability(ctx: FeatureContext, level: CompanionCliLevel | undefined): void {
+  const current = ctx.state.getDeviceCapabilities();
+  if (current.companionCli === level) return;
+  const next = { ...current };
+  if (level === undefined) delete next.companionCli;
+  else next.companionCli = level;
+  ctx.state.setDeviceCapabilities(next);
+  ctx.events.emit('deviceCapabilities', next);
+}
+
+/** Tell companion CLI 1.18 from 1.19 (both report FIRMWARE_VER_CODE 14) by
+ *  running {@link COMPANION_CLI_PROBE_COMMAND}: `Unknown command` is 1.18, a
+ *  `> name` reply 1.19 (or later). Sets `DeviceCapabilities.companionCli` and
+ *  resolves the level, or undefined when the radio has not reported ver code
+ *  14+ on this connection, the probe got no reply or RESP_ERR, or the reply
+ *  was neither. Never rejects. One probe per connection: a call while one is
+ *  in flight or answered shares it; a failed one is forgotten, so the next
+ *  call asks again. A probe whose link dropped before it settled sets
+ *  nothing and resolves undefined. */
+export function probeCompanionCli(ctx: FeatureContext): Promise<CompanionCliLevel | undefined> {
+  const link = ctx.rt.link;
+  if (link.companionCliProbe) return link.companionCliProbe;
+  if (link.firmwareVerCode < LOCAL_CLI_MIN_VER) return Promise.resolve(undefined);
+  const probe: Promise<CompanionCliLevel | undefined> = runCli(ctx, COMPANION_CLI_PROBE_COMMAND)
+    .then(
+      (reply): CompanionCliLevel | undefined => {
+        if (reply === LOCAL_CLI_UNKNOWN_COMMAND) return '1.18';
+        if (reply.startsWith('> ')) return '1.19';
+        ctx.log.debug(`companion CLI probe: unexpected reply ${JSON.stringify(reply)}`);
+        return undefined;
+      },
+      (err: unknown) => {
+        ctx.log.debug(`companion CLI probe: ${(err as Error).message}`);
+        return undefined;
+      },
+    )
+    .then((level) => {
+      // The teardown clears the slot: this probe's link is gone.
+      if (link.companionCliProbe !== probe) return undefined;
+      if (level === undefined) link.companionCliProbe = null;
+      else setCompanionCliCapability(ctx, level);
+      return level;
+    });
+  link.companionCliProbe = probe;
+  return probe;
+}
+
 // ---- tz.offset ----
 
 /** `get tz.offset`: hours east of UTC at the precision the radio prints.
@@ -386,14 +445,17 @@ export function formatTzOffset119(hours: number): string {
 }
 
 /** `set tz.offset <hours>`, -12..14. 1.18 stores an int8: it truncates a
- *  fraction yet answers OK. So after a fractional write the offset is read
- *  back. A reply printed without a decimal point (1.18's `%d`) rejects
- *  CompanionCliError saying the firmware keeps whole hours (the radio then
- *  holds the truncated value). 1.19 stores a float32 and prints it to one
- *  decimal (two for odd quarter hours), so the read-back must equal that
- *  print of `hours` (5.14999999 reads back as `5.2`); any other value rejects
- *  as changed by another write. The session's own calls run one at a time, so
- *  only a write from elsewhere (`runCli`, another app) can do that. */
+ *  fraction yet answers OK. So a fractional offset is checked against
+ *  `DeviceCapabilities.companionCli` first, probing for it when unknown
+ *  ({@link probeCompanionCli}): on `'1.18'` it rejects CompanionCliError
+ *  saying the firmware keeps whole hours, and nothing is written. Otherwise
+ *  it is written and read back. A reply printed without a decimal point
+ *  (1.18's `%d`, when the probe could not tell) rejects the same way, but
+ *  the radio then holds the truncated value. 1.19 stores a float32 and prints
+ *  it to one decimal (two for odd quarter hours), so the read-back must equal
+ *  that print of `hours` (5.14999999 reads back as `5.2`); any other value
+ *  rejects as changed by another write. The session's own calls run one at a
+ *  time, so only a write from elsewhere (`runCli`, another app) can do that. */
 export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
     return Promise.reject(new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`));
@@ -407,8 +469,14 @@ export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   return run;
 }
 
+/** Why a fractional tz.offset fails on 1.18. */
+const TZ_WHOLE_HOURS = 'this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)';
+
 async function writeTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   const setCommand = `set tz.offset ${hours}`;
+  if (!Number.isInteger(hours) && (await probeCompanionCli(ctx)) === '1.18') {
+    throw new CompanionCliError(setCommand, '', `${TZ_WHOLE_HOURS}; not sent`);
+  }
   await runChecked(ctx, setCommand);
   if (Number.isInteger(hours)) return;
   const command = 'get tz.offset';
@@ -416,11 +484,7 @@ async function writeTzOffset(ctx: FeatureContext, hours: number): Promise<void> 
   const printed = replyValue(command, reply);
   const stored = numberOf(command, reply, printed);
   if (!printed.includes('.')) {
-    throw new CompanionCliError(
-      setCommand,
-      reply,
-      `radio stored ${stored}: this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)`,
-    );
+    throw new CompanionCliError(setCommand, reply, `radio stored ${stored}: ${TZ_WHOLE_HOURS}`);
   }
   const expected = formatTzOffset119(hours);
   if (printed !== expected) {

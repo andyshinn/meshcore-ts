@@ -36,7 +36,6 @@ import {
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
-  setGpsCapability,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
 import { deviceInfoFeature, encodeDeviceQuery } from '../features/deviceInfo';
@@ -1073,7 +1072,16 @@ export class MeshCoreSession {
     this.connectionGen += 1;
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
-    setGpsCapability(this.ctx, undefined);
+    // A probe still in flight sees its slot gone and sets nothing.
+    this.rt.link.companionCliProbe = null;
+    // Both capabilities learned by asking the radio go with it, in one
+    // `deviceCapabilities`.
+    const caps = this.state.getDeviceCapabilities();
+    if (caps.gps !== undefined || caps.companionCli !== undefined) {
+      const { gps: _gps, companionCli: _cli, ...rest } = caps;
+      this.state.setDeviceCapabilities(rest);
+      this.events.emit('deviceCapabilities', rest);
+    }
     // The teardown below frees the probe's slots.
     this.gpsProbe = null;
     this.stopLivenessPoll();
@@ -1523,6 +1531,18 @@ export class MeshCoreSession {
       await probeWrite;
       await sleep(WRITE_GAP_MS);
       live();
+      // Tell companion CLI 1.18 from 1.19 (both ver code 14): `get ble.name`
+      // sets DeviceCapabilities.companionCli. Only on ver code 14+, which the
+      // RESP_DEVICE_INFO answered ahead of the auto-add read above has set. Not
+      // awaited: the reply (RESP_CLI_REPLY, matched on its tag) lands before
+      // RESP_CONTACTS_START, as the radio answers in order, so before phase
+      // 'done'. It never rejects; a failed probe leaves the capability
+      // undefined, and setCompanionTzOffset asks again when it needs to know.
+      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER) {
+        void companionCli.probeCompanionCli(this.ctx);
+        await sleep(WRITE_GAP_MS);
+        live();
+      }
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
@@ -2631,12 +2651,15 @@ export class MeshCoreSession {
     return companionCli.getTzOffset(this.ctx);
   }
 
-  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). A fractional
-   *  offset is read back: 1.18 keeps whole hours, so it rejects
-   *  `Errors.CompanionCliError` there (the radio then holds the truncated
-   *  value). Fractional offsets need firmware 1.19+, which stores a float32
-   *  and prints it to one decimal (two for odd quarter hours); the read-back
-   *  must match that print. The session's calls run one at a time. */
+  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). Fractional
+   *  offsets need firmware 1.19+: on a radio whose
+   *  `DeviceCapabilities.companionCli` is `'1.18'` (probed with `get ble.name`
+   *  first if not yet known) one rejects `Errors.CompanionCliError` without
+   *  being sent. Otherwise it is written and read back; 1.19 stores a float32
+   *  and prints it to one decimal (two for odd quarter hours), and the
+   *  read-back must match that print. Should the probe fail and the radio be
+   *  1.18 after all, the read-back rejects (the radio then holds the
+   *  truncated value). The session's calls run one at a time. */
   async setCompanionTzOffset(hours: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setTzOffset(this.ctx, hours);

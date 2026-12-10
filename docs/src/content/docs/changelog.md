@@ -7,6 +7,30 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **`DeviceCapabilities.companionCli` tells companion CLI 1.18 from 1.19.**
+  Both report `FIRMWARE_VER_CODE` 14. On ver code 14+ the handshake runs
+  `get ble.name` (a 1.19 key) once per connect: `Unknown command` sets
+  `'1.18'`, a name sets `'1.19'`, before `syncProgress` reaches `done`. It is
+  `undefined` below ver code 14, when the probe gets no answer, and after a
+  disconnect, which now clears `gps` and `companionCli` in one
+  `deviceCapabilities` event. New `Features.CompanionCliLevel` type. See
+  [1.18 or 1.19](../guides/events-and-state/#118-or-119).
+  ([#133](https://github.com/andyshinn/meshcore-ts/issues/133))
+
+### Fixed
+
+- **`setCompanionTzOffset` no longer writes a fractional offset to a 1.18
+  radio.** 1.18 truncates it to whole hours and answers `OK`, so the old
+  read-back rejected only after the radio had stored the truncated value. On
+  `companionCli: '1.18'` (probed first if not yet known) a fractional offset
+  now rejects `CompanionCliError` without being sent. If the probe gets no
+  answer, the write and read-back run as before.
+  ([#130](https://github.com/andyshinn/meshcore-ts/issues/130))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
