@@ -31,6 +31,24 @@ carry behaviour changes.
   [CLI sends are not DMs](../guides/events-and-state/#cli-sends-are-not-dms).
   ([#131](https://github.com/andyshinn/meshcore-ts/issues/131))
 
+### Changed
+
+- **`subscribeTelemetry` refuses a companion that drops pushes, and names
+  "no reply".** Companion firmware before v1.18 (`FIRMWARE_VER_CODE` 13)
+  throws away every reply no request is waiting for, which is what a
+  telemetry push is, so a node could grant a subscription and push for an
+  hour into nothing. `subscribeTelemetry` now rejects with the new
+  `Errors.TelemetryPushesUnsupportedError` (`firmwareVerCode`, `minVerCode`)
+  before sending when this connection's `DEVICE_INFO` reports a ver code
+  below 14. `unsubscribeTelemetry` still goes out. A SUBSCRIBE or
+  UNSUBSCRIBE the node never answers now rejects with the new
+  `Errors.TelemetryNoReplyError` (`contactKey`, `request`, `timeoutMs`)
+  instead of a plain Error; its message still says "timed out". A guest
+  login, a repeater before 1.19 and a lost packet all end this way and
+  can't be told apart. See
+  [When it fails](../guides/telemetry-subscriptions/#when-it-fails).
+  ([#134](https://github.com/andyshinn/meshcore-ts/issues/134))
+
 ### Docs
 
 - `Protocol.ERR_EVENT.DIAG1` and the 0.12.0 note on it now say that 1.19 room

@@ -50,6 +50,8 @@ describe('public surface — top-level', () => {
     expect(pkg.Ports.EventName.TELEMETRY_SUBSCRIPTION_ENDED).toBe('telemetrySubscriptionEnded');
     expect(pkg.Errors.TelemetrySubscribeRefusedError).toBeTypeOf('function');
     expect(pkg.Errors.TelemetryPushAsLoginError).toBeTypeOf('function');
+    expect(pkg.Errors.TelemetryPushesUnsupportedError).toBeTypeOf('function');
+    expect(pkg.Errors.TelemetryNoReplyError).toBeTypeOf('function');
     expect(pkg.Protocol.LPP_TYPES_UNWATCHABLE.has(pkg.Protocol.LPP_TYPE.RELATIVE_HUMIDITY)).toBe(true);
     expect(pkg.Protocol.REQ_TYPE.SUBSCRIBE).toBe(0x08);
     expect(pkg.Protocol.buildSubscribeReqData).toBeTypeOf('function');

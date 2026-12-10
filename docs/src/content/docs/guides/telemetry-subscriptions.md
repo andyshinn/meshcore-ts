@@ -5,7 +5,8 @@ description: Have a repeater or sensor push its telemetry when a reading changes
 
 A repeater (firmware 1.19 and later) or a sensor (1.18 and later) can push
 its telemetry to you when a reading changes, so you don't have to poll it with
-`sendTelemetryReq`. You subscribe with the values to watch and how much each
+`sendTelemetryReq`. The companion radio needs firmware 1.18 or later too:
+older companions throw pushes away (see [When it fails](#when-it-fails)). You subscribe with the values to watch and how much each
 must change; the node checks its sensors once a minute and sends a push when
 any watched value has moved by more than its threshold since the last push.
 
@@ -107,9 +108,26 @@ one's reply. Requests to different nodes don't wait for each other.
 
 ## When it fails
 
-- **The node never answers.** A guest login, or a repeater older than 1.19,
-  silently ignores the request, so `subscribeTelemetry` rejects with a
-  timeout.
+- **`Errors.TelemetryPushesUnsupportedError`**: the companion radio reports
+  firmware ver code 13 or lower (before 1.18). A push is a reply no request
+  is waiting for, and companions only hand those to the app from 1.18 on;
+  older ones drop them. The node would grant the subscription and push for
+  up to an hour into nothing, so `subscribeTelemetry` rejects before sending
+  anything. `firmwareVerCode` is what the radio reported. The check uses the
+  `DEVICE_INFO` read on the current connection; before that is read (ver
+  code 0) the request goes out. `unsubscribeTelemetry` isn't affected: its
+  reply is the one the companion is waiting for, which older companions
+  deliver.
+- **`Errors.TelemetryNoReplyError`**: the node never answered within
+  `replyTimeoutMs` (`request` says whether it was a `'subscribe'` or an
+  `'unsubscribe'`). A guest login, a repeater older than 1.19 and a sensor
+  older than 1.18 all silently ignore the request, and a lost packet looks
+  the same. The login reply's firmware level didn't change in 1.19, so the
+  session can't tell these apart; word it as "no reply" (the node may not
+  support subscriptions, or this login may not be allowed them) rather than
+  retrying in a loop. Other failures keep their own errors: `ProtocolError`
+  when the radio refuses to send, an Error when the radio never confirms the
+  send, the abort reason, or the disconnect reason.
 - **`Errors.TelemetrySubscribeRefusedError`**: the node answered with a
   lifetime of 0. Pushes go out under a flood-scope region, so the node needs a
   default region (`region default <name>`) unless your request arrived with a
@@ -134,7 +152,8 @@ one's reply. Requests to different nodes don't wait for each other.
     login with `Errors.TelemetryPushAsLoginError` (`kind` is `'push'`,
     `'subscribe'` or `'unsubscribe'`); log in again. An UNSUBSCRIBE reply
     taken this way still completes the `unsubscribeTelemetry` call. A
-    SUBSCRIBE reply can't be recovered, so that call times out.
+    SUBSCRIBE reply can't be recovered, so that call rejects with
+    `Errors.TelemetryNoReplyError`.
   - The session keeps recognising a push tag for 5 minutes after it stops
     routing it (after an unsubscribe), and until the node's lease ends plus
     5 minutes after a disconnect. It recognises a request's tag while it
