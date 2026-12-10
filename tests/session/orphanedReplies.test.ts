@@ -209,6 +209,21 @@ describe('orphaned replies (#156)', () => {
     expect(order().orphanedReplies).toBe(0);
   });
 
+  it("counts the companion CLI probe's reply when a doubtful later answer frees its slot", async () => {
+    await markedWaiterTimesOut();
+    const link = (session as unknown as { rt: { link: { companionCliProbeWait: unknown } } }).rt.link;
+    const abort = vi.fn();
+    // A probe written just before C (its slots aren't needed for this).
+    link.companionCliProbeWait = { seq: order().next - 1, abort };
+    const { p: c } = await send('c');
+    // This RESP_OK may be B's orphaned one rather than C's, so the probe's
+    // reply may still come: freeing its slot orphans it too.
+    deliver(transport, RESP_OK);
+    expect((await c).ok).toBe(true);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(order().orphanedReplies).toBe(2);
+  });
+
   it('forgets orphaned replies when the link goes', async () => {
     await markedWaiterTimesOut();
     expect(order().orphanedReplies).toBe(1);

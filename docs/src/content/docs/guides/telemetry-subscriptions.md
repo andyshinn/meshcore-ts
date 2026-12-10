@@ -5,7 +5,8 @@ description: Have a repeater or sensor push its telemetry when a reading changes
 
 A repeater (firmware 1.19 and later) or a sensor (1.18 and later) can push
 its telemetry to you when a reading changes, so you don't have to poll it with
-`sendTelemetryReq`. You subscribe with the values to watch and how much each
+`sendTelemetryReq`. The companion radio needs firmware 1.18 or later too:
+older companions throw pushes away (see [When it fails](#when-it-fails)). You subscribe with the values to watch and how much each
 must change; the node checks its sensors once a minute and sends a push when
 any watched value has moved by more than its threshold since the last push.
 
@@ -107,9 +108,26 @@ one's reply. Requests to different nodes don't wait for each other.
 
 ## When it fails
 
-- **The node never answers.** A guest login, or a repeater older than 1.19,
-  silently ignores the request, so `subscribeTelemetry` rejects with a
-  timeout.
+- **`Errors.TelemetryPushesUnsupportedError`**: the companion radio reports
+  firmware ver code 13 or lower (before 1.18). A push is a reply no request
+  is waiting for, and companions only hand those to the app from 1.18 on;
+  older ones drop them. The node would grant the subscription and push for
+  up to an hour into nothing, so `subscribeTelemetry` rejects before sending
+  anything. `firmwareVerCode` is what the radio reported. The check uses the
+  `DEVICE_INFO` read on the current connection; before that is read (ver
+  code 0) the request goes out. `unsubscribeTelemetry` isn't affected: its
+  reply is the one the companion is waiting for, which older companions
+  deliver.
+- **`Errors.TelemetryNoReplyError`**: the node never answered within
+  `replyTimeoutMs` (`request` says whether it was a `'subscribe'` or an
+  `'unsubscribe'`). A guest login, a repeater older than 1.19 and a sensor
+  older than 1.18 all silently ignore the request, and a lost packet looks
+  the same. The login reply's firmware level didn't change in 1.19, so the
+  session can't tell these apart; word it as "no reply" (the node may not
+  support subscriptions, or this login may not be allowed them) rather than
+  retrying in a loop. Other failures keep their own errors: `ProtocolError`
+  when the radio refuses to send, an Error when the radio never confirms the
+  send, the abort reason, or the disconnect reason.
 - **`Errors.TelemetrySubscribeRefusedError`**: the node answered with a
   lifetime of 0. Pushes go out under a flood-scope region, so the node needs a
   default region (`region default <name>`) unless your request arrived with a
@@ -117,14 +135,13 @@ one's reply. Requests to different nodes don't wait for each other.
   shared read-only password, and leaves location out of that login's pushes.
   A client saved in the sensor's ACL as read-only is not restricted this way
   (see [login roles](../events-and-state/#repeater-and-sensor-login-roles)).
-- **A push or subscription reply lands as a login or status reply.** The
-  companion matches a pending login or `GET_STATUS` reply by the node's
-  4-byte key prefix only (companion `MyMesh.cpp` `onContactResponse`), not by
-  tag. If the node sends a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while
-  one of those replies is pending, the companion delivers it as that reply.
-  The radio then stops waiting for the real reply, so that request fails:
-  - Usually it becomes a failed login, or a status response holding the
-    push bytes.
+- **A push or subscription reply lands as a login reply.** The companion
+  matches a pending login reply by the node's 4-byte key prefix only
+  (companion `MyMesh.cpp` `onContactResponse`), not by tag. If the node sends
+  a push, or answers a SUBSCRIBE or UNSUBSCRIBE, while a login to it is
+  pending, the companion delivers it as the login reply. The radio then stops
+  waiting for the real reply, so the login fails:
+  - Usually it becomes a failed login.
   - When the byte after its tag is 0, it becomes a *successful* login. That
     happens when a push timestamp's low byte is 0, when a granted lifetime's
     low byte is 0 (256 s, 512 s, …), and on every UNSUBSCRIBE reply. Its
@@ -134,11 +151,14 @@ one's reply. Requests to different nodes don't wait for each other.
     login with `Errors.TelemetryPushAsLoginError` (`kind` is `'push'`,
     `'subscribe'` or `'unsubscribe'`); log in again. An UNSUBSCRIBE reply
     taken this way still completes the `unsubscribeTelemetry` call. A
-    SUBSCRIBE reply can't be recovered, so that call times out.
+    SUBSCRIBE reply can't be recovered, so that call rejects with
+    `Errors.TelemetryNoReplyError`.
   - The session keeps recognising a push tag for 5 minutes after it stops
     routing it (after an unsubscribe), and until the node's lease ends plus
     5 minutes after a disconnect. It recognises a request's tag while it
-    waits for the reply, and for 5 minutes after the wait gives up.
+    waits for the reply, and for 5 minutes after the wait gives up. After
+    the app restarts, it recognises the old push tags only if you carry
+    them over (see [across an app restart](#across-an-app-restart)).
   - The session learns a request's tag from the radio's `RESP_SENT`, which
     it matches to requests by order alone. When that `RESP_SENT` is lost or
     late, or may have been matched to the wrong request, the session can't
@@ -156,7 +176,8 @@ one's reply. Requests to different nodes don't wait for each other.
     command's, even an older one's that came late. A disconnect or
     `stop()` while it waits rejects the login.
   - The session can't catch every case. A push or reply that arrives after
-    those windows, or after the app restarts, isn't recognised. Neither is a
+    those windows, or after the app restarts without the saved leases,
+    isn't recognised. Neither is a
     reply to a request of uncertain tag that arrives once the login has
     stopped waiting, nor one whose `RESP_SENT` was matched wrongly without
     the session noticing (a `RESP_SENT` written before a reconnect, or one
@@ -165,8 +186,14 @@ one's reply. Requests to different nodes don't wait for each other.
     rare case that the node's clock equals one of those tags, a real login
     is rejected; log in again.
 
-  Avoid logging in again or polling status on a node while it is pushing or
-  a subscribe or unsubscribe to it is in flight.
+  Avoid logging in again on a node while it is pushing or a subscribe or
+  unsubscribe to it is in flight.
+
+  Status requests aren't affected. The companion has the same key-prefix
+  match for `CMD_SEND_STATUS_REQ`, so `sendStatusReq` sends `GET_STATUS` as a
+  binary request instead (the same bytes on the air), whose reply the
+  companion matches by tag. A push that arrives first still reaches
+  `telemetryPush`.
 
 ## Expiry and renewal
 
@@ -207,6 +234,43 @@ the request is queued). An
 unsubscribe in flight, or a subscribe still queued behind one, doesn't hold
 back `'expired'`.
 
+### Renewing under your app's lock
+
+A renewal is a mesh request like any other. The companion matches a
+pending login or status reply by the node's key prefix alone, so the reply
+to a renewal sent while your app is logging in to the node or polling its
+status can be taken for that reply (see above). If your app serialises its mesh requests behind a
+lock, pass that lock as `autoRenew: { acquire }` instead of `true`:
+
+```ts
+await session.subscribeTelemetry(key, {
+  minDeltas,
+  autoRenew: {
+    // Resolve a release function once your lock is held.
+    acquire: ({ contactKey, signal }) => meshLock.acquire({ signal }),
+  },
+});
+```
+
+Before each renewal, retries included, the session calls `acquire` and
+waits. Once it resolves, the session sends the renewal, waits for the reply
+(or `replyTimeoutMs`), then calls the release function. Take the lock
+around your own subscribe and unsubscribe calls too if you like: the
+renewal takes the lock before it queues behind other requests to the node,
+so the two can't wait on each other.
+
+`signal` aborts when the renewal is no longer wanted: the subscription
+expired, was replaced or unsubscribed, or the link dropped. Stop waiting
+then if your lock supports it. If `acquire` resolves anyway, the session
+releases the lock at once and sends nothing. A rejection, or a value that
+isn't a function, counts as a failed renewal: it is retried in 30 s while
+time remains, and an `'expired'` end carries its message as `error`.
+Nothing holds back expiry while the renewal waits for your lock, so a lock
+held past the end of the lease lets the subscription expire. `acquire` is
+called with the `autoRenew` object as `this`; anything other than a
+function there rejects `subscribeTelemetry` with `TypeError` before
+sending. `getTelemetrySubscription()` reports `autoRenew: true` either way.
+
 ## Unsubscribe and disconnects
 
 ```ts
@@ -229,6 +293,43 @@ tag, so log in and subscribe again after reconnecting.
 
 After `stop()`, or while no radio is connected, `subscribeTelemetry` and
 `unsubscribeTelemetry` reject with an Error before sending anything.
+
+### Across an app restart
+
+The node keeps a lease (up to 1 hour on a repeater) after your app exits,
+and keeps pushing under its push tag. A new process doesn't know that tag,
+so it can't recognise such a push when the radio delivers it as a login
+reply (see [when it fails](#when-it-fails)): a login with the wrong password
+can even succeed. To carry the tags over, save
+`session.getTelemetryPushLeases()` before exiting and hand it to
+`guardTelemetryPushLeases` in the next session, before logging in:
+
+```ts
+// On exit (after stop() works too):
+await db.saveTelemetryLeases(session.getTelemetryPushLeases());
+
+// At startup:
+session.guardTelemetryPushLeases(await db.loadTelemetryLeases());
+session.start();
+```
+
+Each lease is plain JSON: `{ contactKey, pushTagHex, leaseEndsAt }`, with
+`leaseEndsAt` when (wall-clock ms) the node's lease on the tag ends. It
+lists live subscriptions, ones that expired in the last 5 minutes, leases a
+subscribe may have started without its grant arriving, and tags the session
+still guards (after a disconnect, an unsubscribe, or an earlier
+`guardTelemetryPushLeases`), so saving and loading on every run carries a
+lease across several restarts.
+
+The new session guards each tag until its lease ends, plus 5 minutes, as it
+does its own after a disconnect, and skips leases already over. It doesn't
+route them, so the old lease's pushes don't fire `telemetryPush`; subscribe
+again for that. A new subscription never picks a guarded tag. To stop the
+old lease instead, log in and call `unsubscribeTelemetry`: the node keeps
+one subscription per client, so that ends the old lease too, and the session
+then guards its tag for only 5 more minutes. `guardTelemetryPushLeases`
+throws `RangeError`, applying nothing, when an entry is malformed (a
+`pushTagHex` must be a push tag: 8 hex digits, bit 31 set).
 
 `session.getTelemetrySubscription(key)` and `session.getTelemetrySubscriptions()`
 return what the session is tracking.

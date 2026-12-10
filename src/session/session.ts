@@ -36,7 +36,8 @@ import {
   encodeGetCustomVar,
   encodeSetCustomVar,
   foldGpsVars,
-  setGpsCapability,
+  queueGpsOp,
+  resetGpsQueue,
 } from '../features/customVars';
 import * as deviceAdmin from '../features/deviceAdmin';
 import { deviceInfoFeature, encodeDeviceQuery } from '../features/deviceInfo';
@@ -64,11 +65,12 @@ import {
 import { createSessionRuntime, type SessionRuntime } from '../features/runtime';
 import { applySelfInfo, encodeAppStart, type SelfInfo, selfInfoFeature } from '../features/selfInfo';
 import * as signing from '../features/signing';
+import * as telemetryPushes from '../features/telemetryPushes';
 import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
 import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
-import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
+import { contactKindToAdvType, flagsWithRemoteCli, flagsWithTelemetryPerms } from '../model/contacts';
 import type { ContactRecord } from '../model/contactTypes';
 import {
   ContactTableFullError,
@@ -86,6 +88,7 @@ import type {
   RawPacket,
   SyncProgress,
   TelemetryPerms,
+  TelemetryPushLease,
   TelemetrySubscription,
   TransportState,
 } from '../model/types';
@@ -169,6 +172,10 @@ interface PendingAck {
   consumeAnswer?: boolean;
   /** When set, only an `answeredBy` frame this accepts answers the command. */
   answerMatch?: (frame: Buffer) => boolean;
+  /** The slot of a typed RESP_SENT waiter (a path discovery): its command is
+   *  answered RESP_SENT, so it is one of the waiters a dropped RESP_SENT may
+   *  have belonged to (see noteReplyDropped). */
+  takesSent?: boolean;
   /** The waiter timed out. The entry holds its place in the FIFO so the late
    *  answer is dropped here instead of settling the next waiter. */
   tombstone?: boolean;
@@ -261,6 +268,10 @@ export class MeshCoreSession {
   /** Bumped by every start(), so work queued under one start() can tell it
    *  has been overtaken by a stop() and a later start(). */
   private startGen = 0;
+  /** Aborted by stop(), and replaced by the start() that follows, so work
+   *  that outlives a single write (a sendDmTextWithRetry retry loop) ends with
+   *  the session it started on instead of writing on the next one. */
+  private runAbort = new AbortController();
   /** Queue of awaiters for the next RESP_OK / RESP_ERR. The companion protocol
    *  has no correlation id, so we FIFO: any OK/ERR routes to the oldest
    *  pending awaiter. A waiter that times out stays queued for a while as a
@@ -294,10 +305,22 @@ export class MeshCoreSession {
   } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
+  /** Per-contact tail of the full-record rewrites in flight; see
+   *  withContactRecordLock. */
+  private readonly contactRecordLocks = new Map<string, Promise<void>>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   /** Intervals requested by active watchRadioSettings() subscribers. */
   private readonly settingsWatchers = new Set<{ intervalMs: number }>();
-  private settingsTimer: ReturnType<typeof setInterval> | null = null;
+  private settingsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Period the armed settings timer runs at. */
+  private settingsPollMs = 0;
+  /** When the settings poll last ticked (or was first armed) on this
+   *  connection; the next tick is due one period after it. Kept while
+   *  subscribers come and go so churn can't postpone the tick; cleared on
+   *  disconnect. */
+  private settingsPollAnchor: number | null = null;
+  /** A settings poll tick is waiting in (or running from) the GPS queue. */
+  private settingsPollQueued = false;
   /** Device-sync operations (handshake, locked getters) currently in flight. */
   private syncOps = 0;
   /** Why the last teardown happened: what an ack waiter it settled rejects
@@ -369,6 +392,8 @@ export class MeshCoreSession {
       rt: this.rt,
       getTransportState: () => this.getTransportState(),
       contactsSync: (signal) => this.contactsSync(signal),
+      noteReplyDropped: (code, errorCode) => this.noteReplyDropped(code, errorCode),
+      withContactRecordLock: (contactKey, fn) => this.withContactRecordLock(contactKey, fn),
     };
   }
 
@@ -384,7 +409,10 @@ export class MeshCoreSession {
     }
     // Only a stopped -> started transition opens a new generation; a repeated
     // start() must not strand work queued under the current one.
-    if (!this.started) this.startGen += 1;
+    if (!this.started) {
+      this.startGen += 1;
+      this.runAbort = new AbortController();
+    }
     this.started = true;
     this.transport.onData((chunk) => this.ingest(chunk));
     this.transport.onStateChange((s) => this.onTransportState(s));
@@ -473,7 +501,21 @@ export class MeshCoreSession {
     try {
       this.teardownForStop();
     } finally {
-      this.stopping = false;
+      // Ends in-flight DM retry loops while still inside stop(): one waiting
+      // out an attempt would otherwise resume after a quick start() and write
+      // its next attempt on the new session. After the teardown, so a retry
+      // sees the 'failed' the teardown gives a send still waiting for
+      // RESP_SENT, and before `stopping` clears, so the 'failed' a retry
+      // reports for its message can't trigger a start() that outruns it.
+      // The abort only wakes the retries (no consumer code runs in it); their
+      // messages are failed by a direct call, so a listener that throws
+      // throws out of stop().
+      this.runAbort.abort(new Error('session stopped'));
+      try {
+        directMessages.failStoppedDmRetries(this.ctx);
+      } finally {
+        this.stopping = false;
+      }
     }
   }
 
@@ -632,6 +674,7 @@ export class MeshCoreSession {
       match?: (frame: Buffer) => boolean;
       onReply?: (frame: Buffer) => void;
       onWriteSettled?: () => void;
+      release?: AbortSignal;
     } = {},
   ): Promise<Buffer> {
     if (expect === RESP.OK || expect === RESP.ERR) {
@@ -644,7 +687,7 @@ export class MeshCoreSession {
       opts.match,
       opts.onReply,
       opts.onWriteSettled,
-      undefined,
+      opts.release,
       true,
     );
     if ('frame' in reply) return reply.frame;
@@ -724,6 +767,7 @@ export class MeshCoreSession {
         timer,
         seq,
         errOnly: true,
+        takesSent: sentWaiter || undefined,
       };
       // The typed reply (the success case) routes here via pendingTyped.
       const typedEntry: PendingTyped = {
@@ -805,7 +849,7 @@ export class MeshCoreSession {
             this.log.warn(`onWriteSettled threw: ${(err as Error).message}`);
           }
         };
-        // A transport whose send() resolves on queueing (serial) reports when
+        // A transport whose send() resolves on queueing (serial, TCP) reports when
         // the bytes left the host; only this callback, and only with
         // `waitWritten` (runCli's tag hold-back), waits for it.
         write
@@ -1008,7 +1052,7 @@ export class MeshCoreSession {
     //     addContactToRadio can detect ERR_CODE_TABLE_FULL. Any other unclaimed
     //     code is a no-op (e.g. a reply to a command we don't issue yet).
     if (code === RESP.OK) {
-      if (!this.resolveNextAck(true)) {
+      if (!this.resolveNextAck(true, undefined, () => this.noteReplyDropped(RESP.OK))) {
         this.log.debug('unclaimed RESP_OK');
         noteUnclaimedReply(this);
       }
@@ -1036,13 +1080,7 @@ export class MeshCoreSession {
     // belonged to the next live waiter in write order, on any queue this
     // RESP_ERR can answer, so that waiter leaves no tombstone of its own if it
     // times out.
-    const onDropped = () =>
-      markNextReplyMaybeTaken(
-        this.pendingAcks,
-        this.rt.adminCorr.adminSentQueue,
-        this.rt.dm.dmSendQueue,
-        lookupTakes ? this.rt.contactsIter.pendingContactByKey : [],
-      );
+    const onDropped = () => this.noteReplyDropped(RESP.ERR, errorCode);
     if (oldest === undefined) {
       this.log.debug(`unclaimed RESP_ERR (${repeaterAdmin.describeErrCode(errorCode)})`);
       noteUnclaimedReply(this);
@@ -1069,6 +1107,38 @@ export class MeshCoreSession {
   private typedOwnsSent(entry: PendingTyped): boolean {
     const other = oldestSeq(repeaterAdmin.adminSentHeadSeq(this.ctx), directMessages.dmSendHeadSeq(this.ctx));
     return other === undefined || entry.seq < other;
+  }
+
+  /** A tombstone dropped a RESP_OK, RESP_ERR (with its error byte) or
+   *  RESP_SENT. If the tombstone's own reply was lost rather than late, the
+   *  dropped reply was the next waiter's in write order, on any queue that
+   *  takes this reply: mark that waiter `replyMaybeTaken` (see
+   *  markNextReplyMaybeTaken). Every tombstone kind reports its drops here, so
+   *  they all look across the same queues (#119):
+   *  - RESP_OK: ack waiters, except the `errOnly` ones.
+   *  - RESP_ERR: ack waiters, admin sends, DM sends, and lookups when the
+   *    error is one a lookup can get (contactByKeyTakesErr).
+   *  - RESP_SENT: admin sends, DM sends, and live typed RESP_SENT waiters
+   *    (their ack slots, `takesSent`). */
+  private noteReplyDropped(code: number, errorCode?: number): void {
+    const acks = this.pendingAcks;
+    const admin = this.rt.adminCorr.adminSentQueue;
+    const dm = this.rt.dm.dmSendQueue;
+    if (code === RESP.OK) {
+      markNextReplyMaybeTaken(acks.filter((e) => !e.errOnly));
+    } else if (code === RESP.ERR) {
+      const lookups = contactByKeyTakesErr(errorCode) ? this.rt.contactsIter.pendingContactByKey : [];
+      markNextReplyMaybeTaken(acks, admin, dm, lookups);
+    } else if (code === RESP.SENT) {
+      // A typed waiter's tombstone lets a RESP_SENT go on to the queues
+      // (onPacket's step 0) rather than dropping it, so only a live one can
+      // be the waiter the dropped reply belonged to.
+      markNextReplyMaybeTaken(
+        acks.filter((e) => e.takesSent && !e.tombstone),
+        admin,
+        dm,
+      );
+    }
   }
 
   private onTransportState = (state: TransportState): void => {
@@ -1115,15 +1185,30 @@ export class MeshCoreSession {
   private tearDownConnection(reason: string): void {
     this.log.info(reason);
     this.connectionGen += 1;
+    // GPS operations still queued fail without writing (their connection is
+    // gone); the next connection's queue doesn't wait on this one's.
+    resetGpsQueue(this.ctx);
     // The next connection may be to an upgraded (or different) radio.
     this.rt.link.firmwareVerCode = 0;
-    setGpsCapability(this.ctx, undefined);
+    this.rt.link.generation += 1;
+    // A probe still in flight sees its slot gone and sets nothing.
+    this.rt.link.companionCliProbe = null;
+    this.rt.link.companionCliProbeWait = null;
+    // Both capabilities learned by asking the radio go with it, in one
+    // `deviceCapabilities`.
+    const caps = this.state.getDeviceCapabilities();
+    if (caps.gps !== undefined || caps.companionCli !== undefined) {
+      const { gps: _gps, companionCli: _cli, ...rest } = caps;
+      this.state.setDeviceCapabilities(rest);
+      this.events.emit('deviceCapabilities', rest);
+    }
     // The teardown below frees the probe's slots.
     this.gpsProbe = null;
     // No reply from the old link can come now.
     this.rt.replyOrder.orphanedReplies = 0;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
+    this.settingsPollAnchor = null;
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
     resetDrain(this.ctx);
     // Likewise for the four RX-side correlation buffers. Anything we sent
@@ -1240,29 +1325,40 @@ export class MeshCoreSession {
   }
 
   /** A command stamped `seq` was answered. The radio answers in order, so if
-   *  it was written after the handshake's GPS probe, the probe's reply is no
-   *  longer coming: free the probe's slots now, in this frame's turn, so a
+   *  it was written after the handshake's GPS or companion CLI probe, that
+   *  probe's reply is no longer coming: free the probe's slots now, in this frame's turn, so a
    *  RESP_ERR later in the same transport read reaches the command it
    *  answers, and end a given-up probe's hold on custom-vars reads. While an
    *  orphaned reply may still come, the answer may be that one instead, so
    *  the probe's reply may still come too: it is counted as orphaned (a
    *  given-up probe already was). */
   private noteLaterAnswer(seq: number): void {
+    // Whether this answer may be an orphaned reply rather than the command's.
+    const doubtful = this.rt.replyOrder.orphanedReplies > 0;
+    const cli = this.rt.link.companionCliProbeWait;
+    if (cli && seq > cli.seq) {
+      this.rt.link.companionCliProbeWait = null;
+      // Its RESP_ERR would find no slot to drop it (a late CLI reply is
+      // dropped by its tag).
+      if (doubtful) noteReplyOrphaned(this);
+      cli.abort(new Error('companion CLI probe reply lost'));
+    }
     const probe = this.gpsProbe;
     if (!probe || seq <= probe.seq) return;
     // Once only: the probe stays set until its promise settles, so a second
     // answer in the same transport read finds it again.
-    if (!probe.gaveUp && !probe.released && this.rt.replyOrder.orphanedReplies > 0) noteReplyOrphaned(this);
+    if (!probe.gaveUp && !probe.released && doubtful) noteReplyOrphaned(this);
     probe.released = true;
     probe.abort(new Error('GET_CUSTOM_VARS reply lost'));
     if (probe.gaveUp) this.gpsProbe = null;
   }
 
   /** Remove the ack entry at `i` and settle it with `result`. A tombstone
-   *  drops the answer instead; the next waiter that `canTake` it would have
-   *  received it otherwise, so that waiter is marked `replyMaybeTaken`.
-   *  `onDropped` replaces that marking for a RESP_ERR, which can also answer
-   *  an admin send, a DM send or a lookup written after this waiter. */
+   *  drops the answer instead and calls `onDropped`, where a RESP_OK or
+   *  RESP_ERR is reported to noteReplyDropped. Without `onDropped` (a typed
+   *  frame that also answers ack waiters), the next waiter that `canTake` it
+   *  would have received it otherwise, so that waiter is marked
+   *  `replyMaybeTaken`. */
   private takeAck(i: number, result: AckResult, canTake: (e: PendingAck) => boolean, onDropped?: () => void): void {
     const [entry] = this.pendingAcks.splice(i, 1);
     clearTimeout(entry.timer);
@@ -1366,25 +1462,61 @@ export class MeshCoreSession {
   }
 
   /** (Re)arm the shared settings poll from the current subscribers: no timer
-   *  without subscribers or a connection, otherwise the shortest interval. */
+   *  without subscribers or a connection, otherwise the shortest interval.
+   *  The timer keeps its phase: adding or removing a subscriber leaves it
+   *  alone unless the shortest interval changes, and then (or when a first
+   *  subscriber arrives) the next tick is due one new period after the last
+   *  tick on this connection, at once if that has passed. */
   private syncSettingsPoll(): void {
-    this.stopSettingsPoll();
-    if (!this.connected || this.settingsWatchers.size === 0) return;
+    if (!this.connected || this.settingsWatchers.size === 0) {
+      this.stopSettingsPoll();
+      return;
+    }
     const ms = Math.min(...Array.from(this.settingsWatchers, (w) => w.intervalMs));
-    this.settingsTimer = setInterval(() => void this.pollRadioSettings(), ms);
+    if (this.settingsTimer && ms === this.settingsPollMs) return;
+    this.stopSettingsPoll();
+    this.settingsPollMs = ms;
+    // Monotonic clock: a wall-clock correction must not move the next tick.
+    this.settingsPollAnchor ??= performance.now();
+    this.armSettingsTick(Math.max(0, this.settingsPollAnchor + ms - performance.now()));
+  }
+
+  private armSettingsTick(delayMs: number): void {
+    this.settingsTimer = setTimeout(() => {
+      this.settingsPollAnchor = performance.now();
+      this.armSettingsTick(this.settingsPollMs);
+      void this.pollRadioSettings();
+    }, delayMs);
   }
 
   private stopSettingsPoll(): void {
     if (this.settingsTimer) {
-      clearInterval(this.settingsTimer);
+      clearTimeout(this.settingsTimer);
       this.settingsTimer = null;
     }
   }
 
   private async pollRadioSettings(): Promise<void> {
     // Stay out of the way of the handshake and other device-sync operations.
-    if (!this.isCommandable() || this.syncOps > 0) return;
+    if (!this.isCommandable() || this.syncOps > 0 || this.settingsPollQueued) return;
     const gen = this.connectionGen;
+    // A GPS operation: it runs after any GPS write in flight, so its read
+    // can't be folded ahead of (or behind) a write the radio applied around
+    // it. One tick at a time waits in the queue.
+    this.settingsPollQueued = true;
+    try {
+      await queueGpsOp(this.ctx, () => this.pollRadioSettingsNow(gen));
+    } finally {
+      this.settingsPollQueued = false;
+    }
+  }
+
+  private async pollRadioSettingsNow(gen: number): Promise<void> {
+    // Re-checked after the wait: the link may have gone, a sync started, or
+    // the last subscriber stopped watching.
+    if (gen !== this.connectionGen || !this.isCommandable() || this.syncOps > 0 || this.settingsWatchers.size === 0) {
+      return;
+    }
     if (this.gpsProbe?.gaveUp) {
       // The handshake's GPS probe was given up on and its reply may still
       // come. A custom-vars read now could take that reply, leaving the hold
@@ -1418,8 +1550,10 @@ export class MeshCoreSession {
    *  extra traffic. Each tick sends CMD_GET_CUSTOM_VARS; `customVars` is
    *  emitted on every reply, `gpsConfig` only when the value changed. Ticks are
    *  skipped while the handshake or another device-sync is in flight. One timer
-   *  is shared by all subscribers (shortest interval wins); it stops on
-   *  disconnect and resumes on reconnect while subscribers remain.
+   *  is shared by all subscribers (shortest interval wins) and keeps its
+   *  phase as subscribers come and go: a new subscriber's first tick is due
+   *  one interval after the last tick, not one interval after it subscribed.
+   *  It stops on disconnect and resumes on reconnect while subscribers remain.
    *
    *  @param opts.intervalMs Poll period, default 60 s, floor 10 s.
    *  @returns A stop function; calling it more than once is a no-op. */
@@ -1588,6 +1722,21 @@ export class MeshCoreSession {
       await probeWrite;
       await sleep(WRITE_GAP_MS);
       live();
+      // Tell companion CLI 1.18 from 1.19 (both ver code 14): `get ble.name`
+      // sets DeviceCapabilities.companionCli. Only on ver code 14+, which the
+      // RESP_DEVICE_INFO answered ahead of the auto-add read above has set. Not
+      // awaited: the reply (RESP_CLI_REPLY, matched on its tag) lands before
+      // RESP_CONTACTS_START, as the radio answers in order, so before phase
+      // 'done'. It never rejects; a failed probe leaves the capability
+      // undefined, and setCompanionTzOffset asks again when it needs to know.
+      // Like the GPS probe, it gives up its reply slots once a later
+      // command's answer shows its reply was lost (noteLaterAnswer), so it
+      // can't hold the oldest RESP_ERR slot for its whole timeout.
+      if (this.rt.link.firmwareVerCode >= companionCli.LOCAL_CLI_MIN_VER) {
+        void companionCli.probeCompanionCli(this.ctx);
+        await sleep(WRITE_GAP_MS);
+        live();
+      }
       // Kick the contact iterator FIRST so RESP_CONTACTS_START gives us the
       // contact total before we start incrementing channel progress, and so
       // RESP_CONTACT × N can stream in via onPacket while the channel loop
@@ -1746,10 +1895,14 @@ export class MeshCoreSession {
   }
 
   /** Send a DM with retry + flood fallback, mirroring the official client's
-   *  behavior. Text sendDmText would refuse is refused up front. */
+   *  behavior. Text sendDmText would refuse is refused up front. A `stop()`
+   *  ends the retries at once: the call resolves `ok: false` with error
+   *  `session stopped`, the message goes 'failed' if nothing failed it
+   *  already, and no further attempt is written, even after a later
+   *  `start()`. */
   async sendDmTextWithRetry(contactKey: string, text: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
     if (!this.started) return { ok: false, error: SESSION_NOT_STARTED };
-    return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId);
+    return directMessages.sendDmTextWithRetry(this.ctx, contactKey, text, messageId, { signal: this.runAbort.signal });
   }
 
   // ---- Path management ---------------------------------------------------
@@ -1766,6 +1919,14 @@ export class MeshCoreSession {
     contactKey: string,
     outPathHex: string,
     opts: { manual: boolean; preferDirect?: boolean } = { manual: true },
+  ): Promise<void> {
+    return this.withContactRecordLock(contactKey, () => this.setContactPathLocked(contactKey, outPathHex, opts));
+  }
+
+  private async setContactPathLocked(
+    contactKey: string,
+    outPathHex: string,
+    opts: { manual: boolean; preferDirect?: boolean },
   ): Promise<void> {
     const state = this.state;
     const contact = state.getContact(contactKey);
@@ -1835,6 +1996,10 @@ export class MeshCoreSession {
   /** Commit a discovered contact to the radio's store (CMD_ADD_UPDATE_CONTACT).
    *  Awaits the radio's RESP_OK/ERR before marking the contact on-radio. */
   async addContactToRadio(publicKeyHex: string): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.addContactToRadioLocked(publicKeyHex));
+  }
+
+  private async addContactToRadioLocked(publicKeyHex: string): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1885,6 +2050,10 @@ export class MeshCoreSession {
    *  with ProtocolError when it refuses. Discovered-only contacts update
    *  locally. */
   async setContactFavourite(publicKeyHex: string, favourite: boolean): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.setContactFavouriteLocked(publicKeyHex, favourite));
+  }
+
+  private async setContactFavouriteLocked(publicKeyHex: string, favourite: boolean): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1917,35 +2086,130 @@ export class MeshCoreSession {
    *  in the discovered pool. On success, emits `contactUpserted` + `contacts`
    *  (on-radio contacts) and `discovered`. */
   async setContactTelemetryPerms(contactKey: string, perms: TelemetryPerms): Promise<boolean> {
+    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
+    return this.writeContactFlags(
+      'setContactTelemetryPerms',
+      contactKey,
+      (flags) => flagsWithTelemetryPerms(flags, next),
+      (contact) => ({ ...contact, telemetryPerms: next }),
+    );
+  }
+
+  /** Grant or revoke a contact's permission to run this radio's CLI over the
+   *  air (contact flags bit 4, companion firmware 1.18+). With it set, the radio
+   *  runs a CLI command from that contact itself and replies with the output;
+   *  without it the command reaches the app as a message instead. This hands the
+   *  contact admin control of the radio, so grant it deliberately.
+   *  `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  Writes and resolves like {@link setContactTelemetryPerms}: the other flag
+   *  bits (favourite, telemetry permissions) are kept; an on-radio contact is
+   *  rewritten with CMD_ADD_UPDATE_CONTACT and resolves true on RESP_OK, false
+   *  on RESP_ERR / timeout / no radio; a discovered-only contact updates locally
+   *  and the bit goes to the radio when it is added. Throws UnknownContactError
+   *  for a key not in the discovered pool. */
+  async setContactRemoteCli(contactKey: string, allowed: boolean): Promise<boolean> {
+    return this.writeContactFlags(
+      'setContactRemoteCli',
+      contactKey,
+      (flags) => flagsWithRemoteCli(flags, allowed),
+      (contact) => ({ ...contact, remoteCliAllowed: allowed }),
+    );
+  }
+
+  /** Shared body of the contact-flag setters: rewrite the flags byte with
+   *  `patchFlags` (on the radio for an on-radio contact, locally otherwise),
+   *  then mirror it into the discovered row and, via `patchContact`, the
+   *  contact list. */
+  private writeContactFlags(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
+    return this.withContactRecordLock(
+      contactKey,
+      () => this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
+      async (reason) => {
+        this.log.warn(`${op} not sent: ${reason}`);
+        return false;
+      },
+    );
+  }
+
+  private async writeContactFlagsLocked(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
     const publicKeyHex = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
       throw new UnknownContactError(publicKeyHex);
     }
-    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
-    const flags = flagsWithTelemetryPerms(row.flags, next);
+    const flags = patchFlags(row.flags);
     if (row.on_radio !== 0) {
       if (!this.isCommandable()) return false;
       let ack: AckResult;
       try {
         ack = await this.writeContactRecord(row, { flags });
       } catch (err) {
-        this.log.warn(`setContactTelemetryPerms write failed: ${(err as Error).message}`);
+        this.log.warn(`${op} write failed: ${(err as Error).message}`);
         return false;
       }
       if (!ack.ok) {
         this.log.warn(
-          `setContactTelemetryPerms not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
+          `${op} not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
         );
         return false;
       }
     }
     this.state.discovered.setFlags(publicKeyHex, flags);
     const existing = this.state.getContact(`c:${publicKeyHex}`);
-    if (existing) upsertContact(this.ctx, { ...existing, telemetryPerms: next });
+    if (existing) upsertContact(this.ctx, patchContact(existing));
     emitDiscovered(this.ctx);
     return true;
+  }
+
+  /** Run `fn` after every earlier full-record rewrite of the same contact has
+   *  settled. CMD_ADD_UPDATE_CONTACT replaces the whole record, built from the
+   *  discovered row as it was when the write started, and local state catches
+   *  up only on the radio's OK. Two overlapping rewrites would each carry the
+   *  other's old bits, so a revoked permission (remote CLI, say) could come
+   *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  A call queued on one connection does not run on another: if the link was
+   *  torn down (a disconnect, or stop()) while it waited, it runs `stale`
+   *  instead of `fn` (default: reject with `reason`), so it can't land on a
+   *  reconnected or restarted session after the writes queued ahead of it
+   *  failed. Like requestCustomVars, which refuses to send across a
+   *  connection change for the same reason. */
+  private async withContactRecordLock<T>(
+    contactKey: string,
+    fn: () => Promise<T>,
+    stale: (reason: string) => Promise<T> = (reason) => Promise.reject(new Error(reason)),
+  ): Promise<T> {
+    const key = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
+    const startGen = this.startGen;
+    const connectionGen = this.connectionGen;
+    const prev = this.contactRecordLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => mine);
+    this.contactRecordLocks.set(key, tail);
+    await prev;
+    try {
+      if (startGen !== this.startGen) return await stale(SESSION_NOT_STARTED);
+      if (connectionGen !== this.connectionGen) return await stale('the connection closed before the request was sent');
+      return await fn();
+    } finally {
+      release();
+      if (this.contactRecordLocks.get(key) === tail) this.contactRecordLocks.delete(key);
+    }
   }
 
   /** Rewrite a contact's whole on-radio record (CMD_ADD_UPDATE_CONTACT) and
@@ -1997,7 +2261,9 @@ export class MeshCoreSession {
     this.events.emit('radioSettings', state.getRadioSettings());
   }
 
-  /** Look up a single contact on the radio by public key, or null if absent. */
+  /** Look up a single contact on the radio by public key, or null if absent.
+   *  Never sent alongside a contacts walk: a lookup made while one runs (or is
+   *  queued) is written once it ends, and its 5 s timeout starts then. */
   async getContactByKey(destPublicKeyHex: string): Promise<ContactRecord | null> {
     return getContactByKey(this.ctx, destPublicKeyHex);
   }
@@ -2044,7 +2310,8 @@ export class MeshCoreSession {
 
   /** Actively re-enumerate the radio's contact store (GET_CONTACTS) and resolve
    *  the fresh list once that walk ends. A walk already in flight (a background
-   *  re-sync) is waited out first, then a fresh one runs. Intended for use while
+   *  re-sync) is waited out first, then a fresh one runs, as is any
+   *  getContactByKey lookup still waiting for its answer. Intended for use while
    *  connected; on a dead link it resolves only after the watchdog/request timeout. */
   async getContacts(): Promise<Contact[]> {
     return this.withSyncLock(async () => {
@@ -2322,9 +2589,22 @@ export class MeshCoreSession {
    *  toggle has already taken effect, so a refused interval keeps the previous
    *  `intervalSec` but does not fail the call. The firmware stores any
    *  interval in [0, 86400] (polling at 1s for 0); we clamp to [60, 86400] so
-   *  a stray small value can't keep the GPS polling near continuously. */
+   *  a stray small value can't keep the GPS polling near continuously.
+   *
+   *  Like every GPS operation (see "GPS operations run one at a time" in the
+   *  events-and-state guide), it starts once those already in flight have
+   *  finished; resolves false without writing when the link dropped while it
+   *  waited. */
   async setGpsConfig(cfg: { enabled: boolean; intervalSec: number }): Promise<boolean> {
     if (!this.isCommandable()) return false;
+    const live = this.liveGuard();
+    return queueGpsOp(this.ctx, () => (live() ? this.writeGpsConfig(cfg, live) : Promise.resolve(false)));
+  }
+
+  /** setGpsConfig's writes. `live` is the caller's connection: once it is
+   *  gone, an accepted toggle still resolves true but is neither folded into
+   *  GpsConfig nor followed by the interval write on the next connection. */
+  private async writeGpsConfig(cfg: { enabled: boolean; intervalSec: number }, live: () => boolean): Promise<boolean> {
     const interval = Math.min(86400, Math.max(60, Math.floor(cfg.intervalSec)));
     const ack1 = this.awaitAck();
     try {
@@ -2335,10 +2615,12 @@ export class MeshCoreSession {
       return false;
     }
     if (!(await ack1.promise).ok) return false;
+    if (!live()) return true;
     // The toggle has taken effect on the radio: record it now, whatever
     // happens to the interval.
     foldGpsVars(this.ctx, { gps: cfg.enabled ? '1' : '0' });
     await sleep(WRITE_GAP_MS);
+    if (!live()) return true;
     let ack2: AckResult;
     try {
       ack2 = await this.writeAckedFrame(encodeSetCustomVar('gps_interval', interval));
@@ -2347,7 +2629,7 @@ export class MeshCoreSession {
       return true;
     }
     if (ack2.ok) {
-      foldGpsVars(this.ctx, { gps_interval: String(interval) });
+      if (live()) foldGpsVars(this.ctx, { gps_interval: String(interval) });
     } else {
       this.log.debug(`gps_interval not applied: ${repeaterAdmin.describeErrCode(ack2.errorCode)}`);
     }
@@ -2399,13 +2681,24 @@ export class MeshCoreSession {
    *  ProtocolTimeoutError if the handshake gives up on it, or an Error if the
    *  link drops meanwhile. Once given up on, that read's reply may still come,
    *  so calls keep rejecting ProtocolTimeoutError until it does, the radio
-   *  answers a later command, or the link drops.
+   *  answers a later command, or the link drops. A GPS operation too: it is
+   *  written once GPS writes already in flight have finished, and rejects an
+   *  Error without writing if the link drops while it waits.
    *
    *  @param key Ignored by the firmware, which always returns every setting.
    *    Kept for compatibility. */
   async requestCustomVars(key = ''): Promise<Record<string, string>> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     const gen = this.connectionGen;
+    // A GPS operation: it waits for any GPS write in flight, so its reply is
+    // folded into GpsConfig in the order the radio answered.
+    return queueGpsOp(this.ctx, () => this.readCustomVars(key, gen));
+  }
+
+  private async readCustomVars(key: string, gen: number): Promise<Record<string, string>> {
+    if (gen !== this.connectionGen || !this.isCommandable()) {
+      throw new Error('the connection closed before the request was sent');
+    }
     // While the handshake's probe waits for its reply, a second read can't be
     // told apart from it: if the probe's reply is lost, the probe would take
     // this one's, and if this one were written after the probe gave up, a
@@ -2433,13 +2726,26 @@ export class MeshCoreSession {
    *  (anything else): the firmware starts the GPS for any value but `'0'` yet
    *  persists it as on only for `'1'`. A successful `gps` / `gps_interval`
    *  write also updates GpsConfig and emits `gpsConfig`. Throws when `key` is
-   *  empty or contains `:`, which the firmware uses as the separator. */
+   *  empty or contains `:`, which the firmware uses as the separator. A `gps`
+   *  / `gps_interval` write is a GPS operation: it starts once those already
+   *  in flight have finished, and resolves false without writing when the
+   *  link dropped while it waited. */
   async setCustomVar(key: string, value: string): Promise<boolean> {
     if (key.length === 0 || key.includes(':')) {
       throw new Error(`invalid custom var key ${JSON.stringify(key)}: must be non-empty and contain no ':'`);
     }
     if (!this.isCommandable()) return false;
     const wire = key === 'gps' ? (value === '0' || value === 'false' ? '0' : '1') : value;
+    const live = this.liveGuard();
+    if (key !== 'gps' && key !== 'gps_interval') return this.writeCustomVar(key, wire, live);
+    // A GPS write: queued behind any GPS operation in flight, so GpsConfig
+    // follows the order the radio applied them.
+    return queueGpsOp(this.ctx, () => (live() ? this.writeCustomVar(key, wire, live) : Promise.resolve(false)));
+  }
+
+  /** setCustomVar's write. An accepted value is folded into GpsConfig only
+   *  while the caller's connection (`live`) is still up. */
+  private async writeCustomVar(key: string, wire: string, live: () => boolean): Promise<boolean> {
     let ack: AckResult;
     try {
       ack = await this.writeAckedFrame(encodeSetCustomVar(key, wire));
@@ -2448,7 +2754,7 @@ export class MeshCoreSession {
       return false;
     }
     if (!ack.ok) return false;
-    foldGpsVars(this.ctx, { [key]: wire });
+    if (live()) foldGpsVars(this.ctx, { [key]: wire });
     return true;
   }
 
@@ -2634,7 +2940,11 @@ export class MeshCoreSession {
   // ---- Repeater administration -------------------------------------------
 
   /** Request a status snapshot from a repeater/room/contact. The actual
-   *  snapshot arrives later via PUSH_STATUS_RESPONSE → emit.repeaterStatus(). */
+   *  snapshot arrives later as emit.repeaterStatus(). Sent as
+   *  CMD_SEND_BINARY_REQ (REQ_TYPE_GET_STATUS), so the radio matches the reply
+   *  by its tag: a telemetry push or another reply from the same node can't
+   *  take its place. A PUSH_STATUS_RESPONSE from another app's
+   *  CMD_SEND_STATUS_REQ is still reported. */
   async sendStatusReq(contactKey: string): Promise<{ ok: boolean; error?: string }> {
     return repeaterAdmin.sendStatusReq(this.ctx, contactKey);
   }
@@ -2650,7 +2960,8 @@ export class MeshCoreSession {
    *  `repeaterTelemetry`. Rejects with ProtocolError on RESP_ERR — firmware
    *  without self telemetry answers ERR_CODE_UNSUPPORTED_CMD and the message
    *  says "unsupported" — and ProtocolTimeoutError after `timeoutMs`
-   *  (default `Models.SELF_TELEMETRY_TIMEOUT_MS`). */
+   *  (default `Models.SELF_TELEMETRY_TIMEOUT_MS`). Throws RangeError, before
+   *  sending, unless `timeoutMs` is a number from 0 to 2147483647. */
   async requestSelfTelemetry(opts: { timeoutMs?: number } = {}): Promise<Buffer> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return repeaterAdmin.requestSelfTelemetry(this.ctx, opts.timeoutMs);
@@ -2679,7 +2990,8 @@ export class MeshCoreSession {
    *  command answers ERR_CODE_UNSUPPORTED_CMD and the message says
    *  "unsupported"), ProtocolTimeoutError after `timeoutMs` (default
    *  `Models.LOCAL_CLI_TIMEOUT_MS`), `signal.reason` on abort, or an Error when
-   *  no radio is attached. */
+   *  no radio is attached. Throws RangeError before sending unless
+   *  `timeoutMs` is a number from 0 to 2147483647. */
   async runCli(command: string, opts: companionCli.LocalCliOptions = {}): Promise<string> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.runCli(this.ctx, command, opts);
@@ -2689,19 +3001,23 @@ export class MeshCoreSession {
    *  precision the radio prints (1.19 keeps fractions: 5.125 reads back as
    *  5.1; 1.18 keeps whole hours). The typed companion CLI helpers run over
    *  `runCli` and reject `Errors.CompanionCliError` on an error reply
-   *  (`unknownCommand` when the firmware or board lacks the key) or one they
-   *  can't parse. */
+   *  (`unknownCommand` when the firmware or board lacks the key, `unsupported`
+   *  when the board lacks the hardware behind it) or one they can't parse. */
   async getCompanionTzOffset(): Promise<number> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.getTzOffset(this.ctx);
   }
 
-  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). A fractional
-   *  offset is read back: 1.18 keeps whole hours, so it rejects
-   *  `Errors.CompanionCliError` there (the radio then holds the truncated
-   *  value). Fractional offsets need firmware 1.19+, which stores a float32
-   *  and prints it to one decimal (two for odd quarter hours); the read-back
-   *  must match that print. The session's calls run one at a time. */
+  /** `set tz.offset <hours>`, -12..14 (RangeError otherwise). Fractional
+   *  offsets need firmware 1.19+: on a radio whose
+   *  `DeviceCapabilities.companionCli` is `'1.18'` (probed with `get ble.name`
+   *  first if not yet known) one rejects `Errors.CompanionCliError` without
+   *  being sent. Otherwise it is written and read back; 1.19 stores a float32
+   *  and prints it to one decimal (two for odd quarter hours), and the
+   *  read-back must match that print. Should the probe fail and the radio be
+   *  1.18 after all, the read-back rejects (the radio then holds the
+   *  truncated value). The session's calls run one at a time; one whose link
+   *  drops before it writes rejects rather than writing on the next one. */
   async setCompanionTzOffset(hours: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setTzOffset(this.ctx, hours);
@@ -2726,14 +3042,16 @@ export class MeshCoreSession {
   }
 
   /** `get adc.multiplier` (1.19+): the battery ADC multiplier. Rejects
-   *  `Errors.CompanionCliError` ("Error: unsupported") on a board without one. */
+   *  `Errors.CompanionCliError` with `unsupported: true` ("Error: unsupported")
+   *  on a board without an adjustable ADC. */
   async getCompanionAdcMultiplier(): Promise<number> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.getAdcMultiplier(this.ctx);
   }
 
   /** `set adc.multiplier <value>` (1.19+), 0..10; 0 returns to the board
-   *  default. */
+   *  default. Rejects `Errors.CompanionCliError` with `unsupported: true` on a
+   *  board without an adjustable ADC. */
   async setCompanionAdcMultiplier(value: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
     return companionCli.setAdcMultiplier(this.ctx, value);
@@ -2759,10 +3077,12 @@ export class MeshCoreSession {
     return companionCli.getGpsStatus(this.ctx);
   }
 
-  /** `gps on` / `gps off`. */
+  /** `gps on` / `gps off`. On success, updates GpsConfig.enabled and emits
+   *  `gpsConfig` when it changed. A GPS operation: it runs once those already
+   *  in flight have finished. */
   async setCompanionGpsEnabled(on: boolean): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsEnabled(this.ctx, on);
+    return companionCli.setGpsEnabled(this.ctx, on, { live: this.liveGuard() });
   }
 
   /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -2771,10 +3091,12 @@ export class MeshCoreSession {
     return companionCli.getGpsPeriod(this.ctx);
   }
 
-  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on. */
+  /** `gps period <seconds>`; 0 = continuous. Also turns GPS on, so on success
+   *  GpsConfig.enabled becomes true (`gpsConfig` emitted when it changed). A
+   *  GPS operation: it runs once those already in flight have finished. */
   async setCompanionGpsPeriod(seconds: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsPeriod(this.ctx, seconds);
+    return companionCli.setGpsPeriod(this.ctx, seconds, { live: this.liveGuard() });
   }
 
   /** `gps firstfix`: first-fix timeout in seconds; 0 = no limit. */
@@ -2888,7 +3210,9 @@ export class MeshCoreSession {
    *  aborts the wait: the promise rejects with `signal.reason` (an AbortError
    *  for a plain `abort()`) and a late reply is dropped. Rejects with
    *  ProtocolError when the radio refuses to send (RESP_ERR NOT_FOUND: the
-   *  contact isn't on the radio; TABLE_FULL: the send failed). */
+   *  contact isn't on the radio; TABLE_FULL: the send failed), and with
+   *  RangeError, before sending, unless `opts.timeoutMs` is a number from 0
+   *  to 2147483647. */
   async sendBinaryRequest(
     contactKey: string,
     reqData: Buffer,
@@ -2910,8 +3234,10 @@ export class MeshCoreSession {
    *  (`reboot`, `poweroff`, `clkreboot`, `start ota`) — those resolve `''` as
    *  soon as the radio confirms the send. `timeoutMs` and `signal` bound the
    *  wait; the defaults are `Models.CLI_REPLY_TIMEOUT_MS` and
-   *  `Models.ADMIN_SENT_TIMEOUT_MS`. A command with a control character other
-   *  than tab, LF or CR rejects up front: firmware ≥ v1.19 drops it unanswered. */
+   *  `Models.ADMIN_SENT_TIMEOUT_MS`; a `timeoutMs` that is not a number from 0
+   *  to 2147483647 rejects with RangeError before sending. A command with a
+   *  control character other than tab, LF or CR rejects up front: firmware
+   *  ≥ v1.19 drops it unanswered. */
   async repeaterSendCli(contactKey: string, command: string, opts: repeaterAdmin.RepeaterCliOptions = {}): Promise<string> {
     this.assertStarted();
     return repeaterAdmin.repeaterSendCli(this.ctx, contactKey, command, opts);
@@ -2936,7 +3262,10 @@ export class MeshCoreSession {
    *  checked once a minute; each push fires `telemetryPush`. Resolves the
    *  grant (lifetime, scope region). The subscription lasts the granted time
    *  (at most 1 h on a repeater); pass `autoRenew: true` to have the session
-   *  re-subscribe before it lapses, otherwise call this again. Either way
+   *  re-subscribe before it lapses, otherwise call this again. An app that
+   *  serialises its mesh requests behind a lock passes
+   *  `autoRenew: { acquire }` (`Features.AutoRenewOptions`) so each renewal
+   *  waits for that lock. Either way
    *  `telemetrySubscriptionEnded` fires when the session stops tracking it.
    *
    *  Requests to one node go out one at a time: a call made while another
@@ -2944,13 +3273,17 @@ export class MeshCoreSession {
    *  its turn.
    *
    *  Rejects with RangeError for a lifetime under 1 s, a `replyTimeoutMs`
-   *  that isn't a number from 0 to 2147483647, or min deltas the node
+   *  that isn't a number from 0 to 2147483647, TypeError for an `autoRenew`
+   *  object without an `acquire` function, or min deltas the node
    *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
    *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
-   *  region configured), a timeout when it never answers (a guest login, or
-   *  firmware without subscriptions), the disconnect reason when the link
-   *  drops first, and an Error, before sending, when no radio is attached
-   *  (including after `stop()`). */
+   *  region configured), `Errors.TelemetryNoReplyError` when it never answers
+   *  (a guest login, a repeater before 1.19, or a lost packet: nothing tells
+   *  them apart), the disconnect reason when the link drops first, and,
+   *  before sending, `Errors.TelemetryPushesUnsupportedError` when the
+   *  companion's firmware ver code is below 14 (before v1.18, which drops
+   *  pushes) and an Error when no radio is attached (including after
+   *  `stop()`). */
   async subscribeTelemetry(
     contactKey: string,
     opts: telemetrySubscriptions.SubscribeTelemetryOptions,
@@ -2961,8 +3294,11 @@ export class MeshCoreSession {
 
   /** Cancel a node's telemetry subscription (REQ_TYPE_UNSUBSCRIBE). Sent even
    *  when the session tracks none, after any request to the node still
-   *  awaiting its reply. Rejects with RangeError for a bad `replyTimeoutMs`
-   *  (as subscribeTelemetry), when the node doesn't answer, and with an
+   *  awaiting its reply. Once acknowledged, it also ends leases an earlier
+   *  connection or process left on the node (see `guardTelemetryPushLeases`).
+   *  Rejects with RangeError for a bad `replyTimeoutMs` (as
+   *  subscribeTelemetry), with `Errors.TelemetryNoReplyError` when the node
+   *  doesn't answer, and with an
    *  Error, before sending, when no radio is attached (including after
    *  `stop()`); an abort before the request goes out changes nothing. */
   async unsubscribeTelemetry(
@@ -2981,6 +3317,32 @@ export class MeshCoreSession {
   /** Every live telemetry subscription. */
   getTelemetrySubscriptions(): TelemetrySubscription[] {
     return telemetrySubscriptions.listTelemetrySubscriptions(this.ctx);
+  }
+
+  /** Every push tag a node may still be pushing under: live subscriptions,
+   *  leases a subscribe may have started without its grant arriving, and
+   *  tags kept guarded after an unsubscribe, a disconnect or
+   *  {@link guardTelemetryPushLeases}, each with when its lease ends. A node
+   *  keeps its lease (up to 1 h on a repeater) after the app exits, so save
+   *  this before exiting and hand it to `guardTelemetryPushLeases` in the
+   *  next session. Works with no radio attached, and after `stop()`. */
+  getTelemetryPushLeases(): TelemetryPushLease[] {
+    return telemetryPushes.listTelemetryPushLeases(this.ctx);
+  }
+
+  /** Guard push tags an earlier session handed out (as saved from
+   *  {@link getTelemetryPushLeases}), e.g. at startup before logging in: until
+   *  each lease ends, plus 5 min, a push under one that the radio reports as
+   *  a login reply rejects that login with `Errors.TelemetryPushAsLoginError`
+   *  instead of passing as one, as for this session's own tags after a
+   *  disconnect. A new subscription never picks one of them as its tag, and
+   *  an acknowledged `unsubscribeTelemetry` to the node ends their leases.
+   *  Pushes under them are not routed: subscribe again to get
+   *  `telemetryPush` events. Leases already over are skipped. Throws
+   *  RangeError, applying nothing, when an entry is malformed. Needs no
+   *  radio; emits nothing. */
+  guardTelemetryPushLeases(leases: Iterable<TelemetryPushLease>): void {
+    telemetryPushes.guardTelemetryPushLeases(this.ctx, leases);
   }
 }
 

@@ -1,6 +1,6 @@
-import { withoutCommands } from '@andyshinn/meshcore-mock-radio';
+import { type MockRadio, withoutCommands } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect, onTestFinished, vi } from 'vitest';
-import { Errors, MeshCoreSession, Protocol } from '../../../src/index.js';
+import { Errors, MeshCoreSession, Models, Protocol } from '../../../src/index.js';
 import { drive } from './support/drive';
 import { advanceUntil, connect, settle, test } from './support/mockRadio';
 
@@ -8,6 +8,10 @@ import { advanceUntil, connect, settle, test } from './support/mockRadio';
 // v1.18 (FIRMWARE_VER_CODE 14; upstream companion-v1.19.0
 // examples/companion_radio/MyMesh.cpp:1107-1120, CLI table MyMesh::handleCommand
 // :2070-2390). Nothing goes on the air.
+
+/** CLI replies the radio has written so far, the handshake's 1.18/1.19
+ *  probe (`get ble.name`) included. */
+const cliRepliesOut = (radio: MockRadio) => radio.frameLog.ofType('CLI_REPLY', 'out').length;
 
 // fw-1.19 is the mock's default profile, but the block pins it so a
 // MOCK_PROFILE=fw-1.18 run still tests 1.19 here (tz.offset format, ble.name).
@@ -74,9 +78,10 @@ describe('runCli on fw-1.19', () => {
 
   test('reboot rejects when the link drops: the radio reboots without replying', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
+    const replies = cliRepliesOut(radio); // the handshake's 1.18/1.19 probe
     // board.reboot() does not return (fw: MyMesh.cpp:2096-2099), so no CLI_REPLY.
     await expect(drive(session.runCli('reboot'))).rejects.toThrow('transport disconnected');
-    expect(radio.frameLog.ofType('CLI_REPLY', 'out')).toHaveLength(0);
+    expect(cliRepliesOut(radio)).toBe(replies);
   });
 
   test('matches back-to-back commands to their replies in order', async ({ radio, transport }) => {
@@ -91,6 +96,7 @@ describe('runCli on fw-1.19', () => {
     transport,
   }) => {
     const { session } = await connect({ radio, transport });
+    const replies = cliRepliesOut(radio);
     // Hold the first reply back past its timeout; the radio keeps replies in
     // order, so the second command's reply arrives right behind it.
     transport.faults.replyTo('RUN_CLI_COMMAND', { delay: '2s' });
@@ -100,7 +106,7 @@ describe('runCli on fw-1.19', () => {
     await expect(drive(session.runCli('ver'))).resolves.toBe(
       `${world.profile.fwVersion} (Build: ${world.profile.buildDate})`,
     );
-    expect(radio.frameLog.ofType('CLI_REPLY', 'out')).toHaveLength(2);
+    expect(cliRepliesOut(radio)).toBe(replies + 2);
   });
 });
 
@@ -136,6 +142,91 @@ describe('runCli on a ver code 14 build without the command', () => {
     expect(err).toBeInstanceOf(Errors.ProtocolError);
     expect((err as Errors.ProtocolError).errorCode).toBe(Protocol.ERR_CODE.UNSUPPORTED_CMD);
     expect((err as Error).message).toContain('unsupported');
+  });
+});
+
+/** The 1.18/1.19 probe's command as the radio receives it (with its tag). */
+const probeCommand = expect.stringMatching(/^..\|get ble\.name$/);
+
+// DeviceCapabilities.companionCli: 1.18 and 1.19 both report ver code 14, so
+// the handshake asks `get ble.name` (a 1.19 key).
+describe('companion CLI 1.18 / 1.19 capability', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test("fw-1.19 reads '1.19' by phase done", async ({ radio, transport }) => {
+    const { session, events } = await connect({ radio, transport }, { until: 'done' });
+    expect(session.state.getDeviceCapabilities().companionCli).toBe('1.19');
+    expect(events.of('deviceCapabilities').at(-1)?.[0]).toMatchObject({ companionCli: '1.19' });
+    expect(radio).toHaveReceivedCommand('RUN_CLI_COMMAND', { command: probeCommand });
+  });
+
+  // The radio answers in order, so once GET_CONTACTS (written after the
+  // probe) is answered the probe's reply is known lost, and it must stop
+  // holding the oldest RESP_ERR slot.
+  test('a lost probe reply does not hold up the next refusal', async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    const started = Date.now();
+    const { session } = await connect({ radio, transport });
+    expect(Date.now() - started).toBeLessThan(Models.LOCAL_CLI_TIMEOUT_MS);
+    expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
+    // No GPS on this board, so the radio refuses at once.
+    const asked = Date.now();
+    await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
+    expect(radio).toHaveResponded('ERR');
+    expect(Date.now() - asked).toBeLessThan(1_000);
+  });
+
+  test('a probe a setter started during the handshake gives up its slots too', async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    let tz: Promise<unknown> | undefined;
+    const { session } = await connect(
+      { radio, transport },
+      {
+        beforeStart: (s) =>
+          s.events.on('deviceInfo', () => {
+            tz ??= s.setCompanionTzOffset(5.5).catch((e: unknown) => e);
+          }),
+      },
+    );
+    expect(tz).toBeDefined();
+    // The setter's probe went out first; the handshake shared it.
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => f.frame.command.slice(3))[0]).toBe('get ble.name');
+    const asked = Date.now();
+    await expect(drive(session.setCustomVar('gps', '1'))).resolves.toBe(false);
+    expect(Date.now() - asked).toBeLessThan(1_000);
+    await drive(tz as Promise<unknown>);
+  });
+
+  test('a disconnect clears it; the reconnect asks again', async ({ radio, transport }) => {
+    const { session, events } = await connect({ radio, transport });
+    events.clear();
+    transport.faults.disconnect();
+    await settle(100);
+    expect('companionCli' in session.state.getDeviceCapabilities()).toBe(false);
+    expect(events.of('deviceCapabilities')).toHaveLength(1);
+    transport.reconnect();
+    await advanceUntil(() => session.getSyncProgress().phase === 'done', { what: 'the reconnect handshake' });
+    expect(session.state.getDeviceCapabilities().companionCli).toBe('1.19');
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in')).toHaveLength(2);
+  });
+
+  describe('on fw-1.18', () => {
+    test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
+
+    test("reads '1.18'", async ({ radio, transport }) => {
+      const { session } = await connect({ radio, transport }, { until: 'done' });
+      expect(session.state.getDeviceCapabilities().companionCli).toBe('1.18');
+    });
+  });
+
+  describe('on fw-1.17', () => {
+    test.override({ mockRadioOptions: { profile: 'fw-1.17' } });
+
+    test('sends no probe and leaves it undefined', async ({ radio, transport }) => {
+      const { session } = await connect({ radio, transport });
+      expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
+      expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in')).toHaveLength(0);
+    });
   });
 });
 
@@ -179,31 +270,95 @@ describe('typed companion CLI helpers on fw-1.19', () => {
       name: 'CompanionCliError',
       reply: 'Error: unsupported',
       unknownCommand: false,
+      unsupported: true,
     });
-    await expect(drive(session.getCompanionBuzzer())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.setCompanionAdcMultiplier(2))).rejects.toMatchObject({
+      command: 'set adc.multiplier 2',
+      reply: 'Error: unsupported',
+      unsupported: true,
+    });
+    await expect(drive(session.getCompanionBuzzer())).rejects.toMatchObject({ unknownCommand: true, unsupported: false });
     await expect(drive(session.getCompanionGpsStatus())).rejects.toMatchObject({
       reply: 'Error, gps provider not found',
+      unknownCommand: false,
+      unsupported: false,
     });
     await expect(drive(session.getCompanionGpsPeriod())).resolves.toBe(0);
+  });
+
+  // The mock has no GPS board (andyshinn/meshcore-mock-radio#74), so only the
+  // refused path runs here; a successful `gps on|off|period N` updating
+  // GpsConfig is unit-tested in tests/features/companionCliHelpers.test.ts.
+  test('a refused gps on / gps period leaves GpsConfig alone', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    const before = session.state.getGpsConfig();
+    const emitted: unknown[] = [];
+    session.events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await expect(drive(session.setCompanionGpsEnabled(true))).rejects.toMatchObject({
+      reply: 'Error, gps toggle not found',
+    });
+    await expect(drive(session.setCompanionGpsPeriod(600))).rejects.toMatchObject({
+      reply: 'Error, gps provider not found',
+    });
+    expect(session.state.getGpsConfig()).toEqual(before);
+    expect(emitted).toEqual([]);
   });
 });
 
 describe('typed companion CLI helpers on fw-1.18', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
 
-  test('a fractional tz.offset is detected as truncated', async ({ radio, transport }) => {
+  test('a fractional tz.offset is refused before it is sent', async ({ radio, transport }) => {
+    const { session } = await connect({ radio, transport });
+    expect(session.state.getDeviceCapabilities().companionCli).toBe('1.18');
+    const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.CompanionCliError);
+    expect((err as Error).message).toMatch(/whole hours only.*not sent/);
+    expect(radio).not.toHaveReceivedCommand('RUN_CLI_COMMAND', { command: expect.stringMatching(/set tz\.offset/) });
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(0);
+    await drive(session.setCompanionTzOffset(-3));
+    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(-3);
+  });
+
+  test("probes on demand when the handshake's probe got no reply", async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    const { session } = await connect({ radio, transport }, { until: 'done' });
+    // GET_CONTACTS, written after the probe, was answered: the probe's reply
+    // is known lost, so it has already given up.
+    expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
+    const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/whole hours only.*not sent/);
+    expect(session.state.getDeviceCapabilities().companionCli).toBe('1.18');
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => f.frame.command.slice(3))).toEqual([
+      'get ble.name',
+      'get ble.name',
+    ]);
+  });
+
+  test('falls back to the read-back when no probe is answered', async ({ radio, transport }) => {
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
+    transport.faults.replyTo('RUN_CLI_COMMAND', { drop: true }, { command: probeCommand });
     const { session } = await connect({ radio, transport });
     const err = await drive(session.setCompanionTzOffset(5.5)).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Errors.CompanionCliError);
+    expect(radio.frameLog.ofType('RUN_CLI_COMMAND', 'in').map((f) => f.frame.command.slice(3))).toEqual([
+      'get ble.name',
+      'get ble.name',
+      'set tz.offset 5.5',
+      'get tz.offset',
+    ]);
+    // Sent, truncated by the radio, caught by the read-back.
     expect((err as Error).message).toMatch(/stored 5: this firmware keeps whole hours only/);
-    await drive(session.setCompanionTzOffset(-3));
-    await expect(drive(session.getCompanionTzOffset())).resolves.toBe(-3);
+    expect(session.state.getDeviceCapabilities().companionCli).toBeUndefined();
   });
 
   test('the 1.19-only keys reject with unknownCommand', async ({ radio, transport }) => {
     const { session } = await connect({ radio, transport });
     await expect(drive(session.getCompanionBleName())).rejects.toMatchObject({ unknownCommand: true });
-    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({ unknownCommand: true });
+    await expect(drive(session.getCompanionAdcMultiplier())).rejects.toMatchObject({
+      unknownCommand: true,
+      unsupported: false,
+    });
   });
 });
 
@@ -226,6 +381,7 @@ describe('runCli late replies (faults.replyTo)', () => {
     transport,
   }) => {
     const { session } = await connect({ radio, transport });
+    const replies = cliRepliesOut(radio);
     cliRt(session).nextTag = 0; // first tag `00`
     transport.faults.replyTo('RUN_CLI_COMMAND', { delay: LATE_MS });
     await expect(drive(session.runCli('get tz.offset', { timeoutMs: 1_000 }))).rejects.toBeInstanceOf(
@@ -239,7 +395,7 @@ describe('runCli late replies (faults.replyTo)', () => {
     await expect(next).resolves.toBe(`${world.profile.fwVersion} (Build: ${world.profile.buildDate})`);
     expect(sentCommands(radio).slice(-2)).toEqual(['00|get tz.offset', '01|ver']);
     // The late `00|> 0.0` did reach the session, and answered nothing.
-    expect(radio.frameLog.ofType('CLI_REPLY', 'out')).toHaveLength(2);
+    expect(cliRepliesOut(radio)).toBe(replies + 2);
   });
 
   test("a new session on the same link does not take the previous session's late reply", async ({

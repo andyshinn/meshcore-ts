@@ -220,8 +220,10 @@ describe('the handshake GPS probe', () => {
     expect(order().orphanedReplies).toBe(1);
     expect((session as unknown as { gpsProbe: { gaveUp: boolean } | null }).gpsProbe?.gaveUp).toBe(false);
 
-    const set = session.setCustomVar('gps', '1');
-    const again = session.setCustomVar('gps', '0');
+    // Not GPS keys: GPS writes queue one at a time, and these must both be
+    // waiting for the two answers delivered in one read.
+    const set = session.setCustomVar('x', '1');
+    const again = session.setCustomVar('y', '0');
     await vi.advanceTimersByTimeAsync(0);
     // It may be the auto-add read's orphaned reply, not the setter's: the
     // probe's reply may still come, so freeing its slot orphans it too. Once,

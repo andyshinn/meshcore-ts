@@ -2,8 +2,10 @@ import { Buffer } from 'node:buffer';
 import { CompanionCliError, ProtocolError } from '../model/errors';
 import { LOCAL_CLI_TIMEOUT_MS } from '../model/timeouts';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
+import { foldGpsVars, queueGpsOp } from './customVars';
 import type { FeatureContext } from './feature';
 import { describeErrCode } from './repeaterAdmin';
+import { checkTimeoutMs } from './timeoutOption';
 
 // The companion radio's own CLI: CMD_RUN_CLI_COMMAND → RESP_CODE_CLI_REPLY
 // (firmware v1.18+, FIRMWARE_VER_CODE 14). Unlike repeaterSendCli nothing goes
@@ -44,7 +46,9 @@ export const LOCAL_CLI_UNKNOWN_COMMAND = 'Unknown command';
 
 /** Options for {@link runCli}. */
 export interface LocalCliOptions {
-  /** Wait for RESP_CODE_CLI_REPLY. Default `Models.LOCAL_CLI_TIMEOUT_MS`. */
+  /** Wait for RESP_CODE_CLI_REPLY: a number from 0 to 2147483647 (the
+   *  longest a timer can hold), else RangeError before anything is sent.
+   *  Default `Models.LOCAL_CLI_TIMEOUT_MS`. */
   timeoutMs?: number;
   /** Abort the wait; the promise rejects with `signal.reason`. Aborted before
    *  the write, nothing is sent. Aborted after, the command still runs on the
@@ -224,8 +228,19 @@ function tagCommand(rt: CompanionCliRuntime, command: string): TaggedCommand {
  *  so a late reply to an earlier command is never taken for this one's. A
  *  command with its own `XX|` prefix is sent with the session's tag in place
  *  of that prefix and resolved with the caller's prefix restored (e.g.
- *  `'ab|Unknown command'`); the radio never sees the caller's prefix. */
-export async function runCli(ctx: FeatureContext, command: string, opts: LocalCliOptions = {}): Promise<string> {
+ *  `'ab|Unknown command'`); the radio never sees the caller's prefix.
+ *  `lost` (internal) is for a caller that learns the reply was lost:
+ *  aborting it frees the command's reply slots, unlike `opts.signal`, and the
+ *  call rejects with its reason. */
+export async function runCli(
+  ctx: FeatureContext,
+  command: string,
+  opts: LocalCliOptions = {},
+  lost?: AbortSignal,
+): Promise<string> {
+  // Read once: what is validated here is what the wait uses.
+  const { signal, timeoutMs = LOCAL_CLI_TIMEOUT_MS } = opts;
+  checkTimeoutMs('timeoutMs', timeoutMs);
   // Gate on DEVICE_INFO from this connection only: the session model keeps the
   // previous connection's version, and the radio may have been upgraded since.
   // 0 = not read yet on this connection: send anyway and let the firmware answer.
@@ -236,7 +251,6 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
         `the radio reports ver code ${verCode}, which has no CMD_RUN_CLI_COMMAND`,
     );
   }
-  const { signal } = opts;
   if (signal?.aborted) throw signal.reason;
   const rt = ctx.rt.companionCli;
   const { text, tag, prefix } = tagCommand(rt, command);
@@ -253,8 +267,9 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
   // follow, so its tag is free at once. Otherwise it is quarantined, but only
   // once the write has finished: a timeout does not wait for the transport, and
   // a write still pending may reach the radio long after, so the hold-back
-  // must run from then. On serial that is when the port hands the bytes to the
-  // OS (Transport.whenWritten), not when send() queues them.
+  // must run from then. On serial and TCP that is when the port or socket
+  // hands the bytes to the OS (Transport.whenWritten), not when send() queues
+  // them.
   // Its own tagged reply proves the command reached the radio, so that frees
   // the tag without waiting for the write to report. A RESP_ERR carries no
   // tag (it may be a late answer to an earlier command), so it waits for it.
@@ -277,8 +292,9 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
     // The waiter stays armed after an abort, so the reply is consumed here.
     ctx
       .requestOrError(frame, RESP.CLI_REPLY, {
-        timeoutMs: opts.timeoutMs ?? LOCAL_CLI_TIMEOUT_MS,
+        timeoutMs,
         match: matchesTag,
+        release: lost,
         onWriteSettled: () => {
           written = true;
           release();
@@ -319,7 +335,8 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
 // (PIN_BUZZER boards only) and the `gps …` family. An error reply ("Error, …",
 // "Error: …", "Unknown command") or one a helper can't parse rejects
 // CompanionCliError; on 1.18 the 1.19-only keys answer "Unknown command"
-// (`unknownCommand: true`).
+// (`unknownCommand: true`), and a 1.19 board without an adjustable ADC answers
+// adc.multiplier with "Error: unsupported" (`unsupported: true`).
 
 /** Longest ble.name the firmware keeps (`char ble_name[32]`, NUL included;
  *  src/helpers/CompanionNodePrefs.h:34). */
@@ -363,6 +380,73 @@ export function parseCliDuration(text: string): number | undefined {
   return Number(m[1]) * (m[2] === 'h' ? 3600 : m[2] === 'm' ? 60 : 1);
 }
 
+// ---- 1.18 / 1.19 ----
+
+/** Which companion CLI a radio runs: `DeviceCapabilities.companionCli`. */
+export type CompanionCliLevel = '1.18' | '1.19';
+
+/** The command {@link probeCompanionCli} sends: a read of a key 1.19 added
+ *  (fw-1.19: companion_radio/MyMesh.cpp:2160-2167) that 1.18 does not know
+ *  (`Unknown command`). It changes nothing on the radio. */
+export const COMPANION_CLI_PROBE_COMMAND = 'get ble.name';
+
+/** Set (or, with `undefined`, clear) `DeviceCapabilities.companionCli` and
+ *  emit `deviceCapabilities` when it changed. */
+export function setCompanionCliCapability(ctx: FeatureContext, level: CompanionCliLevel | undefined): void {
+  const current = ctx.state.getDeviceCapabilities();
+  if (current.companionCli === level) return;
+  const next = { ...current };
+  if (level === undefined) delete next.companionCli;
+  else next.companionCli = level;
+  ctx.state.setDeviceCapabilities(next);
+  ctx.events.emit('deviceCapabilities', next);
+}
+
+/** Tell companion CLI 1.18 from 1.19 (both report FIRMWARE_VER_CODE 14) by
+ *  running {@link COMPANION_CLI_PROBE_COMMAND}: `Unknown command` is 1.18, a
+ *  `> name` reply 1.19 (or later). Sets `DeviceCapabilities.companionCli` and
+ *  resolves the level, or undefined when the radio has not reported ver code
+ *  14+ on this connection, the probe got no reply or RESP_ERR, or the reply
+ *  was neither. Never rejects. One probe per connection: a call while one is
+ *  in flight or answered shares it; a failed one is forgotten, so the next
+ *  call asks again. A probe whose link dropped before it settled sets
+ *  nothing and resolves undefined. While it waits, `rt.link.companionCliProbeWait`
+ *  lets the session give it up once a later command's answer shows its reply
+ *  was lost, so it does not hold the oldest RESP_ERR slot. */
+export function probeCompanionCli(ctx: FeatureContext): Promise<CompanionCliLevel | undefined> {
+  const link = ctx.rt.link;
+  if (link.companionCliProbe) return link.companionCliProbe;
+  if (link.firmwareVerCode < LOCAL_CLI_MIN_VER) return Promise.resolve(undefined);
+  const lost = new AbortController();
+  // The stamp the probe's request is about to get (runCli stamps it
+  // synchronously, before its first await).
+  const wait = { seq: ctx.rt.replyOrder.next, abort: (reason: Error) => lost.abort(reason) };
+  link.companionCliProbeWait = wait;
+  const probe: Promise<CompanionCliLevel | undefined> = runCli(ctx, COMPANION_CLI_PROBE_COMMAND, {}, lost.signal)
+    .then(
+      (reply): CompanionCliLevel | undefined => {
+        if (reply === LOCAL_CLI_UNKNOWN_COMMAND) return '1.18';
+        if (reply.startsWith('> ')) return '1.19';
+        ctx.log.debug(`companion CLI probe: unexpected reply ${JSON.stringify(reply)}`);
+        return undefined;
+      },
+      (err: unknown) => {
+        ctx.log.debug(`companion CLI probe: ${(err as Error).message}`);
+        return undefined;
+      },
+    )
+    .then((level) => {
+      if (link.companionCliProbeWait === wait) link.companionCliProbeWait = null;
+      // The teardown clears the slot: this probe's link is gone.
+      if (link.companionCliProbe !== probe) return undefined;
+      if (level === undefined) link.companionCliProbe = null;
+      else setCompanionCliCapability(ctx, level);
+      return level;
+    });
+  link.companionCliProbe = probe;
+  return probe;
+}
+
 // ---- tz.offset ----
 
 /** `get tz.offset`: hours east of UTC at the precision the radio prints.
@@ -386,20 +470,24 @@ export function formatTzOffset119(hours: number): string {
 }
 
 /** `set tz.offset <hours>`, -12..14. 1.18 stores an int8: it truncates a
- *  fraction yet answers OK. So after a fractional write the offset is read
- *  back. A reply printed without a decimal point (1.18's `%d`) rejects
- *  CompanionCliError saying the firmware keeps whole hours (the radio then
- *  holds the truncated value). 1.19 stores a float32 and prints it to one
- *  decimal (two for odd quarter hours), so the read-back must equal that
- *  print of `hours` (5.14999999 reads back as `5.2`); any other value rejects
- *  as changed by another write. The session's own calls run one at a time, so
- *  only a write from elsewhere (`runCli`, another app) can do that. */
+ *  fraction yet answers OK. So a fractional offset is checked against
+ *  `DeviceCapabilities.companionCli` first, probing for it when unknown
+ *  ({@link probeCompanionCli}): on `'1.18'` it rejects CompanionCliError
+ *  saying the firmware keeps whole hours, and nothing is written. Otherwise
+ *  it is written and read back. A reply printed without a decimal point
+ *  (1.18's `%d`, when the probe could not tell) rejects the same way, but
+ *  the radio then holds the truncated value. 1.19 stores a float32 and prints
+ *  it to one decimal (two for odd quarter hours), so the read-back must equal
+ *  that print of `hours` (5.14999999 reads back as `5.2`); any other value
+ *  rejects as changed by another write. The session's own calls run one at a
+ *  time, so only a write from elsewhere (`runCli`, another app) can do that. */
 export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   if (!Number.isFinite(hours) || hours < -12 || hours > 14) {
     return Promise.reject(new RangeError(`tz offset ${hours} is out of range, must be from -12 to +14`));
   }
   const rt = ctx.rt.companionCli;
-  const run = rt.tzWrites.then(() => writeTzOffset(ctx, hours));
+  const generation = ctx.rt.link.generation;
+  const run = rt.tzWrites.then(() => writeTzOffset(ctx, hours, generation));
   rt.tzWrites = run.then(
     () => {},
     () => {},
@@ -407,20 +495,39 @@ export function setTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
   return run;
 }
 
-async function writeTzOffset(ctx: FeatureContext, hours: number): Promise<void> {
+/** Why a fractional tz.offset fails on 1.18. */
+const TZ_WHOLE_HOURS = 'this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)';
+
+/** `generation`: the link's when the call was made. A call still queued or
+ *  probing when that link drops rejects rather than going on to write on the
+ *  next connection, which may be to another radio. */
+async function writeTzOffset(ctx: FeatureContext, hours: number, generation: number): Promise<void> {
   const setCommand = `set tz.offset ${hours}`;
+  const sameLink = (what: string) => {
+    if (ctx.rt.link.generation !== generation) throw new Error(`link dropped ${what}`);
+  };
+  sameLink('before tz.offset was written');
+  if (!Number.isInteger(hours)) {
+    // A probe already in flight (the handshake's) may fail; then ask once
+    // more before falling back to the write and read-back.
+    const shared = ctx.rt.link.companionCliProbe !== null;
+    let level = await probeCompanionCli(ctx);
+    sameLink('before tz.offset was written');
+    if (level === undefined && shared) {
+      level = await probeCompanionCli(ctx);
+      sameLink('before tz.offset was written');
+    }
+    if (level === '1.18') throw new CompanionCliError(setCommand, '', `${TZ_WHOLE_HOURS}; not sent`);
+  }
   await runChecked(ctx, setCommand);
   if (Number.isInteger(hours)) return;
+  sameLink('before tz.offset was read back');
   const command = 'get tz.offset';
   const reply = await runChecked(ctx, command);
   const printed = replyValue(command, reply);
   const stored = numberOf(command, reply, printed);
   if (!printed.includes('.')) {
-    throw new CompanionCliError(
-      setCommand,
-      reply,
-      `radio stored ${stored}: this firmware keeps whole hours only (a fractional tz.offset needs 1.19+)`,
-    );
+    throw new CompanionCliError(setCommand, reply, `radio stored ${stored}: ${TZ_WHOLE_HOURS}`);
   }
   const expected = formatTzOffset119(hours);
   if (printed !== expected) {
@@ -486,12 +593,15 @@ export async function setBleName(ctx: FeatureContext, name: string | null): Prom
 // ---- adc.multiplier ----
 
 /** `get adc.multiplier`: the battery ADC multiplier in use. A board without
- *  an adjustable ADC answers "Error: unsupported" (CompanionCliError). */
+ *  an adjustable ADC answers "Error: unsupported" (CompanionCliError with
+ *  `unsupported: true`). */
 export async function getAdcMultiplier(ctx: FeatureContext): Promise<number> {
   return getNumber(ctx, 'get adc.multiplier');
 }
 
-/** `set adc.multiplier <value>`, 0..10; 0 returns to the board default. */
+/** `set adc.multiplier <value>`, 0..10; 0 returns to the board default. A
+ *  board without an adjustable ADC answers "Error: unsupported"
+ *  (CompanionCliError with `unsupported: true`). */
 export async function setAdcMultiplier(ctx: FeatureContext, value: number): Promise<void> {
   if (!Number.isFinite(value) || value < 0 || value > 10) {
     throw new RangeError(`ADC multiplier ${value} is out of range, must be from 0 to 10`);
@@ -563,9 +673,39 @@ export async function getGpsStatus(ctx: FeatureContext): Promise<CompanionGpsSta
   return status;
 }
 
-/** `gps on` / `gps off`. */
-export async function setGpsEnabled(ctx: FeatureContext, on: boolean): Promise<void> {
-  await runChecked(ctx, on ? 'gps on' : 'gps off');
+/** Options for the GPS setters that update GpsConfig. */
+export interface GpsSetOptions {
+  /** Whether the connection the call was made on is still up. Checked before
+   *  the command is written (a call queued behind another GPS operation that
+   *  outlived its connection rejects without writing) and before GpsConfig is
+   *  updated (a reply that lands as the link drops still resolves the call
+   *  but leaves session state to the next connection). */
+  live?: () => boolean;
+}
+
+/** Run a GPS CLI command in the session's GPS queue (see queueGpsOp), then
+ *  fold `vars` into GpsConfig, emitting `gpsConfig` when it changed. */
+function runGpsSetter(
+  ctx: FeatureContext,
+  command: string,
+  vars: Record<string, string>,
+  opts: GpsSetOptions,
+): Promise<void> {
+  return queueGpsOp(ctx, async () => {
+    if (opts.live && !opts.live()) throw new Error('the connection closed before the command was sent');
+    await runChecked(ctx, command);
+    if (opts.live && !opts.live()) return;
+    foldGpsVars(ctx, vars, true);
+  });
+}
+
+/** `gps on` / `gps off`. On `OK`, updates GpsConfig.enabled and emits
+ *  `gpsConfig` when it changed: the CLI toggle and the `gps` custom var are
+ *  the same saved pref (fw: CommonGpsPrefs::setGpsEnabled, CompanionNodePrefs
+ *  `gps_enabled`). Runs after any GPS operation already in flight, so
+ *  GpsConfig follows the order the radio applied them. */
+export function setGpsEnabled(ctx: FeatureContext, on: boolean, opts: GpsSetOptions = {}): Promise<void> {
+  return runGpsSetter(ctx, on ? 'gps on' : 'gps off', { gps: on ? '1' : '0' }, opts);
 }
 
 /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -582,10 +722,18 @@ function checkSeconds(what: string, seconds: number, max: number): void {
   }
 }
 
-/** `gps period <seconds>`; 0 = continuous. The firmware also turns GPS on. */
-export async function setGpsPeriod(ctx: FeatureContext, seconds: number): Promise<void> {
-  checkSeconds('GPS period', seconds, 0xffffffff);
-  await runChecked(ctx, `gps period ${seconds}`);
+/** `gps period <seconds>`; 0 = continuous. The firmware also turns GPS on
+ *  (upstream companion-v1.19.0 src/helpers/CommonGpsPrefs.cpp, `gps period`),
+ *  so on `OK` GpsConfig.enabled becomes true, with `gpsConfig` emitted when it
+ *  changed. The period is a separate pref from `gps_interval`, so
+ *  GpsConfig.intervalSec is left alone. Queued like {@link setGpsEnabled}. */
+export function setGpsPeriod(ctx: FeatureContext, seconds: number, opts: GpsSetOptions = {}): Promise<void> {
+  try {
+    checkSeconds('GPS period', seconds, 0xffffffff);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  return runGpsSetter(ctx, `gps period ${seconds}`, { gps: '1' }, opts);
 }
 
 /** `gps firstfix`: how long a start waits for its first fix, in seconds;

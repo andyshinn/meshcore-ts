@@ -439,9 +439,9 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     b.writeUInt16LE(battMv, 0);
     return b;
   }
-  function setup() {
+  function setup(kind: Contact['kind'] = 'chat') {
     const h = makeCtx();
-    addContact(h.state);
+    addContact(h.state, { kind });
     registerAdminHooks(h.ctx);
     const seen: Array<{ contactKey: string; payloadHex: string; fields: unknown[] }> = [];
     h.events.on('repeaterStatus', (snap) => seen.push(snap));
@@ -461,6 +461,37 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     expect(seen[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2, unit: 'V' });
   });
 
+  it("decodes a room server's tag-matched reply with the room layout", async () => {
+    const { ctx, seen } = setup('room');
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+
+    const blob = Buffer.alloc(52); // ServerStats: u16 n_posted @48, u16 n_post_push @50
+    blob.writeUInt16LE(3, 48);
+    blob.writeUInt16LE(2, 50);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', blob), ctx);
+    await flush();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].fields.slice(-2)).toEqual([
+      { name: 'Posted', value: 3, unit: undefined },
+      { name: 'Post pushes', value: 2, unit: undefined },
+    ]);
+  });
+
+  it("uses the contact's kind at reply time for a tag-matched reply", async () => {
+    const { ctx, state, seen } = setup('repeater');
+    await sendStatusReq(ctx, `c:${PK}`);
+    directMessagesFeature.handle(0x06, sentTag('51515151'), ctx);
+    addContact(state, { kind: 'room' }); // a contact refresh corrects the kind
+
+    const blob = Buffer.alloc(52);
+    blob.writeUInt16LE(3, 48);
+    blob.writeUInt16LE(2, 50);
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', blob), ctx);
+    await flush();
+    expect(seen[0].fields.slice(-2)).toMatchObject([{ name: 'Posted' }, { name: 'Post pushes' }]);
+  });
+
   it("drops an older status request's tag-matched reply once a newer one is sent", async () => {
     const { ctx, seen } = setup();
     await sendStatusReq(ctx, `c:${PK}`);
@@ -474,6 +505,21 @@ describe('repeaterAdmin: sendStatusReq reply matched by tag', () => {
     repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('52525252', statusBlob(4100)), ctx);
     await flush();
     expect(seen.map((s) => s.payloadHex)).toEqual([statusBlob(4100).toString('hex')]);
+  });
+
+  it("waits as long as the radio's estimate when that is longer than the reply timeout", async () => {
+    vi.useFakeTimers();
+    const { ctx, seen } = setup();
+    await sendStatusReq(ctx, `c:${PK}`);
+    const sent = sentTag('51515151');
+    sent.writeUInt32LE(30_000, 6); // est_timeout: a slow multi-hop route
+    directMessagesFeature.handle(0x06, sent, ctx);
+    await vi.advanceTimersByTimeAsync(25_000);
+
+    repeaterAdminFeature.handle(PUSH.BINARY_RESPONSE, binaryResp('51515151', statusBlob(4200)), ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2 });
   });
 
   it('stops waiting on the tag after the reply timeout', async () => {

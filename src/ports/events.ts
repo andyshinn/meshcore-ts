@@ -4,6 +4,7 @@ import type { ContactRecord, ContactSource } from '../model/contactTypes';
 import type {
   AutoAddConfig,
   Channel,
+  CliCommandReceivedEvent,
   CliSendStateEvent,
   CliUnmatchedEvent,
   Contact,
@@ -44,6 +45,13 @@ export interface MeshCoreEventMap {
   rawPacket: (pkt: { hex: string; source: MeshSource; snr: number; rssi: number }) => void;
   channels: (channels: Channel[]) => void;
   channelPresence: (keys: string[]) => void;
+  /** Handshake and contact-walk progress. Every contact walk ends with
+   *  `contacts` settled at `{ done, total: done }` (records actually
+   *  delivered), whether the radio finished it or went 10s without a record
+   *  (idle timeout), and whether a caller or the library started it. The last
+   *  declared record reads `N/N` before the walk's end does too, so a settled
+   *  count alone does not prove the walk is over. Only a complete walk is
+   *  followed by {@link MeshCoreEventMap.contactsSynced}. */
   syncProgress: (progress: SyncProgress) => void;
   /** The full contact list. Coalesced during a bulk `GET_CONTACTS` sync: fires
    *  once at the end rather than once per contact. While that window is open,
@@ -113,6 +121,10 @@ export interface MeshCoreEventMap {
   /** A CLI reply that matched no pending awaiter — a late answer to a
    *  timed-out or cancelled command, or unsolicited repeater output. */
   cliUnmatched: (e: CliUnmatchedEvent) => void;
+  /** A CLI command (txt_type CLI_COMMAND) from a contact without the
+   *  remote-CLI permission, which the radio queued instead of running
+   *  (companion firmware ≥ v1.18). Never enters the message store. */
+  cliCommandReceived: (e: CliCommandReceivedEvent) => void;
   owner: (owner: Owner | null) => void;
   radioSettings: (settings: RadioSettings) => void;
   repeaterStatus: (snap: RepeaterStatusSnapshot) => void;
@@ -163,6 +175,7 @@ export const EventName = {
   MESSAGE_PATH_HEARD: 'messagePathHeard',
   CLI_SEND_STATE: 'cliSendState',
   CLI_UNMATCHED: 'cliUnmatched',
+  CLI_COMMAND_RECEIVED: 'cliCommandReceived',
   OWNER: 'owner',
   RADIO_SETTINGS: 'radioSettings',
   REPEATER_STATUS: 'repeaterStatus',

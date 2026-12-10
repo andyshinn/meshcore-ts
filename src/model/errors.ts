@@ -68,6 +68,48 @@ export class TelemetrySubscribeRefusedError extends Error {
   }
 }
 
+/** subscribeTelemetry refused to send: the connected companion runs firmware
+ *  with ver code below 14 (before v1.18), which drops telemetry pushes. A
+ *  push is a reply with no request waiting for it, and companion firmware
+ *  forwards those to the app (as PUSH_BINARY_RESPONSE) only from v1.18
+ *  (companion_radio MyMesh.cpp onContactResponse). The node would grant the
+ *  subscription and push for up to its lifetime, and the companion would
+ *  throw every push away. Update the companion firmware. */
+export class TelemetryPushesUnsupportedError extends Error {
+  constructor(
+    public readonly firmwareVerCode: number,
+    public readonly minVerCode: number,
+  ) {
+    super(
+      `telemetry subscriptions need companion firmware ver code ${minVerCode} (v1.18) or later; ` +
+        `the radio reports ver code ${firmwareVerCode}, which drops telemetry pushes`,
+    );
+    this.name = 'TelemetryPushesUnsupportedError';
+  }
+}
+
+/** A telemetry SUBSCRIBE or UNSUBSCRIBE went out, but the node sent no reply
+ *  within `timeoutMs`. The firmware answers neither when the client is a
+ *  guest login, nor on firmware without subscriptions (repeaters before
+ *  1.19, sensors before 1.18), and the login reply doesn't tell these apart
+ *  (its FIRMWARE_VER_LEVEL did not change in 1.19). So this means "the node
+ *  doesn't support it, or won't grant it to this login, or the packet was
+ *  lost", unlike a refusal (TelemetrySubscribeRefusedError), a radio that
+ *  rejected the send (ProtocolError), or a disconnect. */
+export class TelemetryNoReplyError extends Error {
+  constructor(
+    public readonly contactKey: string,
+    public readonly request: 'subscribe' | 'unsubscribe',
+    public readonly timeoutMs: number,
+  ) {
+    super(
+      `telemetry ${request} to ${contactKey}: no reply (timed out after ${timeoutMs}ms); ` +
+        'the node may be a repeater before 1.19, the login a guest, or the packet lost',
+    );
+    this.name = 'TelemetryNoReplyError';
+  }
+}
+
 /** A login to a node was answered by one of its telemetry pushes, or by its
  *  reply to a telemetry SUBSCRIBE / UNSUBSCRIBE, instead of its login reply.
  *  The companion matches a pending login by the node's key prefix only
@@ -98,9 +140,12 @@ export class TelemetryPushAsLoginError extends Error {
  *  ("Error, …", "Error: …" or "Unknown command"), or a reply it could not
  *  parse. `reply` is the firmware's text. `unknownCommand` is true when the
  *  firmware or board lacks the setting: a 1.19 key on 1.18, or `buzzer` on a
- *  board built without one. */
+ *  board built without one. `unsupported` is true when the firmware knows the
+ *  key but the board lacks the hardware behind it ("Error: unsupported"):
+ *  `adc.multiplier` on a board without an adjustable ADC. */
 export class CompanionCliError extends Error {
   readonly unknownCommand: boolean;
+  readonly unsupported: boolean;
   constructor(
     public readonly command: string,
     public readonly reply: string,
@@ -109,5 +154,6 @@ export class CompanionCliError extends Error {
     super(`companion CLI "${command}": ${message ? `${message} (reply: ${JSON.stringify(reply)})` : reply}`);
     this.name = 'CompanionCliError';
     this.unknownCommand = reply === 'Unknown command';
+    this.unsupported = reply === 'Error: unsupported';
   }
 }

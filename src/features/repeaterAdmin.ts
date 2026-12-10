@@ -21,8 +21,8 @@ import {
   buildSendBinaryReq,
   buildSendLogin,
   buildSendSelfTelemetryReq,
-  buildSendStatusReq,
   buildSendTracePath,
+  buildStatusReqData,
   decodeStatusFields,
   type LocalStats,
   type LoginSuccess,
@@ -50,7 +50,6 @@ import * as directMessages from './directMessages';
 import type { Feature, FeatureContext } from './feature';
 import {
   errorKeepsQueuesInStep,
-  markNextReplyMaybeTaken,
   nextReplySeq,
   noteReplyOrphaned,
   noteSentDisturbance,
@@ -63,6 +62,7 @@ import {
   telemetryLoginImpostor,
   untilTelemetryReqsResolved,
 } from './telemetryPushes';
+import { checkTimeoutMs } from './timeoutOption';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -211,7 +211,6 @@ export function registerAdminHooks(ctx: FeatureContext): void {
       }
       takeAdminSent(ctx)?.onSent(sent);
     },
-    sentWaiters: () => ctx.rt.adminCorr.adminSentQueue,
     onCliReply: (prefix, body) => {
       const pending = ctx.rt.adminCorr.pendingCli.get(prefix);
       const now = Date.now();
@@ -298,10 +297,10 @@ export function failOldestAdminSend(ctx: FeatureContext, errorCode: number | und
 /** Remove the oldest admin slot for the RESP_SENT / RESP_ERR in hand and
  *  return it. A tombstone drops the reply instead (returns undefined); the
  *  next live waiter in write order would have received it otherwise, so that
- *  waiter is marked `replyMaybeTaken`. DM sends answer with RESP_SENT too, so
- *  that waiter may be a DM slot rather than the next admin send. `onDropped`
- *  replaces that marking: a RESP_ERR can also answer the ack FIFO or a
- *  lookup, so the session marks across those queues. */
+ *  waiter is marked `replyMaybeTaken`. It may sit on another queue: a DM send
+ *  or a path discovery for a RESP_SENT, and also an ack waiter or a lookup
+ *  for a RESP_ERR. `onDropped` does that marking for a RESP_ERR, and a
+ *  dropped RESP_SENT is reported to ctx.noteReplyDropped. */
 function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdminSent | undefined {
   const queue = ctx.rt.adminCorr.adminSentQueue;
   const head = queue.shift();
@@ -311,7 +310,7 @@ function takeAdminSent(ctx: FeatureContext, onDropped?: () => void): PendingAdmi
   ctx.log.debug(`late RESP_SENT/RESP_ERR dropped: its ${head.label} already timed out`);
   noteSentDisturbance(ctx);
   if (onDropped) onDropped();
-  else markNextReplyMaybeTaken(queue, ctx.rt.dm.dmSendQueue);
+  else ctx.noteReplyDropped(RESP.SENT);
   return undefined;
 }
 
@@ -432,8 +431,10 @@ export interface RequestSentInfo {
 
 /** Options for {@link sendBinaryReq}. */
 export interface BinaryRequestOptions {
-  /** How long to wait for the reply once the radio has sent the request.
-   *  Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
+  /** How long to wait for the reply once the radio has sent the request: a
+   *  number from 0 to 2147483647 (the longest a timer can hold), else
+   *  RangeError before anything is sent. Default
+   *  {@link ADMIN_REPLY_TIMEOUT_MS}. */
   timeoutMs?: number;
   /** Abort the wait. The promise rejects with `signal.reason` (an `AbortError`
    *  DOMException for a plain `controller.abort()`) and the reply tag is
@@ -552,7 +553,8 @@ function sendTaggedReq(
  *  custom REQ_TYPE). Issues CMD_SEND_BINARY_REQ, parks an awaiter for the
  *  matching PUSH_BINARY_RESPONSE tag, and returns the response body (which the
  *  caller decodes per req_type). `reqData` is `[REQ_TYPE byte, ...params]`.
- *  Rejects with ProtocolError when the radio refuses the request (RESP_ERR).
+ *  Rejects with ProtocolError when the radio refuses the request (RESP_ERR),
+ *  and with RangeError, before anything is sent, for a bad `opts.timeoutMs`.
  *
  *  NOTE: this is the LOGIN/ACL-gated request family. Public repeaters answer
  *  OWNER / REGIONS / CLOCK only over the anon family — see sendAnonReq. */
@@ -562,6 +564,13 @@ export function sendBinaryReq(
   reqData: Buffer,
   opts: InternalBinaryRequestOptions = {},
 ): Promise<Buffer> {
+  // Read once: what is validated here is what the wait uses.
+  const { timeoutMs, signal, onSent, onTag } = opts;
+  try {
+    checkTimeoutMs('timeoutMs', timeoutMs);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) return Promise.reject(new Error(contact.error));
   let frame: Buffer;
@@ -570,10 +579,9 @@ export function sendBinaryReq(
   } catch (err) {
     return Promise.reject(err);
   }
-  const { onSent, onTag } = opts;
   return sendTaggedReq(ctx, frame, 'binary request', {
-    timeoutMs: opts.timeoutMs,
-    signal: opts.signal,
+    timeoutMs,
+    signal,
     onTag,
     onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
   });
@@ -666,20 +674,24 @@ export async function sendAnonReq(
       // last advert time, position — is carried through unchanged; a host-clock
       // last_advert_timestamp would make the radio drop the node's next adverts
       // as replays. Awaiting the RESP_OK keeps it from settling another
-      // writer's ack.
-      shimSent = true;
-      await ctx.request(
-        row
-          ? encodeContactRecordRewrite(row, { outPathHex: '' })
-          : encodeAddUpdateContact({
-              publicKeyHex: contact.publicKeyHex,
-              advType: contactKindToAdvType(contact.kind),
-              flags: contactRecordFlags(ctx, contact),
-              outPathHex: '',
-              name: contact.name,
-              timestampUnix: 0,
-            }),
-      );
+      // writer's ack. The contact lock, with the row read inside it, keeps an
+      // overlapping flags write (a remote CLI revoke, say) from being undone.
+      await ctx.withContactRecordLock(contact.publicKeyHex, async () => {
+        const current = ctx.state.discovered.get(contact.publicKeyHex);
+        shimSent = true;
+        await ctx.request(
+          current
+            ? encodeContactRecordRewrite(current, { outPathHex: '' })
+            : encodeAddUpdateContact({
+                publicKeyHex: contact.publicKeyHex,
+                advType: contactKindToAdvType(contact.kind),
+                flags: contactRecordFlags(ctx, contact),
+                outPathHex: '',
+                name: contact.name,
+                timestampUnix: 0,
+              }),
+        );
+      });
     }
     return await sendTaggedReq(ctx, frame, 'anon request', {
       timeoutMs,
@@ -696,7 +708,21 @@ export async function sendAnonReq(
 
 /** Request a status snapshot from a repeater/room/contact. Returns ok on
  *  transport-level write; the actual `RepeaterStatusSnapshot` arrives later
- *  via PUSH_STATUS_RESPONSE → emit.repeaterStatus(). */
+ *  as emit.repeaterStatus().
+ *
+ *  Sent as CMD_SEND_BINARY_REQ carrying REQ_TYPE_GET_STATUS
+ *  (buildStatusReqData), not CMD_SEND_STATUS_REQ: the request on the air is
+ *  the same, but the companion then matches the reply by its tag
+ *  (`pending_req`) instead of by the node's 4-byte key prefix
+ *  (`pending_status`, companion MyMesh.cpp onContactResponse). Under the key
+ *  match, whatever the node sent next took the status reply's place with its
+ *  first 4 bytes stripped: a telemetry push from a subscribed node (#124), or
+ *  a late reply to an earlier request (every request clears the radio's
+ *  pending ones). Matched by tag, those come over as unmatched
+ *  PUSH_BINARY_RESPONSEs carrying their own tags, so a push still routes by
+ *  its push tag and an earlier request's reply still reaches its waiter. The
+ *  status reply comes as PUSH_BINARY_RESPONSE under this request's tag
+ *  (see awaitStatusByTag). */
 export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Promise<{ ok: boolean; error?: string }> {
   const contact = ctx.state.getContact(contactKey);
   if (!contact) return { ok: false, error: `unknown contact ${contactKey}` };
@@ -704,20 +730,20 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
     return { ok: false, error: `contact ${contactKey} has no full 32B public key` };
   }
   // The radio answers with RESP_SENT (or RESP_ERR), which must not be credited
-  // to another send; the snapshot itself arrives later as PUSH_STATUS_RESPONSE.
+  // to another send; the snapshot itself arrives later, under RESP_SENT's tag.
   const slot = parkAdminSent(ctx, 'status request', {
     // Nothing waits on a status reply here (it surfaces as an event), but the
     // request still takes the radio's one mesh-request slot.
     onSent: (sent) => {
       claimMeshRequestSlot(ctx, () => {});
-      awaitStatusByTag(ctx, contactKey, sent.expectedAckHex);
+      awaitStatusByTag(ctx, contactKey, contact.kind, sent.expectedAckHex, sent.estTimeoutMs);
     },
     fail: (err) => {
       if (err instanceof ProtocolError) ctx.log.warn(`status req for ${contactKey}: ${err.message}`);
     },
   });
   try {
-    await ctx.writeFrame(buildSendStatusReq(contact.publicKeyHex));
+    await ctx.writeFrame(buildSendBinaryReq(contact.publicKeyHex, buildStatusReqData()));
     return { ok: true };
   } catch (err) {
     unparkAdminSent(ctx, slot);
@@ -725,15 +751,20 @@ export async function sendStatusReq(ctx: FeatureContext, contactKey: string): Pr
   }
 }
 
-/** The firmware matches a status reply to the pending status request by the
- *  repeater's key alone, and hands any reply it doesn't match over as an
- *  unmatched PUSH_BINARY_RESPONSE carrying the tag from the request's RESP_SENT
- *  (companion MyMesh.cpp onContactResponse). A status request's own reply goes
- *  that way when an older request's late reply took the key match first, or
- *  when a newer mesh request cleared the radio's pending status. Wait on the
- *  tag too, so that reply is still reported. Only the newest status request to
- *  a contact waits: an older one's reply would report a stale snapshot. */
-function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: string): void {
+/** Wait for a status request's reply under the tag from its RESP_SENT. The
+ *  companion hands it over as PUSH_BINARY_RESPONSE with that tag: matched
+ *  while the request is the radio's pending one, unmatched once a newer mesh
+ *  request has replaced it (companion MyMesh.cpp onContactResponse). Only the
+ *  newest status request to a contact waits: an older one's reply would
+ *  report a stale snapshot. It waits ADMIN_REPLY_TIMEOUT_MS, or the radio's
+ *  own estimate from RESP_SENT when that is longer (a slow multi-hop route). */
+function awaitStatusByTag(
+  ctx: FeatureContext,
+  contactKey: string,
+  kind: ContactKind,
+  tagHex: string,
+  estTimeoutMs = 0,
+): void {
   const tags = ctx.rt.adminCorr.statusTags;
   const previous = tags.get(contactKey);
   if (previous !== undefined) ctx.admin.rejectTag(previous, new Error('superseded by a newer status request'));
@@ -742,7 +773,7 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: strin
     if (tags.get(contactKey) === tagHex) tags.delete(contactKey);
   };
   ctx.admin
-    .awaitTag<Buffer>(tagHex, ADMIN_REPLY_TIMEOUT_MS)
+    .awaitTag<Buffer>(tagHex, Math.max(ADMIN_REPLY_TIMEOUT_MS, estTimeoutMs))
     .then((payload) => {
       release();
       ctx.log.debug(`status response for ${contactKey} matched by tag ${tagHex}`);
@@ -750,7 +781,8 @@ function awaitStatusByTag(ctx: FeatureContext, contactKey: string, tagHex: strin
         contactKey,
         receivedAt: Date.now(),
         payloadHex: payload.toString('hex'),
-        fields: decodeStatusFields(payload),
+        // The kind now, in case a contact refresh corrected it since the send.
+        fields: decodeStatusFields(payload, ctx.state.getContact(contactKey)?.kind ?? kind),
       });
     }, release)
     .catch((err) => ctx.log.debug(`status response for ${contactKey}: ${(err as Error).message}`));
@@ -786,11 +818,13 @@ export async function sendTelemetryReq(ctx: FeatureContext, contactKey: string):
  *
  *  Rejects with ProtocolError on RESP_ERR. Firmware without the self branch
  *  answers ERR_CODE_UNSUPPORTED_CMD; that rejection's message says
- *  "unsupported". */
+ *  "unsupported". Rejects with RangeError, before anything is sent, unless
+ *  `timeoutMs` is a number from 0 to 2147483647. */
 export async function requestSelfTelemetry(
   ctx: FeatureContext,
   timeoutMs: number = SELF_TELEMETRY_TIMEOUT_MS,
 ): Promise<Buffer> {
+  checkTimeoutMs('timeoutMs', timeoutMs);
   const owner = ctx.state.getOwner();
   if (!owner) throw new Error('self telemetry: radio identity not known yet (no SELF_INFO)');
   const prefix = owner.publicKeyHex.slice(0, 12).toLowerCase();
@@ -1040,8 +1074,10 @@ export interface RepeaterCliOptions {
    *  {@link CLI_REPLY_TIMEOUT_MS} to the much shorter
    *  {@link ADMIN_SENT_TIMEOUT_MS}. */
   expectReply?: boolean;
-  /** Override the wait. Defaults to {@link CLI_REPLY_TIMEOUT_MS} when
-   *  `expectReply` is true, {@link ADMIN_SENT_TIMEOUT_MS} when it is false. */
+  /** Override the wait: a number from 0 to 2147483647 (the longest a timer
+   *  can hold), else RangeError before anything is sent. Defaults to
+   *  {@link CLI_REPLY_TIMEOUT_MS} when `expectReply` is true,
+   *  {@link ADMIN_SENT_TIMEOUT_MS} when it is false. */
   timeoutMs?: number;
   /** Abort the awaiter; the promise rejects with `signal.reason`. The command
    *  may already be on the air — aborting drops our awaiter and frees the
@@ -1095,7 +1131,10 @@ export async function repeaterSendCli(
   command: string,
   opts: RepeaterCliOptions = {},
 ): Promise<string> {
-  const { signal } = opts;
+  // Read once: what is validated here is what the wait uses.
+  const { signal, timeoutMs: timeoutOpt, staleReplyGuardMs } = opts;
+  const expectReply = opts.expectReply !== false;
+  checkTimeoutMs('timeoutMs', timeoutOpt);
   if (signal?.aborted) throw signal.reason;
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
@@ -1104,11 +1143,10 @@ export async function repeaterSendCli(
   const refused = refusedTextError(command, 'CLI command');
   if (refused) throw new Error(refused);
 
-  const expectReply = opts.expectReply !== false;
-  const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
+  const timeoutMs = timeoutOpt ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
   const prefix = contact.publicKeyHex.slice(0, 12);
   const pendingCli = ctx.rt.adminCorr.pendingCli;
-  const guardMs = Math.max(0, opts.staleReplyGuardMs ?? CLI_STALE_REPLY_GUARD_MS[contact.kind] ?? 0);
+  const guardMs = Math.max(0, staleReplyGuardMs ?? CLI_STALE_REPLY_GUARD_MS[contact.kind] ?? 0);
 
   // Hoisted out of the executor (which runs synchronously) so the send path
   // below can settle the promise.
@@ -1342,15 +1380,16 @@ function handleStatusResponse(frame: Buffer, ctx: FeatureContext): void {
     ctx.log.warn(`status response from unknown sender prefix=${parsed.senderPubKeyPrefixHex}`);
     return;
   }
+  // The sender's kind picks the layout: a room server's tail is post counters,
+  // so decode only once the sender is known.
+  const fields = decodeStatusFields(frame.subarray(8), contact.kind);
   ctx.events.emit('repeaterStatus', {
     contactKey: contact.key,
     receivedAt: Date.now(),
     payloadHex: parsed.payloadHex,
-    fields: parsed.fields,
+    fields,
   });
-  ctx.log.debug(
-    `status response from "${contact.name}" payload=${parsed.payloadHex.length / 2}B fields=${parsed.fields.length}`,
-  );
+  ctx.log.debug(`status response from "${contact.name}" payload=${parsed.payloadHex.length / 2}B fields=${fields.length}`);
 }
 
 function handleTelemetryResponse(frame: Buffer, ctx: FeatureContext): void {

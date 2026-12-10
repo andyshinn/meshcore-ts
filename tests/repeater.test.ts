@@ -10,6 +10,7 @@ import {
   buildSendTelemetryReq,
   buildSendTracePath,
   decodeAclRole,
+  decodeStatusFields,
   parseAclList,
   parseAnonOwnerInfo,
   parseAvgMinMax,
@@ -260,6 +261,55 @@ describe('repeater decoders: parseStatusResponse', () => {
         res?.fields.map((f) => f.name),
         `payload length ${len}`,
       ).toEqual(expected);
+    }
+  });
+
+  /** Serialise a room server's `ServerStats` (room-server-v1.19.0
+   *  simple_room_server/MyMesh.cpp:26-40): the repeater's first 48 bytes, then
+   *  u16 n_posted and u16 n_post_push. */
+  function roomStatsPayload(nPosted: number, nPostPush: number): Buffer {
+    const b = Buffer.alloc(52);
+    statsPayload(busy).copy(b, 0, 0, 48);
+    b.writeUInt16LE(nPosted, 48);
+    b.writeUInt16LE(nPostPush, 50);
+    return b;
+  }
+
+  it("decodes a room server's tail as Posted / Post pushes", () => {
+    const f = byName(parseStatusResponse(statusFrame(roomStatsPayload(3, 2)), 'room'));
+    expect(f.get('Battery')).toEqual({ name: 'Battery', value: 4.02, unit: 'V' });
+    expect(f.get('Flood dups')).toEqual({ name: 'Flood dups', value: 400, unit: undefined });
+    expect(f.get('Posted')).toEqual({ name: 'Posted', value: 3, unit: undefined });
+    expect(f.get('Post pushes')).toEqual({ name: 'Post pushes', value: 2, unit: undefined });
+    expect(f.has('RX airtime')).toBe(false);
+    expect(f.has('RX errors')).toBe(false);
+    expect(f.size).toBe(18);
+  });
+
+  it('reads the room tail as RX airtime without the room kind (the repeater layout)', () => {
+    // 3 | 2 << 16: the bogus value issue #125 reported.
+    const fields = decodeStatusFields(roomStatsPayload(3, 2));
+    expect(fields.at(-1)).toEqual({ name: 'RX airtime', value: 131_075, unit: 's' });
+    expect(decodeStatusFields(roomStatsPayload(3, 2), 'sensor')).toEqual(fields);
+  });
+
+  it('decodes every room field a truncated payload fully contains, at every length', () => {
+    // biome-ignore format: one entry per ServerStats member, in declaration order.
+    const struct: Array<[name: string, size: number]> = [
+      ['Battery', 2], ['TX queue', 2], ['Noise floor', 2], ['Last RSSI', 2],
+      ['RX packets', 4], ['TX packets', 4], ['TX airtime', 4], ['Uptime', 4],
+      ['Flood sent', 4], ['Direct sent', 4], ['Flood rx', 4], ['Direct rx', 4],
+      ['Error events', 2], ['Last SNR', 2], ['Direct dups', 2], ['Flood dups', 2],
+      ['Posted', 2], ['Post pushes', 2],
+    ];
+    let end = 0;
+    const ends = struct.map(([, size]) => (end += size));
+    expect(end).toBe(52);
+
+    const full = roomStatsPayload(3, 2);
+    for (let len = 0; len <= full.length; len++) {
+      const names = decodeStatusFields(full.subarray(0, len), 'room').map((f) => f.name);
+      expect(names, `payload length ${len}`).toEqual(struct.filter((_, i) => ends[i] <= len).map(([name]) => name));
     }
   });
 

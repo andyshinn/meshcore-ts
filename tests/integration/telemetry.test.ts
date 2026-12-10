@@ -450,6 +450,16 @@ describe('buildTelemetryReqData', () => {
   });
 });
 
+describe('buildStatusReqData', () => {
+  // The bytes CMD_SEND_STATUS_REQ puts after the tag (companion
+  // BaseChatMesh::sendRequest(recipient, req_type, ...)): req_type, 4 reserved
+  // zero bytes, 4 random bytes.
+  it('encodes REQ_TYPE_GET_STATUS, 4 zero bytes and a random tail', () => {
+    expect(Protocol.buildStatusReqData(Buffer.from('deadbeef', 'hex')).toString('hex')).toBe('0100000000deadbeef');
+    expect(Protocol.buildStatusReqData()).toHaveLength(9);
+  });
+});
+
 describe('reply correlation: every RESP_OK / RESP_ERR has an owner', () => {
   it('a self advert written first keeps its RESP_OK away from self telemetry', async () => {
     const { session, transport } = connected();

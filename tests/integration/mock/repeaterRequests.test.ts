@@ -52,8 +52,17 @@ describe.each(REACHES)('repeater requests, %s', (reach) => {
     expect(await session.sendStatusReq(key)).toEqual({ ok: true });
     await settle(5_000);
 
-    expect(radio).toHaveReceivedCommand('SEND_STATUS_REQ', { publicKey: hill.publicKey });
-    expect(radio).toHavePushed('STATUS_RESPONSE', { pubKeyPrefix: hill.publicKey.subarray(0, 6) });
+    // Sent as a binary request carrying the bytes CMD_SEND_STATUS_REQ would
+    // put on the air (REQ_TYPE_GET_STATUS, 4 zero bytes, 4 random), so the
+    // companion matches the reply by tag rather than by key (#124).
+    expect(radio).not.toHaveReceivedCommand('SEND_STATUS_REQ');
+    expect(radio).toHaveReceivedCommand(
+      'SEND_BINARY_REQ',
+      (c) =>
+        toHex(c.publicKey) === toHex(hill.publicKey) && c.data.length === 9 && toHex(c.data.subarray(0, 5)) === '0100000000',
+    );
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
+    expect(radio).toHavePushed('BINARY_RESPONSE');
     const snaps = events.of('repeaterStatus').map(([s]) => s);
     expect(snaps).toHaveLength(1);
     expect(snaps[0].contactKey).toBe(key);

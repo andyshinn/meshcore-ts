@@ -1,10 +1,10 @@
-import { ERR_CODE, toHex } from '@andyshinn/meshcore-mock-radio';
+import { ERR_CODE, TXT_TYPE, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Contact management against the radio's contact table: add, remove,
-// favourite, telemetry permissions, out-path, the local-only lookups, and the
+// favourite, telemetry and remote CLI permissions, out-path, the local-only lookups, and the
 // discovered pool that holds every node the session has heard of.
 //
 // Firmware: CMD_ADD_UPDATE_CONTACT / CMD_REMOVE_CONTACT / CMD_RESET_PATH /
@@ -269,6 +269,189 @@ describe('setContactTelemetryPerms', () => {
   });
 });
 
+describe('setContactRemoteCli', () => {
+  test('writes bit 4, keeping the favourite and telemetry bits', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    await session.setContactFavourite(toHex(alice.publicKey), true);
+    await session.setContactTelemetryPerms(keyOf(alice), { base: true, loc: false, env: true });
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+    events.clear();
+
+    await expect(session.setContactRemoteCli(keyOf(alice), true)).resolves.toBe(true);
+
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0b1_1011);
+    expect(session.state.getContact(keyOf(alice))).toMatchObject({
+      favourite: true,
+      telemetryPerms: { base: true, loc: false, env: true },
+      remoteCliAllowed: true,
+    });
+    expect(events.of('contactUpserted').at(-1)?.[0].remoteCliAllowed).toBe(true);
+    expect(session.state.listDiscovered()).toEqual([expect.objectContaining({ remoteCliAllowed: true })]);
+
+    // Revoking clears only bit 4; a bare public key works too.
+    await expect(session.setContactRemoteCli(toHex(alice.publicKey), false)).resolves.toBe(true);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0b1011);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+  });
+
+  test('the radio runs a remote CLI command only from a permitted contact', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    radio.frameLog.mark('connected');
+
+    // Not permitted: the radio hands the command to the app and does not reply.
+    alice.dm(radio, 'get name', { txtType: TXT_TYPE.CLI_COMMAND });
+    await settle(3_000);
+    expect(radio).toHavePushed('MSG_WAITING', undefined, { since: 'mark' });
+    expect(alice.messages).toEqual([]);
+
+    await session.setContactRemoteCli(keyOf(alice), true);
+    alice.dm(radio, 'get name', { txtType: TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => alice.messages.length > 0, { what: 'the CLI reply' });
+    expect(alice.messages).toEqual([
+      expect.objectContaining({ txtType: TXT_TYPE.CLI_DATA, text: expect.stringContaining(radio.state.prefs.nodeName) }),
+    ]);
+  });
+
+  test('a revoke overlapping another rewrite of the contact stays revoked', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+
+    // Each call rewrites the whole record. Run concurrently, the second must
+    // start from the first one's result, not from the bits both read up front.
+    await expect(
+      Promise.all([
+        session.setContactRemoteCli(keyOf(alice), false),
+        session.setContactTelemetryPerms(keyOf(alice), { base: true, loc: false, env: false }),
+        session.setContactFavourite(toHex(alice.publicKey), true),
+        session.setContactPath(keyOf(alice), ''),
+      ]),
+    ).resolves.toEqual([true, true, undefined, undefined]);
+
+    expect(radio.state.findContact(alice.publicKey)).toMatchObject({ flags: 0b0011, outPathLen: 0 });
+    expect(session.state.getContact(keyOf(alice))).toMatchObject({
+      favourite: true,
+      telemetryPerms: { base: true, loc: false, env: false },
+      remoteCliAllowed: false,
+      hops: 0,
+    });
+    expect(session.state.listDiscovered()).toEqual([
+      expect.objectContaining({
+        favourite: true,
+        remoteCliAllowed: false,
+        telemetryPerms: { base: true, loc: false, env: false },
+      }),
+    ]);
+  });
+
+  test('a change queued before a restart does not run on the new session', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+    const granted = radio.frameLog.mark('granted');
+
+    transport.faults.replyTo('ADD_UPDATE_CONTACT', { delay: 1_000 });
+    const revoke = session.setContactRemoteCli(keyOf(alice), false);
+    const regrant = session.setContactRemoteCli(keyOf(alice), true); // queued behind the revoke
+    await settle(10);
+    session.stop();
+    session.start();
+
+    await expect(revoke).resolves.toBe(false);
+    await expect(regrant).resolves.toBe(false);
+    await settle(3_000);
+    // Only the revoke reached the radio.
+    expect(radio.frameLog.since(granted).filter((f) => f.type === 'ADD_UPDATE_CONTACT' && f.dir === 'in')).toHaveLength(1);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+  });
+
+  test('a change queued before a reconnect does not run on the new link', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+    const granted = radio.frameLog.mark('granted');
+
+    transport.faults.replyTo('ADD_UPDATE_CONTACT', { delay: 1_000 });
+    const revoke = session.setContactRemoteCli(keyOf(alice), false);
+    const regrant = session.setContactRemoteCli(keyOf(alice), true); // queued behind the revoke
+    const favourite = session.setContactFavourite(toHex(alice.publicKey), true).catch((e: unknown) => e);
+    await settle(10);
+    transport.faults.disconnect();
+    await settle(0);
+    transport.reconnect();
+    await advanceUntil(() => session.getSyncProgress().phase === 'done', { what: 'the second handshake' });
+
+    await expect(revoke).resolves.toBe(false);
+    await expect(regrant).resolves.toBe(false);
+    await expect(favourite).resolves.toEqual(new Error('the connection closed before the request was sent'));
+    await settle(3_000);
+    // Only the revoke reached the radio.
+    expect(radio.frameLog.since(granted).filter((f) => f.type === 'ADD_UPDATE_CONTACT' && f.dir === 'in')).toHaveLength(1);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+  });
+
+  test('a radio refusal resolves false and leaves state alone', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session, logs } = await connect({ radio, transport });
+    refuseContactWrites(radio, ERR_CODE.TABLE_FULL);
+
+    await expect(session.setContactRemoteCli(keyOf(alice), true)).resolves.toBe(false);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+    expect(logs).toContainEqual({ level: 'warn', message: expect.stringMatching(/setContactRemoteCli not confirmed/) });
+  });
+
+  test('an unknown key throws UnknownContactError', async ({ world, radio, transport }) => {
+    const ghost = world.companion({ name: 'Ghost' });
+    const { session } = await connect({ radio, transport });
+    await expect(session.setContactRemoteCli(keyOf(ghost), true)).rejects.toBeInstanceOf(Errors.UnknownContactError);
+  });
+});
+
+describe('remote CLI permission on a discovered-only node', () => {
+  test.override({ mockRadioOptions: { radio: { prefs: { manualAddContacts: 1, autoaddConfig: 0 } } } });
+
+  test('a discovered-only node gets the bit when it is added to the radio', async ({ world, radio, transport }) => {
+    const carol = world.companion({ name: 'Carol' });
+    const { session } = await connect({ radio, transport });
+    radio.hears(carol);
+    await settle(3_000);
+    radio.frameLog.mark('Carol discovered');
+
+    await expect(session.setContactRemoteCli(keyOf(carol), true)).resolves.toBe(true);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
+    expect(session.state.listDiscovered()).toEqual([
+      expect.objectContaining({ key: keyOf(carol), onRadio: false, remoteCliAllowed: true }),
+    ]);
+
+    await session.addContactToRadio(toHex(carol.publicKey));
+    expect(radio.state.findContact(carol.publicKey)?.flags).toBe(0x10);
+  });
+
+  test('a revoke issued while the add is in flight reaches the radio', async ({ world, radio, transport }) => {
+    const carol = world.companion({ name: 'Carol' });
+    const { session } = await connect({ radio, transport });
+    radio.hears(carol);
+    await settle(3_000);
+    await session.setContactRemoteCli(keyOf(carol), true);
+
+    await Promise.all([session.addContactToRadio(toHex(carol.publicKey)), session.setContactRemoteCli(keyOf(carol), false)]);
+
+    expect(radio.state.findContact(carol.publicKey)?.flags).toBe(0);
+    expect(session.state.getContact(keyOf(carol))?.remoteCliAllowed).toBe(false);
+  });
+});
+
 describe('setContactPreferDirect', () => {
   test('is local only', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
@@ -412,6 +595,59 @@ describe('getContactByKey', () => {
     });
     await expect(missing).resolves.toBeNull();
     expect(radio).toHaveReceivedCommand('GET_CONTACT_BY_KEY', { publicKey: ghost.publicKey });
+  });
+});
+
+// A RESP_CONTACT names its key but not its request, so a lookup and a
+// GET_CONTACTS walk never run at the same time (#116). The mock writes a walk's
+// frames all at once (firmware streams them from its main loop), so it can't put
+// a lookup's answer in the middle of a walk; these check the ordering instead.
+describe('getContactByKey and contact list walks', () => {
+  test('a lookup made while a walk is in flight is written once the walk is over', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+
+    transport.faults.replyTo('GET_CONTACTS', { delay: 2_000 }); // keep the walk in flight
+    const walk = session.getContacts();
+    await settle(100);
+    const lookup = session.getContactByKey(toHex(alice.publicKey));
+    await settle(1_000);
+    expect(radio).not.toHaveReceivedCommand('GET_CONTACT_BY_KEY');
+
+    await settle(1_000); // the walk's frames arrive
+    expect((await walk).map((c) => c.name)).toEqual(['Alice']);
+    await settle(100);
+    await expect(lookup).resolves.toMatchObject({ name: 'Alice' });
+    expect(radio).toHaveReceivedCommand('GET_CONTACT_BY_KEY', { publicKey: alice.publicKey });
+  });
+
+  test("a walk waits for a timed-out lookup's late answer, and no tombstone outlives it", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    const ghost = world.companion({ name: 'Ghost' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+
+    transport.faults.replyTo('GET_CONTACT_BY_KEY', { delay: 7_000 }); // past the 5 s timeout
+    const lookup = session.getContactByKey(toHex(alice.publicKey));
+    await settle(5_000);
+    await expect(lookup).resolves.toBeNull();
+
+    const mark = radio.frameLog.lastSeq;
+    const walk = session.getContacts();
+    await settle(1_000);
+    expect(radio.frames.filter((f) => f.seq > mark && f.type === 'GET_CONTACTS')).toEqual([]);
+    // The late RESP_CONTACT clears the tombstone, and the walk goes.
+    await settle(1_500);
+    expect(radio).toHaveReceivedCommand('GET_CONTACTS');
+    expect((await walk).map((c) => c.name)).toEqual(['Alice']);
+
+    // A later command gets its own NOT_FOUND rather than timing out.
+    await expect(session.removeContactFromRadio(toHex(ghost.publicKey))).resolves.toBeUndefined();
   });
 });
 

@@ -83,6 +83,12 @@ export interface Contact {
    *  Firmware contact flags bits 1-3. Present on every contact the radio
    *  reported; undefined on placeholders synthesized from a message prefix. */
   telemetryPerms?: TelemetryPerms;
+  /** Whether this contact may run this radio's CLI over the air (firmware
+   *  contact flags bit 4, companion firmware 1.18+). The radio runs a CLI
+   *  command from such a contact and replies to it; from any other contact the
+   *  command reaches the app as a message. Present on every contact the radio
+   *  reported; undefined on placeholders synthesized from a message prefix. */
+  remoteCliAllowed?: boolean;
   /** Hex-encoded out-path bytes (no separators) mirroring the firmware's
    *  advert.out_path. Empty / undefined means "flood" (no source-route). The
    *  byte length must be a multiple of `outPathHashSize`. */
@@ -411,6 +417,21 @@ export interface DeviceCapabilities {
    *  so older firmware isn't locked out. The firmware detects the module at
    *  boot only: one attached later reads `false` until the radio reboots. */
   gps?: boolean;
+  /** Which companion CLI the radio runs. Firmware 1.18 and 1.19 both report
+   *  ver code 14, so the session asks: it runs `get ble.name` (a 1.19 key)
+   *  over CMD_RUN_CLI_COMMAND once per connect on ver code 14+, during the
+   *  handshake and before phase `done`, and again on demand while unknown.
+   *  `'1.18'` (it answers `Unknown command`): tz.offset keeps whole hours, and
+   *  the ble.name, adc.multiplier, buzzer and `gps …` keys are unknown.
+   *  `'1.19'` (it answers the name): 1.19 or later, with the 1.19 keys and
+   *  fractional tz.offset. Some of those keys still depend on the build or
+   *  board: `buzzer` needs PIN_BUZZER, `gps …` a location provider, and
+   *  `adc.multiplier` an adjustable ADC; without them they answer `Unknown
+   *  command` or an error. `undefined` before the probe answers, below ver
+   *  code 14, when the probe failed (no reply, RESP_ERR, an unexpected reply)
+   *  and after a disconnect. DeviceInfo.firmwareVersion is not used: it is
+   *  whatever the build sets FIRMWARE_VERSION to. */
+  companionCli?: '1.18' | '1.19';
 }
 export const DEFAULT_DEVICE_CAPABILITIES: DeviceCapabilities = {
   identityKeyIO: false,
@@ -419,8 +440,9 @@ export const DEFAULT_DEVICE_CAPABILITIES: DeviceCapabilities = {
 
 /** Decoded admin-response payload surfaced from a repeater. `payloadHex` is
  *  always populated so raw bytes can be shown when decoding can't make sense of
- *  them; `fields` is the best-effort decode (status: well-known firmware
- *  layout; telemetry: CayenneLPP). */
+ *  them; `fields` is the best-effort decode (status: the firmware stats struct
+ *  for the sender's contact kind, repeater or room server; telemetry:
+ *  CayenneLPP). */
 export interface RepeaterStatusSnapshot {
   contactKey: string;
   receivedAt: number;
@@ -504,6 +526,26 @@ export interface CliUnmatchedEvent {
   stale?: boolean;
 }
 
+/** An inbound CLI command (txt_type CLI_COMMAND) from a contact the radio
+ *  did not let run it: companion firmware ≥ v1.18 runs a CLI_COMMAND only from
+ *  a contact with the remote-CLI permission flag, and queues any other to the
+ *  app instead. The command was not run and no reply went back. These are
+ *  never inserted into the message store; render them as "X tried to run a
+ *  command on your radio", not as a chat line. */
+export interface CliCommandReceivedEvent {
+  /** Set when the sender prefix matches a known contact; absent otherwise. No
+   *  placeholder contact is synthesised for CLI traffic. */
+  contactKey?: string;
+  /** 6-byte sender public-key prefix, lowercase hex. */
+  senderPrefixHex: string;
+  /** The command text, as sent. */
+  command: string;
+  /** Sender timestamp (the sender's clock), ms since the epoch. */
+  ts: number;
+  /** Wall-clock ms at which the command was decoded. */
+  receivedAt: number;
+}
+
 /** A live telemetry subscription on a repeater or sensor, as the session
  *  tracks it (see `MeshCoreSession.subscribeTelemetry`). */
 export interface TelemetrySubscription {
@@ -527,6 +569,22 @@ export interface TelemetrySubscription {
   autoRenew: boolean;
   /** The watched values (as requested, before firmware rounding). */
   minDeltas: Array<{ channel: number; type: number; delta: number }>;
+}
+
+/** A push tag a node may still be pushing under, and until when (see
+ *  `MeshCoreSession.getTelemetryPushLeases`). Plain data, safe to persist as
+ *  JSON and hand to `guardTelemetryPushLeases` in a later session. */
+export interface TelemetryPushLease {
+  contactKey: string;
+  /** The push tag, lowercase hex in wire (little-endian) byte order, as
+   *  `TelemetrySubscription.pushTagHex`. */
+  pushTagHex: string;
+  /** Wall-clock ms the node's lease on the tag ends, as the session counts
+   *  it: from when the request was sent, so the node's may run a few
+   *  seconds longer (the request's transit time), which the guard's 5 min
+   *  margin covers. May be in the past for a lease that just ended: a push
+   *  sent before then may still be crossing the mesh. */
+  leaseEndsAt: number;
 }
 
 /** One telemetry push from a subscribed node. */

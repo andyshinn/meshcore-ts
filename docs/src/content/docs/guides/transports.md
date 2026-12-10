@@ -125,6 +125,11 @@ await transport.close(); // destroys the socket; state returns to idle
 
 Options: `{ host, port, connectTimeoutMs? = 10000, maxFrameBytes? = 256, createSocket? }`.
 `createSocket(host, port)` is a test seam (defaults to `net.createConnection`).
+`send()` resolves once the socket has queued the frame; `whenWritten()`
+resolves once the socket's write callbacks report every frame sent so far
+handed to the OS, or once the socket closes and drops the rest. A
+`createSocket` socket that is not a Node.js Writable stream is waited on for at
+most 10 seconds until it first calls a write callback.
 `Transports.createTcp(opts)` is the factory form. State transitions are
 `idle → connecting → connected → idle` (on `close()` or a remote hang-up). A
 connect failure or timeout ends in `error`, as does a socket error on a live

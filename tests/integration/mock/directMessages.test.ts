@@ -1,6 +1,6 @@
 import { type MockRadio, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
-import { Features } from '../../../src/index.js';
+import { Features, Protocol } from '../../../src/index.js';
 import { drive } from './support/drive';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
@@ -8,6 +8,10 @@ import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio'
 // sendDmText and its RESP_SENT / PUSH_SEND_CONFIRMED state machine,
 // sendDmTextWithRetry's retry and flood fallback, and inbound DMs drained from
 // the radio's offline queue.
+
+/** ContactInfo flag bit: the contact may run CLI commands on this radio
+ *  (fw: companion_radio ContactInfo::isRemoteCLIAllowed). */
+const CONTACT_FLAG_REMOTE_CLI = 0x10;
 
 /** The one-byte path hash of a node, as it appears in a 1-byte-hash path. */
 const hashOf = (node: { publicKey: Uint8Array }) => toHex(node.publicKey.subarray(0, 1));
@@ -325,6 +329,130 @@ describe('sendDmTextWithRetry', () => {
     expect(alice.messages.map((m) => m.text)).toEqual(['first']);
   });
 
+  // #121: stop() refused each write while stopped, but a retry loop waiting
+  // out an attempt resumed after it. A start() before the next attempt was
+  // due sent that attempt on the new session.
+  test('stop() ends the retries: a quick start() does not send the next attempt', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice', ack: false });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'anyone?', 'm1');
+    await advanceUntil(() => events.of('messageState').some(([, s]) => s === 'sent'), { what: 'RESP_SENT' });
+    session.stop();
+    session.start();
+
+    // Settles at once, not after the attempt's 30 s wait.
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    // Past every attempt the loop would have made.
+    await settle(200_000);
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    // The restarted session itself still sends.
+    await expect(session.sendDmText(keyOf(alice), 'again', 'm2')).resolves.toEqual({ ok: true });
+    expect(dmSends(radio)).toHaveLength(2);
+    session.stop();
+  });
+
+  test('stop() before RESP_SENT fails the message once', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    transport.faults.replyTo('SEND_TXT_MSG', { delay: 7_000 });
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1');
+    await advanceUntil(() => dmSends(radio).length === 1, { what: 'the first attempt' });
+    session.stop();
+
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    await settle(200_000);
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([['m1', 'failed']]);
+  });
+
+  test('stop() from a listener on the ACK itself still resolves ok', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    // Registered before the retry's own listener, so it runs first.
+    session.events.on('messageState', (_id, state) => {
+      if (state === 'ack') session.stop();
+    });
+
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1'));
+
+    expect(result).toEqual({ ok: true });
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'ack'],
+    ]);
+  });
+
+  test("stop() and start() from the 'sent' listener: the old ACK is not credited after the restart", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    session.events.on('messageState', (_id, state) => {
+      if (state !== 'sent') return;
+      session.stop();
+      session.start();
+    });
+
+    const result = await drive(session.sendDmTextWithRetry(keyOf(alice), 'hello', 'm1'));
+    expect(result).toEqual({ ok: false, error: 'session stopped' });
+    // Alice acks; the radio pushes SEND_CONFIRMED to the restarted session.
+    await advanceUntil(() => radio.frameLog.ofType('SEND_CONFIRMED', 'out').length > 0, { what: "Alice's ACK" });
+    await settle(1_000);
+
+    expect(dmSends(radio)).toHaveLength(1);
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    session.stop();
+  });
+
+  test("a 'failed' listener that throws during stop() throws out of stop(), and the session can start again", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice', ack: false });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    const boom = (_id: string, state: string) => {
+      if (state === 'failed') throw new Error('listener failed');
+    };
+
+    const pending = session.sendDmTextWithRetry(keyOf(alice), 'anyone?', 'm1');
+    await advanceUntil(() => events.of('messageState').some(([, s]) => s === 'sent'), { what: 'RESP_SENT' });
+    session.events.on('messageState', boom);
+    expect(() => session.stop()).toThrow('listener failed');
+    session.events.off('messageState', boom);
+
+    await expect(drive(pending, { timeoutMs: 1_000 })).resolves.toEqual({ ok: false, error: 'session stopped' });
+    expect(events.of('messageState')).toEqual([
+      ['m1', 'sent'],
+      ['m1', 'failed'],
+    ]);
+    session.start();
+    await settle(1_000);
+    await expect(session.sendDmText(keyOf(alice), 'again', 'm2')).resolves.toEqual({ ok: true });
+    session.stop();
+  });
+
   test('refuses oversize text up front', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     world.link(radio, alice, { snr: 8, rssi: -80 });
@@ -436,5 +564,79 @@ describe('inbound DMs', () => {
     expect(messages[0].meta?.timesHeard).toBe(2);
     const [[a], [b]] = events.of('messageUpserted');
     expect(b.id).toBe(a.id);
+  });
+});
+
+describe('inbound CLI commands (txt_type CLI_COMMAND)', () => {
+  // Companion firmware ≥ v1.18 (MyMesh::onCLICommandRecv): a CLI_COMMAND from a
+  // contact without the remote-CLI flag is queued to the app with txt_type 3.
+  test('from a contact without remote CLI: cliCommandReceived, not a chat line', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+
+    const sent = alice.dm(radio, 'set name pwned', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => events.of('cliCommandReceived').length > 0, { what: 'the CLI command' });
+
+    expect(radio).toHavePushed('MSG_WAITING');
+    expect(events.of('cliCommandReceived')).toEqual([
+      [
+        {
+          contactKey: keyOf(alice),
+          senderPrefixHex: toHex(alice.publicKey.subarray(0, 6)),
+          command: 'set name pwned',
+          ts: sent.timestamp * 1000,
+          receivedAt: expect.any(Number),
+        },
+      ],
+    ]);
+    expect(session.state.getMessagesForKey(keyOf(alice))).toEqual([]);
+    expect(events.of('messageUpserted')).toEqual([]);
+    expect(events.of('cliUnmatched')).toEqual([]);
+    // The radio did not run it: no reply went back, and its name is unchanged.
+    await settle(2_000);
+    expect(alice.messages).toEqual([]);
+    expect(radio.state.prefs.nodeName).not.toBe('pwned');
+  });
+
+  test('a DM queued behind a CLI command is still drained', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    // Both land in the radio's offline queue before the session connects, so
+    // the handshake drain has to pull the DM after the CLI command.
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await settle(2_000);
+    alice.dm(radio, 'and hello');
+    await settle(2_000);
+    expect(radio.state.offlineQueue).toHaveLength(2);
+
+    const { session, events } = await connect({ radio, transport });
+    await advanceUntil(() => radio.frameLog.ofType('NO_MORE_MESSAGES', 'out').length > 0, {
+      what: 'the drain to finish',
+    });
+
+    expect(radio.state.offlineQueue).toHaveLength(0);
+    expect(events.of('cliCommandReceived')).toEqual([[expect.objectContaining({ command: 'ver' })]]);
+    expect(session.state.getMessagesForKey(keyOf(alice)).map((m) => m.body)).toEqual(['and hello']);
+  });
+
+  test('from a contact with remote CLI: the radio runs it and the app sees nothing', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const entry = radio.state.findContact(alice.publicKey);
+    if (!entry) throw new Error('Alice not on the radio');
+    entry.flags |= CONTACT_FLAG_REMOTE_CLI;
+    const { session, events } = await connect({ radio, transport });
+
+    alice.dm(radio, 'ver', { txtType: Protocol.TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => alice.messages.length > 0, { what: "the radio's CLI reply" });
+
+    expect(alice.messages).toEqual([expect.objectContaining({ txtType: Protocol.TXT_TYPE.CLI_DATA })]);
+    await settle(1_000);
+    expect(events.of('cliCommandReceived')).toEqual([]);
+    expect(session.state.getMessagesForKey(keyOf(alice))).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@ export type { AutoAddFlagsInput } from './features/autoAdd';
 export type { SendChannelTextResult } from './features/channelMessages';
 export { channelMessageId, channelTextBudget, MAX_CHANNEL_TEXT_BYTES } from './features/channelMessages';
 export type {
+  CompanionCliLevel,
   CompanionGpsFix,
   CompanionGpsFixStats,
   CompanionGpsStatus,
@@ -32,5 +33,9 @@ export type {
   RequestSentInfo,
 } from './features/repeaterAdmin';
 export type { SelfInfo } from './features/selfInfo';
-export type { SubscribeTelemetryOptions, UnsubscribeTelemetryOptions } from './features/telemetrySubscriptions';
+export type {
+  AutoRenewOptions,
+  SubscribeTelemetryOptions,
+  UnsubscribeTelemetryOptions,
+} from './features/telemetrySubscriptions';
 export type { TuningParams } from './features/tuning';

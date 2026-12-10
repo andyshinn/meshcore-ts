@@ -228,12 +228,22 @@ export const CMD = {
 // MeshCore mobile clients and unlocks V3 receive frames (RESP_*_MSG_RECV_V3).
 export const APP_PROTOCOL_VERSION = 4;
 
-// Text-message types per firmware (companion_radio/MyMesh.cpp):
-// plain text, CLI/data (repeater commands etc.), and signed plain.
+// Text-message types per firmware (helpers/TxtDataHelpers.h):
+// plain text, CLI/data (repeater commands and every CLI reply), signed plain,
+// and an explicit CLI command (companion firmware ≥ v1.18).
 export const TXT_TYPE = {
   PLAIN: 0,
   CLI_DATA: 1,
   SIGNED_PLAIN: 2,
+  /** A CLI command sent to another companion (TXT_TYPE_CLI_COMMAND,
+   *  companion firmware ≥ v1.18). When the sender has the remote-CLI
+   *  permission the radio runs it itself, replying with CLI_DATA when the
+   *  command produces a reply (`reboot` never does), and the app sees
+   *  nothing. Otherwise the radio queues it to the app as a message with this
+   *  type, which the session surfaces on `cliCommandReceived`
+   *  (companion_radio/MyMesh.cpp onCLICommandRecv). Firmware ≤ v1.17 drops an
+   *  inbound type 3 and answers a send of one with ERR_CODE_UNSUPPORTED_CMD. */
+  CLI_COMMAND: 3,
 } as const;
 
 export const RESP = {
@@ -465,8 +475,11 @@ export const ERR_EVENT = {
   CAD_TIMEOUT: 1 << 1,
   /** The radio was out of receive mode for over 8 seconds. */
   STARTRX_TIMEOUT: 1 << 2,
-  /** Role-specific. Firmware 1.19+ repeaters and sensors set it when they drop
-   *  an inbound text or CLI command that is not valid UTF-8, has a control
-   *  character other than tab, LF and CR, or has non-zero padding. */
+  /** Role-specific. Firmware 1.19+ repeaters, room servers and sensors set it
+   *  when they drop an inbound text, room post or CLI command that fails
+   *  their text and padding check (`mesh::isValidUtf8TextAndPadding`): a
+   *  malformed UTF-8 lead or continuation byte, a control character other
+   *  than tab, LF and CR, or a non-zero byte after the NUL terminator other
+   *  than the extended attempt byte right after it. */
   DIAG1: 1 << 8,
 } as const;

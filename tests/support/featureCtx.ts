@@ -2,7 +2,8 @@ import { Buffer } from 'node:buffer';
 import { AdminSessionStore } from '../../src/features/adminSessions';
 import { createChannelsRuntime } from '../../src/features/channels';
 import { createCompanionCliRuntime } from '../../src/features/companionCli';
-import { createContactsIterRuntime } from '../../src/features/contacts';
+import { contactByKeyTakesErr, createContactsIterRuntime } from '../../src/features/contacts';
+import { createGpsRuntime } from '../../src/features/customVars';
 import { createDeviceAdminRuntime } from '../../src/features/deviceAdmin';
 import { createDmRuntime } from '../../src/features/directMessages';
 import { createDrainRuntime } from '../../src/features/drain';
@@ -11,13 +12,14 @@ import { createPathDiagRuntime } from '../../src/features/pathDiagnostics';
 import { PendingChannelSends } from '../../src/features/pendingChannelSends';
 import { RecentInboundChannelMessages } from '../../src/features/recentInboundChannelMessages';
 import { createAdminCorrRuntime } from '../../src/features/repeaterAdmin';
-import { createReplyOrderRuntime } from '../../src/features/replyOrder';
+import { createReplyOrderRuntime, markNextReplyMaybeTaken } from '../../src/features/replyOrder';
 import { createTelemetrySubsRuntime } from '../../src/features/telemetryPushes';
 import { DmObservations, MeshObservations } from '../../src/model/meshObservations';
 import { SessionState } from '../../src/model/state/model';
 import type { Contact } from '../../src/model/types';
 import { MeshCoreEvents } from '../../src/ports/events';
 import { noopLogger } from '../../src/ports/logger';
+import { RESP } from '../../src/protocol/codes';
 
 /** 32-byte (64 hex) fixture pubkey; the first 6 bytes (12 hex) are the prefix. */
 export const PK = 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';
@@ -65,12 +67,20 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
     requestOrError: async () => {
       throw new Error('requestOrError not used in these tests');
     },
+    // The session's marking, over the queues this ctx has: no ack FIFO here.
+    noteReplyDropped: (code: number, errorCode?: number) => {
+      const lookups = contactByKeyTakesErr(errorCode) ? ctx.rt.contactsIter.pendingContactByKey : [];
+      if (code === RESP.SENT) markNextReplyMaybeTaken(ctx.rt.adminCorr.adminSentQueue, ctx.rt.dm.dmSendQueue);
+      else if (code === RESP.ERR) {
+        markNextReplyMaybeTaken(ctx.rt.adminCorr.adminSentQueue, ctx.rt.dm.dmSendQueue, lookups);
+      }
+    },
     events,
     state,
     log: noopLogger,
     admin,
     rt: {
-      link: { firmwareVerCode: 0 },
+      link: { firmwareVerCode: 0, generation: 0, companionCliProbe: null, companionCliProbeWait: null },
       meshObs: new MeshObservations(),
       dmObs: new DmObservations(),
       pendingChannelSends: new PendingChannelSends(),
@@ -85,9 +95,11 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
       adminCorr: createAdminCorrRuntime(),
       replyOrder: createReplyOrderRuntime(),
       companionCli: createCompanionCliRuntime(),
+      gps: createGpsRuntime(),
     },
     getTransportState: () => 'connected',
     contactsSync: () => {},
+    withContactRecordLock: (_contactKey, fn) => fn(),
   };
   return { ctx, state, events, admin, writes };
 }

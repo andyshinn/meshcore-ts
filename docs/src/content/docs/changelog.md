@@ -9,6 +9,103 @@ carry behaviour changes.
 
 ## Unreleased
 
+### Added
+
+- **`Errors.CompanionCliError` flags `unsupported`.** It is true when the
+  firmware knows the key but the board lacks the hardware behind it and
+  answers `Error: unsupported`: `getCompanionAdcMultiplier` /
+  `setCompanionAdcMultiplier` on a board without an adjustable ADC. Before,
+  only the reply text told this apart from a refused value. See
+  [Typed CLI helpers](../guides/events-and-state/#typed-cli-helpers).
+
+- **Inbound CLI commands surface on `cliCommandReceived`.** Companion firmware
+  v1.18+ queues a CLI command (`TXT_TYPE_CLI_COMMAND`, 3) from a contact
+  without the remote-CLI permission to the app instead of running it. The
+  session used to store it as an ordinary DM whose text was the command. It
+  now emits `cliCommandReceived` (`{ contactKey, senderPrefixHex, command, ts,
+  receivedAt }`) and keeps it out of the message store, the way a stray CLI
+  reply goes to `cliUnmatched`, so an app can show "X tried to run a command
+  on your radio" instead of a chat line. New `Protocol.TXT_TYPE.CLI_COMMAND`,
+  `Models.CliCommandReceivedEvent` and `Ports.EventName.CLI_COMMAND_RECEIVED`.
+  Firmware v1.17 drops these commands, so the event never fires there. See
+  [CLI sends are not DMs](../guides/events-and-state/#cli-sends-are-not-dms).
+  ([#131](https://github.com/andyshinn/meshcore-ts/issues/131))
+
+- **Auto-renew under an app-supplied lock.** `subscribeTelemetry`'s
+  `autoRenew` also takes `{ acquire }`, a function the session calls before
+  each renewal (retries too) that resolves a release function once the
+  app's lock is held. The renewal goes out under that lock and the lock is
+  released once its reply is in or timed out, so a renewal can no longer
+  land in the middle of the app's login or status request to the node. The
+  `signal` passed to `acquire` aborts when the renewal is no longer wanted;
+  a rejected `acquire` counts as a failed renewal and is retried. An
+  `autoRenew` object without an `acquire` function rejects with `TypeError`
+  before sending. `autoRenew: true` is unchanged. New
+  `Features.AutoRenewOptions` type. See
+  [Renewing under your app's lock](../guides/telemetry-subscriptions/#renewing-under-your-apps-lock).
+  ([#135](https://github.com/andyshinn/meshcore-ts/issues/135))
+
+- **Telemetry push tags survive an app restart.** A node keeps its
+  subscription lease (up to 1 h on a repeater) after the app exits, and a
+  push under it that lands during a `repeaterLogin` to that node could pass
+  as the login's reply in the next process (a failed login, or a successful
+  one when the push timestamp's low byte is 0). New
+  `session.getTelemetryPushLeases()` lists every push tag a node may still be
+  pushing under, as `Models.TelemetryPushLease`
+  (`{ contactKey, pushTagHex, leaseEndsAt }`, plain JSON), and
+  `session.guardTelemetryPushLeases(leases)` guards them in a new session
+  until each lease ends, plus 5 min, as a disconnect does within one
+  process: such a login rejects with `Errors.TelemetryPushAsLoginError`.
+  Seeded tags are not routed, and a fresh push tag avoids them. An
+  acknowledged `unsubscribeTelemetry` now also ends the guarded leases for
+  that node, since the node drops its one subscription per client. See
+  [across an app restart](../guides/telemetry-subscriptions/#across-an-app-restart).
+  ([#126](https://github.com/andyshinn/meshcore-ts/issues/126))
+
+- **Remote CLI permission per contact.** Companion firmware 1.18 added contact
+  flag bit 4 (`0x10`): a contact holding it can run this radio's CLI over the
+  air. `Contact.remoteCliAllowed` and `DiscoveredContact.remoteCliAllowed`
+  decode it, and `session.setContactRemoteCli(contactKey, allowed)` grants or
+  revokes it, keeping the favourite and telemetry bits. It writes and resolves
+  like `setContactTelemetryPerms`. Helpers: `Models.remoteCliAllowedFromFlags`,
+  `Models.flagsWithRemoteCli`, `Models.CONTACT_FLAG_REMOTE_CLI`.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
+
+- **`DeviceCapabilities.companionCli` tells companion CLI 1.18 from 1.19.**
+  Both report `FIRMWARE_VER_CODE` 14. On ver code 14+ the handshake runs
+  `get ble.name` (a 1.19 key) once per connect: `Unknown command` sets
+  `'1.18'`, a name sets `'1.19'`, before `syncProgress` reaches `done`. It is
+  `undefined` below ver code 14, when the probe gets no answer (it stops
+  waiting once a later command is answered, so it never holds up the next
+  command's `RESP_ERR`), and after a disconnect, which now clears `gps` and
+  `companionCli` in one `deviceCapabilities` event. New `Features.CompanionCliLevel` type. See
+  [1.18 or 1.19](../guides/events-and-state/#118-or-119).
+  ([#133](https://github.com/andyshinn/meshcore-ts/issues/133))
+
+### Changed
+
+- **`subscribeTelemetry` refuses a companion that drops pushes, and names
+  "no reply".** Companion firmware before v1.18 (`FIRMWARE_VER_CODE` 13)
+  throws away every reply no request is waiting for, which is what a
+  telemetry push is, so a node could grant a subscription and push for an
+  hour into nothing. `subscribeTelemetry` now rejects with the new
+  `Errors.TelemetryPushesUnsupportedError` (`firmwareVerCode`, `minVerCode`)
+  before sending when this connection's `DEVICE_INFO` reports a ver code
+  below 14. `unsubscribeTelemetry` still goes out. A SUBSCRIBE or
+  UNSUBSCRIBE the node never answers now rejects with the new
+  `Errors.TelemetryNoReplyError` (`contactKey`, `request`, `timeoutMs`)
+  instead of a plain Error; its message still says "timed out". A guest
+  login, a repeater before 1.19 and a lost packet all end this way and
+  can't be told apart. See
+  [When it fails](../guides/telemetry-subscriptions/#when-it-fails).
+  ([#134](https://github.com/andyshinn/meshcore-ts/issues/134))
+
+### Docs
+
+- `Protocol.ERR_EVENT.DIAG1` and the 0.12.0 note on it now say that 1.19 room
+  servers set it too, not just repeaters and sensors.
+  ([#137](https://github.com/andyshinn/meshcore-ts/issues/137))
+
 ### Fixed
 
 - **A reply nothing is left to drop no longer passes as the newest command's
@@ -27,6 +124,181 @@ carry behaviour changes.
   The late reply itself still lands on the oldest waiting command, as before:
   a reply carries no request id.
   ([#156](https://github.com/andyshinn/meshcore-ts/issues/156))
+
+- **`setCompanionGpsEnabled` and `setCompanionGpsPeriod` now update
+  `GpsConfig`.** They changed the radio's GPS through its CLI but left the
+  session's mirror stale until the next custom-vars read. After an `OK`, the
+  session now sets `GpsConfig.enabled` (`true` for `gps on` and for any
+  `gps period N`, which also turns GPS on in firmware 1.19:
+  `src/helpers/CommonGpsPrefs.cpp` at `companion-v1.19.0`; `false` for
+  `gps off`) and emits `gpsConfig` when it changed. `intervalSec` is left
+  alone: the CLI period is a separate setting from `gps_interval`. A refused
+  command changes nothing, and neither does a reply that lands after the link
+  dropped. ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
+
+- **GPS operations now run one at a time, so `GpsConfig` follows the radio.**
+  `setCompanionGpsEnabled`, `setCompanionGpsPeriod`, `setGpsConfig`,
+  `setCustomVar` for `gps` / `gps_interval`, `requestCustomVars` and the
+  `watchRadioSettings` poll each update `GpsConfig` after their reply, with a
+  different number of steps in between. Two of them in flight together could
+  have both replies land in one transport read and their updates applied in
+  the wrong order, leaving `GpsConfig.enabled` opposite to the radio. They now
+  share a per-session queue: each is written only after the previous one was
+  answered and applied. A queued call whose link drops before its turn sends
+  nothing (`false`, or a rejection for the methods that reject).
+  ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
+
+- **The remaining `timeoutMs` options are validated.** `sendBinaryRequest`,
+  `repeaterSendCli`, `requestSelfTelemetry` and `runCli` accepted any
+  `timeoutMs`, and `setTimeout` fires almost at once for `NaN`, a negative
+  value, `Infinity` or anything over 2147483647, so the wait timed out
+  immediately. They now reject with `RangeError`, before anything is sent,
+  when it is set to anything but a number from 0 to 2147483647, as
+  `replyTimeoutMs` already does for telemetry subscriptions; leaving it unset
+  still uses the default. Each reads its options once, when it is called.
+  The ACL, neighbours and avg/min/max helpers and the typed companion CLI
+  helpers take no timeout and are unchanged.
+  ([#123](https://github.com/andyshinn/meshcore-ts/issues/123))
+
+- **`watchRadioSettings()` keeps its timer's phase as subscribers come and
+  go.** Each subscribe or unsubscribe used to restart the shared timer, so a
+  subscriber that came and went more often than the interval (a GPS control
+  scrolling in and out of view) could stop the poll from ever firing. The
+  timer is now left alone unless the shortest interval changes; then, or when
+  a first subscriber arrives, the next poll is due one interval after the last
+  poll on this connection, at once if that has passed. ([#129](https://github.com/andyshinn/meshcore-ts/issues/129))
+
+- **Over TCP, a `runCli` tag's hold-back starts once the socket hands the
+  bytes to the OS.** `TcpTransport.send()` resolves once `net.Socket` has
+  queued the frame, so bytes buffered on a stalled socket could reach the
+  radio after a timed-out command's hold-back ended and its tag was reused.
+  `TcpTransport` now passes a callback to `socket.write()` and implements
+  `Transport.whenWritten()`, as `SerialTransport` does. Writes the socket drops
+  when it closes (or when a dial fails) count as written then, since they can
+  no longer reach the radio. `SocketLike.write` takes the optional callback; a
+  `createSocket` socket that is not a Node.js Writable stream is waited on for
+  at most 10 seconds until it first calls one. No command's timing changes.
+  ([#120](https://github.com/andyshinn/meshcore-ts/issues/120))
+
+- **Room server status replies decode their post counters.** A room server's
+  status struct (`ServerStats`, `simple_room_server/MyMesh.cpp:26-40`) matches
+  the repeater's for its first 48 bytes, then ends with two `u16` counters,
+  `n_posted` and `n_post_push`, where a repeater sends `RX airtime` and
+  `RX errors` (`u32` each). Every reply was decoded with the repeater layout,
+  so a room showed a bogus `RX airtime` such as 131075 s. The
+  `repeaterStatus` event now decodes a room's tail as **`Posted`** and
+  **`Post pushes`**. `Protocol.decodeStatusFields(b, kind?)` and
+  `Protocol.parseStatusResponse(frame, kind?)` take an optional
+  `Protocol.StatusNodeKind` (a contact's `kind`); `'room'` selects the room
+  layout and anything else, or none, keeps the repeater one. Sensors have no
+  binary status reply, so there is no sensor layout.
+  ([#125](https://github.com/andyshinn/meshcore-ts/issues/125))
+
+- **A lost `RESP_SENT` no longer leaves a path discovery able to swallow the
+  next command's error.** When a timed-out DM or repeater-admin send's
+  `RESP_SENT` was lost, the send's tombstone dropped the next `RESP_SENT`,
+  which could be a `sendPathDiscoveryReq`'s. The discovery then timed out and
+  left a tombstone of its own, which dropped the next command's `RESP_ERR`:
+  that command timed out instead of rejecting with the radio's error code.
+  Every tombstone kind (acks, admin sends, DM sends, lookups) now flags the
+  same waiters when it drops a reply, so the discovery leaves no tombstone.
+  ([#119](https://github.com/andyshinn/meshcore-ts/issues/119))
+
+- **A contact walk the radio goes silent on now reports a settled
+  `syncProgress`.** When the 10 s idle watchdog ends a walk that stopped
+  mid-list, the session now emits `syncProgress` with `contacts: { done,
+  total: done }`, the same settled shape a normal end produces, counting the
+  records actually delivered. Before, the bar stayed mid-count, and for a
+  walk the library started itself (after an advert) the app had no sign the
+  walk was over. A walk cut short still emits no `contactsSynced`, which is
+  how to tell it from a complete one. A walk the radio resumes after that is
+  watched again, so a second stall settles progress too.
+  ([#128](https://github.com/andyshinn/meshcore-ts/issues/128))
+
+- **Overlapping writes to one contact no longer undo each other.**
+  `setContactFavourite`, `setContactTelemetryPerms`, `setContactRemoteCli`,
+  `setContactPath` and `addContactToRadio` each send the whole contact record,
+  built from what the session knew when the call started. Two of them running
+  at once for the same contact could put back a bit the other had just changed,
+  for example re-granting a revoked remote CLI permission on the radio while
+  the app showed it revoked. Calls for the same contact now run one after
+  another, and so does the temporary zero-hop path an anonymous request to a
+  flood contact (`repeaterRequestOwnerInfo` and friends) writes; calls for
+  different contacts are not held up. A call still queued when the link drops
+  (a disconnect, or `stop()`) does not run on the next connection:
+  `setContactRemoteCli` / `setContactTelemetryPerms` resolve false and the
+  others reject.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
+
+- **`stop()` ends in-flight `sendDmTextWithRetry` retries.** 0.12.0 blocked
+  each write while the session is stopped, but a retry loop waiting out an
+  attempt resumed after `stop()`, and a `start()` before its next attempt was
+  due sent that attempt on the new session (the caveat noted under 0.12.0's
+  "Radio writes are blocked during `stop()`"). `stop()` now ends the loop at
+  once: the call resolves `ok: false` with error `session stopped`, the
+  message is marked `'failed'` (once; a send still waiting for `RESP_SENT`
+  is already failed by the stop), and no further attempt or path reset is
+  written, even after a later `start()`. It settles even while a transport
+  write it made has not. A send whose ACK (`PUSH_SEND_CONFIRMED`) arrived
+  before the `stop()`, including a `stop()` from a listener on that `'ack'`,
+  still resolves `ok: true`. A `stop()` and `start()` from a listener on a
+  DM's `'sent'` event no longer leave its ACK to be credited on the
+  restarted session.
+  ([#121](https://github.com/andyshinn/meshcore-ts/issues/121))
+
+- **`getContactByKey` lookups and contact walks no longer overlap.** A
+  `RESP_CONTACT` names its key but not its request, so while a
+  `GET_CONTACTS` walk streamed, a record could be a walk row or a lookup's
+  answer. When a timed-out lookup's late answer arrived mid-walk, the session
+  took it for a walk row and kept the lookup's tombstone, which then dropped
+  the next command's `NOT_FOUND`: that command (e.g. `removeContactFromRadio`)
+  timed out instead of getting its error. Now a lookup requested while a walk
+  is running or queued is written once the walk is over, and its 5 s timeout
+  starts then; a walk waits while a lookup is in flight or its tombstone is
+  queued (up to 5 s more). Lookups held behind a walk go before the next
+  walk, and lookups requested while a walk waits go after it, so neither
+  starves. A held lookup resolves `null` without being sent if the link drops
+  or `stop()` is called. A walk the session gave up on (no frames for 10 s)
+  can still leave the radio's iteration open; a late lookup answer that
+  arrives then still keeps the tombstone, as before.
+  ([#116](https://github.com/andyshinn/meshcore-ts/issues/116))
+
+- **A telemetry push, or another reply from the node, no longer takes a
+  status reply's place.** `sendStatusReq` now sends `GET_STATUS` with
+  `CMD_SEND_BINARY_REQ` instead of `CMD_SEND_STATUS_REQ`. The request on the
+  air is byte for byte the same, but the companion now matches the reply by
+  its tag rather than by the node's key prefix. Before, whatever the node
+  sent next while a status request was pending was handed over as the status,
+  its first 4 bytes stripped: a push from a subscribed node (reported as a
+  `repeaterStatus` decoded from push bytes), or a late reply to an earlier
+  request (which then timed out). Pushes now reach `telemetryPush` and
+  earlier requests get their replies. The `repeaterStatus` event is
+  unchanged, and a `PUSH_STATUS_RESPONSE` from another app's
+  `CMD_SEND_STATUS_REQ` is still reported. An older status request's late
+  snapshot is no longer reported as a newer request's. The session waits
+  for the reply for 20 s, or for the radio's own estimate from `RESP_SENT`
+  when that is longer. `Protocol.buildStatusReqData` builds the request body.
+  Like `sendTelemetryReq` and the other admin requests, status now needs a
+  companion with `CMD_SEND_BINARY_REQ` (v1.7.3 or later).
+  ([#124](https://github.com/andyshinn/meshcore-ts/issues/124))
+
+- **`setCompanionTzOffset` no longer writes a fractional offset to a 1.18
+  radio.** 1.18 truncates it to whole hours and answers `OK`, so the old
+  read-back rejected only after the radio had stored the truncated value. On
+  `companionCli: '1.18'` (probed first if not yet known) a fractional offset
+  now rejects `CompanionCliError` without being sent. If the probe gets no
+  answer, the write and read-back run as before. A call whose link drops
+  before it writes (still queued behind another, or probing) now rejects
+  instead of writing on the next connection.
+  ([#130](https://github.com/andyshinn/meshcore-ts/issues/130))
+
+### For consumers
+
+- **`getContactByKey` can wait for a contact walk before it is sent.** A
+  lookup made during `getContacts()`, the handshake's sync or a background
+  re-sync now resolves after that walk ends, so allow for the walk's length
+  on top of the 5 s lookup timeout. A `getContacts()` made while a lookup is
+  outstanding waits for it, up to 10 s when its answer is late or lost.
 
 ## 0.12.0
 
@@ -427,8 +699,9 @@ See **For consumers**._
 - **Status dup counters saturate.** A v1.19 repeater reports `Direct dups` and
   `Flood dups` as 65535 once they pass it. Before v1.19 they wrap: the u32
   count is cut to 16 bits, so 70 000 dups read as 4464. Bit 8 (0x100) of
-  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater dropped an inbound
-  text that failed its UTF-8 check.
+  `Error events` (`Protocol.ERR_EVENT.DIAG1`) means a v1.19 repeater, room
+  server or sensor dropped an inbound text that failed its UTF-8 and padding
+  check.
 - **Renewal is opt-in.** Without `autoRenew`, a subscription ends when the
   granted time runs out; listen for `telemetrySubscriptionEnded` and subscribe
   again if you still want pushes.

@@ -12,6 +12,7 @@ import {
   enqueueCliSend,
   enqueueDmSend,
   failOldestDmSend,
+  failStoppedDmRetries,
   MAX_DM_TEXT_BYTES,
   resetDmState,
   sendDmText,
@@ -323,6 +324,146 @@ describe('directMessages: sendDmTextWithRetry pathLearned after a flood', () => 
     expect(await pending).toEqual({ ok: true });
     expect(learned).toEqual([]);
     resetDmState(ctx, 'cleanup');
+  });
+});
+
+/** What the session's stop() does to a DM retry, after its teardown: abort
+ *  the retries' signal, then fail their messages. */
+function stopRetries(ctx: FeatureContext, stop: AbortController): void {
+  stop.abort(new Error('session stopped'));
+  failStoppedDmRetries(ctx);
+}
+
+// #121: the session aborts the retry's signal on stop(). The retry must not
+// wait on a transport write that never settles (an unresponsive BLE write).
+describe('directMessages: sendDmTextWithRetry aborted during a pending write', () => {
+  it('settles on abort while an attempt is still being written, and the write cleans up later', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    let failWrite!: (err: Error) => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((_, reject) => {
+        failWrite = reject;
+      });
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+
+    stopRetries(ctx, stop);
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    expect(messageStates).toEqual([{ id: 'm1', state: 'failed' }]);
+
+    // The abandoned write fails later and still frees its FIFO slot.
+    failWrite(new Error('write timed out'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('settles on abort while the path reset is being written, and floods nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, writes } = makeCtx();
+      addContact(state, { outPathHex: 'aabb' });
+      ctx.writeAckSink = async (frame: Buffer) => {
+        writes.push(frame);
+        await new Promise<void>(() => {});
+      };
+      const stop = new AbortController();
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+      await vi.advanceTimersByTimeAsync(3 * 30_000);
+      expect(writes.at(-1)?.[0]).toBe(0x0d); // CMD_RESET_PATH, still pending
+
+      stopRetries(ctx, stop);
+      expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+      await vi.advanceTimersByTimeAsync(5 * 30_000);
+      expect(writes.filter((w) => w[0] === 0x02).map((w) => w[2])).toEqual([0, 1, 2]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// The session's stop() runs its teardown (resetDmState) and then aborts the
+// retry's signal, all synchronously; these tests do the same by hand.
+describe('directMessages: sendDmTextWithRetry and a stop racing an ACK', () => {
+  it('an ACK that lands while the write is pending wins over a stop from an ack listener', async () => {
+    const { ctx, state, events, messageStates } = makeCtx();
+    addContact(state);
+    let finishWrite!: () => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+    const stop = new AbortController();
+    events.on('messageState', (_id, s) => {
+      if (s !== 'ack') return;
+      resetDmState(ctx, 'session stopped');
+      stopRetries(ctx, stop);
+    });
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // The transport hands over the replies before its write promise settles.
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('deadbeef'), ctx);
+
+    expect(await pending).toEqual({ ok: true });
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    finishWrite();
+  });
+
+  it('an ACK for a send reusing the id after a quick restart does not settle the stopped retry', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+
+    // stop(), start(), and a send under the same id answered at once, all
+    // before the stopped retry's continuation runs.
+    resetDmState(ctx, 'session stopped');
+    stopRetries(ctx, stop);
+    void sendDmText(ctx, `c:${PK}`, 'hi', 'm1');
+    directMessagesFeature.handle(0x06, sentFrame('cafebabe'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('cafebabe'), ctx);
+
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    // The stopped retry's 'failed' came at the stop, before the new send.
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'failed' },
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    expect(ctx.rt.dm.retryWatchers.size).toBe(0);
+  });
+});
+
+describe('directMessages: sendDmTextWithRetry stopped from its own final failure', () => {
+  it("a stop() from the retry's 'failed' listener does not fail the message again", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, events, messageStates } = makeCtx();
+      addContact(state);
+      const stop = new AbortController();
+      events.on('messageState', (_id, s) => {
+        if (s === 'failed') stopRetries(ctx, stop);
+      });
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+      await vi.advanceTimersByTimeAsync(3 * 30_000);
+
+      expect(await pending).toEqual({ ok: false, error: 'all retry attempts failed' });
+      expect(messageStates).toEqual([{ id: 'm1', state: 'failed' }]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1116,5 +1257,79 @@ describe('directMessages: unmatched CLI replies', () => {
 
     expect(seen).toHaveLength(0);
     expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(1);
+  });
+});
+
+describe('directMessages: inbound CLI commands (txt_type CLI_COMMAND)', () => {
+  // RESP_CONTACT_MSG_RECV_V3 / RESP_CONTACT_MSG_RECV with txt_type=CLI_COMMAND.
+  function cliCommandFrameV3(senderPrefixHex: string, command: string, ts = 1_700_000_000): Buffer {
+    const text = Buffer.from(command, 'utf8');
+    const frame = Buffer.alloc(16 + text.length);
+    frame[0] = 0x10;
+    Buffer.from(senderPrefixHex, 'hex').copy(frame, 4);
+    frame[10] = 0xff;
+    frame[11] = TXT_TYPE.CLI_COMMAND;
+    frame.writeUInt32LE(ts, 12);
+    text.copy(frame, 16);
+    return frame;
+  }
+  function cliCommandFrameV1(senderPrefixHex: string, command: string, ts = 1_700_000_000): Buffer {
+    const text = Buffer.from(command, 'utf8');
+    const frame = Buffer.alloc(13 + text.length);
+    frame[0] = 0x07;
+    Buffer.from(senderPrefixHex, 'hex').copy(frame, 1);
+    frame[7] = 0xff;
+    frame[8] = TXT_TYPE.CLI_COMMAND;
+    frame.writeUInt32LE(ts, 9);
+    text.copy(frame, 13);
+    return frame;
+  }
+
+  it('emits cliCommandReceived from a V3 frame and stores no message', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const seen: unknown[] = [];
+    const unmatched: unknown[] = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+    events.on('cliUnmatched', (e) => unmatched.push(e));
+
+    directMessagesFeature.handle(0x10, cliCommandFrameV3('aabbccddeeff', 'reboot'), ctx);
+
+    expect(seen).toEqual([
+      {
+        contactKey: `c:${PK}`,
+        senderPrefixHex: 'aabbccddeeff',
+        command: 'reboot',
+        ts: 1_700_000_000_000,
+        receivedAt: expect.any(Number),
+      },
+    ]);
+    expect(unmatched).toHaveLength(0);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(0);
+  });
+
+  it('decodes a pre-V3 frame the same way', () => {
+    const { ctx, state, events } = makeCtx();
+    addContact(state);
+    const seen: Array<{ command: string; contactKey?: string }> = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+
+    directMessagesFeature.handle(0x07, cliCommandFrameV1('aabbccddeeff', 'get name'), ctx);
+
+    expect(seen).toEqual([expect.objectContaining({ contactKey: `c:${PK}`, command: 'get name' })]);
+    expect(state.getMessagesForKey(`c:${PK}`)).toHaveLength(0);
+  });
+
+  it('omits contactKey and creates no placeholder contact for an unknown sender', () => {
+    const { ctx, state, events } = makeCtx();
+    const seen: Array<{ contactKey?: string; senderPrefixHex: string }> = [];
+    events.on('cliCommandReceived', (e) => seen.push(e));
+
+    directMessagesFeature.handle(0x10, cliCommandFrameV3('010203040506', 'ver'), ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].contactKey).toBeUndefined();
+    expect(seen[0].senderPrefixHex).toBe('010203040506');
+    expect(state.getContacts()).toHaveLength(0);
   });
 });

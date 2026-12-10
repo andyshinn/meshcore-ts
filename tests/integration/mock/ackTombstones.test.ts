@@ -1,7 +1,7 @@
 import { toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
-import { advanceUntil, connect, settle, test } from './support/mockRadio';
+import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // RESP_OK / RESP_ERR carry no request id, so the session pairs them with
 // commands in write order. Here the mock radio produces the late or lost
@@ -335,5 +335,101 @@ describe('a handshake whose first replies are lost', () => {
     expect(result.value?.map((c) => c.name).sort()).toEqual(['Alice', 'Bob']);
     expect(events.of('contactRemoved')).toEqual([]);
     expect(events.of('contactsSynced')).toHaveLength(1); // only the handshake's
+  });
+});
+
+// A RESP_SENT answers a DM send, an admin send or a path discovery (a typed
+// RESP_SENT waiter). When a DM or admin send's tombstone drops one and its own
+// reply was lost, the reply was the next RESP_SENT taker's, whichever kind it
+// is. That waiter is flagged so it leaves no tombstone when it times out: one
+// would drop the next command's RESP_ERR (#119).
+describe("a lost RESP_SENT and the next RESP_SENT taker's timeout (#119)", () => {
+  test("a DM send's tombstone takes a path discovery's RESP_SENT: the discovery leaves no tombstone", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const hill = world.repeater({ name: 'Hilltop' });
+    world.link(radio, hill, { snr: 9.5, rssi: -72 });
+    radio.knows(hill);
+    const { session } = await connect({ radio, transport });
+
+    // The DM's RESP_SENT is lost, so its slot times out into a tombstone.
+    transport.faults.replyTo('SEND_TXT_MSG', { drop: true });
+    await session.sendDmText(keyOf(hill), 'a', 'dm-a');
+    await settle(REQUEST_TIMEOUT_MS);
+
+    // The DM's tombstone drops the discovery's RESP_SENT, so the discovery
+    // times out (Hilltop doesn't answer it: we never logged in).
+    const discovery = track(session.sendPathDiscoveryReq(keyOf(hill)));
+    await settle(REQUEST_TIMEOUT_MS);
+    expect(discovery.error).toBeInstanceOf(Errors.ProtocolTimeoutError);
+    expect(radio).toHaveReceivedCommand('SEND_PATH_DISCOVERY_REQ', { publicKey: hill.publicKey });
+
+    // The radio refuses the clock set at once. A tombstone left by the
+    // discovery would drop that RESP_ERR and the clock set would time out.
+    const b = track(session.setDeviceTime(PAST_SECS));
+    await settle(100);
+    expect(b.error).toEqual(refusedClockSet);
+  });
+
+  test("an admin send's tombstone takes a path discovery's RESP_SENT: the discovery leaves no tombstone", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const hill = world.repeater({ name: 'Hilltop' });
+    world.link(radio, hill, { snr: 9.5, rssi: -72 });
+    radio.knows(hill);
+    const { session } = await connect({ radio, transport });
+
+    // The login's RESP_SENT is lost, so its slot times out into a tombstone
+    // (the login itself still succeeds: Hilltop answers it).
+    transport.faults.replyTo('SEND_LOGIN', { drop: true });
+    void session.repeaterLogin(keyOf(hill), '').catch(() => {});
+    await settle(REQUEST_TIMEOUT_MS);
+
+    // The login's tombstone drops the discovery's RESP_SENT, so the
+    // discovery's wait for it times out.
+    void session.sendPathDiscoveryReq(keyOf(hill)).catch(() => {});
+    await settle(REQUEST_TIMEOUT_MS);
+    expect(radio).toHaveReceivedCommand('SEND_PATH_DISCOVERY_REQ', { publicKey: hill.publicKey });
+
+    const b = track(session.setDeviceTime(PAST_SECS));
+    await settle(100);
+    expect(b.error).toEqual(refusedClockSet);
+  });
+
+  test("a timed-out path discovery's tombstone doesn't keep a DM send from being flagged", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const hill = world.repeater({ name: 'Hilltop' });
+    world.link(radio, hill, { snr: 9.5, rssi: -72 });
+    radio.knows(hill);
+    const { session } = await connect({ radio, transport });
+
+    // DM A and two path discoveries lose their RESP_SENT and time out into
+    // tombstones.
+    transport.faults.replyTo('SEND_TXT_MSG', { drop: true });
+    transport.faults.replyTo('SEND_PATH_DISCOVERY_REQ', { drop: true });
+    transport.faults.replyTo('SEND_PATH_DISCOVERY_REQ', { drop: true });
+    await session.sendDmText(keyOf(hill), 'a', 'dm-a');
+    void session.sendPathDiscoveryReq(keyOf(hill)).catch(() => {});
+    void session.sendPathDiscoveryReq(keyOf(hill)).catch(() => {});
+    await settle(REQUEST_TIMEOUT_MS);
+    expect(radio.frameLog.ofType('SEND_PATH_DISCOVERY_REQ', 'in')).toHaveLength(2);
+
+    // DM B's RESP_SENT clears the first discovery's tombstone and goes on to
+    // A's tombstone, which drops it. B is flagged, though the second
+    // discovery's tombstone sits between them, so it leaves no tombstone
+    // when it times out.
+    await session.sendDmText(keyOf(hill), 'b', 'dm-b');
+    await settle(REQUEST_TIMEOUT_MS);
+
+    const c = track(session.setDeviceTime(PAST_SECS));
+    await settle(100);
+    expect(c.error).toEqual(refusedClockSet);
   });
 });

@@ -35,7 +35,8 @@ transport.setState('connected');
 `contacts`, `discovered`, `contactUpserted`, `contactRemoved`, `contactsSynced`,
 `contactEvicted`, `contactDiscovered`, `contactsFull`,
 `contactObserved`, `messages`, `messageUpserted`, `messageState`,
-`messagePathHeard`, `cliSendState`, `cliUnmatched`, `owner`, `radioSettings`,
+`messagePathHeard`, `cliSendState`, `cliUnmatched`, `cliCommandReceived`,
+`owner`, `radioSettings`,
 `repeaterStatus`, `repeaterTelemetry`, `pathLearned`, `deviceIdentity`,
 `autoAddConfig`, `telemetryPolicy`, `gpsConfig`, `customVars`, `deviceInfo`,
 `deviceCapabilities`.
@@ -77,6 +78,18 @@ session.events.on('contactsSynced', ({ count, mostRecentLastmod }) => {
 `contactsSynced` fires only when the radio actually finished the iteration. A
 sync abandoned by a disconnect or a stalled radio still flushes its snapshots,
 so your list is never left stale — you just don't get a summary for it.
+
+Every walk also ends with `syncProgress` settled at `contacts: { done, total:
+done }`, where `done` is the number of records actually delivered. That holds
+for a walk the radio finished, one it went silent on (after 10 s without a
+record), and one the library started on its own (after an advert, say), so a
+"syncing contacts" indicator always gets a final update. A settled count is
+not by itself proof the walk is over, though: the last declared record already
+reads `N/N`, a moment before the radio's end-of-list does the same and the
+store is reconciled. If you need the walk finished, wait for `contactsSynced`
+(a complete walk) or for `getContacts()` to resolve (a walk you started). A
+walk cut short emits no `contactsSynced`, and if a stalled radio later resumes
+it, progress picks up from the settled count and settles again.
 
 `mostRecentLastmod` is the radio's newest contact modification time. Keep it and
 you can ask for an incremental sync next time instead of a full enumeration.
@@ -130,6 +143,23 @@ session.events.on('cliUnmatched', ({ contactKey, body }) => {
 });
 ```
 
+The other direction has its own event. Companion firmware v1.18 and later
+lets one companion send a CLI command to another (`Protocol.TXT_TYPE.CLI_COMMAND`,
+3). When the sender has the remote-CLI permission on your radio, the radio runs
+the command itself and sends any reply it produces, and the app sees nothing. Otherwise the
+radio doesn't run it and hands it to the app instead. The session surfaces that
+on `cliCommandReceived` and keeps it out of the message store, so it doesn't
+show up as a chat line:
+
+```ts
+session.events.on('cliCommandReceived', ({ contactKey, senderPrefixHex, command, ts }) => {
+  // e.g. "Alice tried to run `set name x` on your radio". Nothing was run and
+  // no reply went back. contactKey is undefined for an unknown sender.
+});
+```
+
+Firmware v1.17 and earlier drops such a command, so this never fires there.
+
 Commands that never answer — `reboot`, `poweroff`, `clkreboot`, `start ota` —
 should be sent with `expectReply: false`, which resolves as soon as the radio
 confirms the send rather than waiting out the full reply timeout:
@@ -145,7 +175,9 @@ radio simply never confirms.
 Bound or cancel a command that does expect an answer with `timeoutMs` and
 `signal`. The defaults are `Models.CLI_REPLY_TIMEOUT_MS` (waiting for a reply)
 and `Models.ADMIN_SENT_TIMEOUT_MS` (waiting for the send confirmation, with
-`expectReply: false`):
+`expectReply: false`). A `timeoutMs` that is not a number from 0 to
+2147483647 (the longest a timer can hold) rejects with `RangeError` before
+anything is sent:
 
 ```ts
 import { Models } from '@andyshinn/meshcore-ts';
@@ -279,7 +311,10 @@ reply, and reject `Errors.CompanionCliError` when the radio answers with an
 error (`Error, …`, `Error: …`, `Unknown command`) or a reply they can't
 parse. The error carries `command`, the firmware's `reply`, and
 `unknownCommand: true` when the firmware or board doesn't have the key: the
-1.19 keys on a 1.18 radio, or `buzzer` on a board without one.
+1.19 keys on a 1.18 radio, or `buzzer` on a board without one. `unsupported:
+true` means the firmware has the key but the board lacks the hardware behind
+it (`Error: unsupported`): `adc.multiplier` on a board without an adjustable
+ADC.
 
 ```ts
 import { Errors } from '@andyshinn/meshcore-ts';
@@ -291,17 +326,25 @@ try {
     // firmware older than 1.19
   }
 }
+
+try {
+  await session.getCompanionAdcMultiplier();
+} catch (err) {
+  if (err instanceof Errors.CompanionCliError && err.unsupported) {
+    // this board has no adjustable battery ADC
+  }
+}
 ```
 
 | Method | Command | Notes |
 | --- | --- | --- |
 | `getCompanionTzOffset()` / `setCompanionTzOffset(hours)` | `get/set tz.offset` | -12 to +14. Fractions need 1.19; see below. |
 | `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. At most 31 UTF-8 bytes (`Features.MAX_COMPANION_BLE_NAME_BYTES`), none of `[ ] \ : , ? *`, no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. Resolves the configured name; an RP2040 board advertises at most 29 bytes of it in its scan response, so don't rediscover a 30- or 31-byte name there by exact match. |
-| `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on a board without an adjustable ADC. |
+| `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. A board without an adjustable ADC answers `Error: unsupported` (`unsupported: true`). |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
-| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | |
-| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on. |
+| `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | Updates `GpsConfig.enabled` and emits `gpsConfig` when it changed. |
+| `getCompanionGpsPeriod()` / `setCompanionGpsPeriod(s)` | `gps period` | Seconds, 0 = continuous. Setting a period also turns GPS on, so `GpsConfig.enabled` becomes `true` (`gpsConfig` emitted when it changed). The period is not `GpsConfig.intervalSec`, which is the separate `gps_interval` setting. |
 | `getCompanionGpsFirstFixTimeout()` / `setCompanionGpsFirstFixTimeout(s)` | `gps firstfix` | Seconds, 0 = no limit, at most 86400. |
 | `getCompanionGpsFix()` | `gps fix` | `{ current, latitude?, longitude?, satellites?, ageSec?, acquiringSec? }` |
 | `companionGpsOnce({ syncClock })` | `gps once [-s]` | Resolves the firmware's state text, e.g. `'waking gps'`. |
@@ -311,21 +354,48 @@ try {
 
 A build without GPS answers most `gps` commands with
 `Error, gps provider not found`, and `gps on` / `gps off` with
-`Error, gps toggle not found`. `gps period` still answers with the saved
+`Error, gps toggle not found`; neither sets `unknownCommand` or
+`unsupported`. `gps period` still answers with the saved
 period, so `getCompanionGpsPeriod()` resolves even without GPS. The firmware prints ages and durations
 rounded down to one unit (`45s`, `12m`, `3h`), so a `lastFixAgeSec` of 720
 means 12 to 13 minutes.
 
 Firmware 1.18 stores `tz.offset` as whole hours: `set tz.offset 5.5` answers
-`OK` but stores 5. `setCompanionTzOffset` reads a fractional value back and
-rejects `CompanionCliError` when the radio didn't keep it (the radio then
-holds the truncated value). 1.19 stores the value as a 32-bit float and
+`OK` but stores 5. So on a radio whose `companionCli` capability is `'1.18'`
+(see below), `setCompanionTzOffset` rejects a fractional value with
+`CompanionCliError` without sending it. If the capability is not known yet,
+it runs the probe first. If the probe gets no answer, the value is written and
+read back, and a radio that didn't keep it rejects too, but then the radio
+holds the truncated value. 1.19 stores the value as a 32-bit float and
 prints it to one decimal, two for odd quarter hours like 5.75, so
 `getCompanionTzOffset()` reads 5.125 back as 5.1, and 5.14999999 (5.15 as a
 float) as 5.2. The read-back must match the radio's print of the value you
 set; if it shows something else, another writer changed the offset in
 between, and the error says so. The session runs its own
 `setCompanionTzOffset` calls one at a time, each with its read-back.
+
+### 1.18 or 1.19
+
+Firmware 1.18 and 1.19 both report `FIRMWARE_VER_CODE` 14, so `DeviceInfo`
+can't tell them apart. `state.getDeviceCapabilities().companionCli` (and the
+`deviceCapabilities` event) does, so an app can grey out the 1.19 keys up
+front:
+
+- `'1.19'`: the radio knows `ble.name`, `adc.multiplier`, `buzzer`, the
+  `gps …` family and fractional `tz.offset` (1.19 or later). `buzzer`,
+  `gps …` and `adc.multiplier` still depend on the board and build: without a
+  buzzer, a location provider or an adjustable ADC they answer
+  `Unknown command` or an error.
+- `'1.18'`: none of those keys, and `tz.offset` keeps whole hours.
+- `undefined`: not known yet, a ver code below 14 (no CLI), no answer to the
+  probe, or no radio connected.
+
+The handshake finds out by sending `get ble.name` (a 1.19 key, read-only)
+once per connect on ver code 14 or later. The radio answers before
+`syncProgress` reaches `done`; 1.18 answers `Unknown command`. A probe that
+gets no answer leaves it `undefined`; `setCompanionTzOffset` asks again when
+it needs to know. The firmware version string in `DeviceInfo` is not used: a
+build sets it to anything.
 
 ## Repeater and sensor login roles
 
@@ -356,6 +426,25 @@ what each role may do, and a refused request gets no reply, so it times out:
 On 1.18 and older there is no `ro.password`: that password gets no reply,
 like any wrong password. On 1.19 setting one password to another's value
 answers `Error, must differ …`.
+
+### Letting a contact run the CLI
+
+On firmware 1.18 and later, another companion can send this radio a CLI
+command over the air. The radio runs it and sends the reply back only when
+the sender's contact has the remote CLI permission (contact flags bit 4);
+from any other contact the command reaches the app as a message. Read the
+permission from `Contact.remoteCliAllowed` / `DiscoveredContact.remoteCliAllowed`
+and change it with `setContactRemoteCli`, which keeps the contact's other flag
+bits:
+
+```ts
+await session.setContactRemoteCli(contact.key, true); // grant
+await session.setContactRemoteCli(contact.key, false); // revoke
+```
+
+The permission gives that contact the same control over the radio as
+`runCli`, so grant it deliberately. `Models.remoteCliAllowedFromFlags` and
+`Models.flagsWithRemoteCli` read and write the bit in a raw flags byte.
 
 ### Remote CLI reply length
 
@@ -395,11 +484,24 @@ CLI command.
 65535, so 65535 means "65535 or more". Older firmware cuts the 32-bit count to
 16 bits, so a small value from a pre-1.19 node may have wrapped.
 
+### Status: room servers
+
+A room server's status reply has the repeater's fields up to `Flood dups`,
+then `Posted` (posts the room has stored) and `Post pushes` (posts it has
+sent on to members) in place of `RX airtime` and `RX errors`. Both are 16-bit
+counts since the room booted; `clear stats` doesn't reset them, and they wrap
+past 65535. Room servers before v1.7.0 send a free-queue count in place of
+the noise floor, so their `Noise floor` field is that count. The session picks the
+layout from the contact's `kind`, so keep a room's contact kind correct. To
+decode a raw blob yourself, pass the kind:
+`Protocol.decodeStatusFields(Buffer.from(s.payloadHex, 'hex'), 'room')`.
+Sensors don't answer status requests with a binary struct.
+
 ## What the session can do
 
 Beyond messaging, the session covers contacts & paths (`getContactByKey`,
 `setContactPath`, `addContactToRadio`, `setContactFavourite`,
-`setContactTelemetryPerms`, …), channels (`setChannel`, `pickFreeSlot`,
+`setContactTelemetryPerms`, `setContactRemoteCli`, …), channels (`setChannel`, `pickFreeSlot`,
 `deriveSecret`, …), radio/device settings (`setRadioParams`, `setAdvertName`,
 `setGpsConfig`, `requestCustomVars`, `setCustomVar`, `reboot`, …), time
 (`getDeviceTime` / `setDeviceTime` / `syncDeviceTime`), device admin & signing
@@ -435,6 +537,19 @@ gets an answer. A `deviceCapabilities` event follows every change. The firmware
 detects a GPS module at boot only: one attached after boot reads as `false`
 until the radio reboots.
 
+## GPS operations run one at a time
+
+Every call that writes or reads the GPS settings and updates `GpsConfig` is
+queued per session: `setCompanionGpsEnabled`, `setCompanionGpsPeriod`,
+`setGpsConfig`, `setCustomVar` for `gps` / `gps_interval`,
+`requestCustomVars`, and each `watchRadioSettings` poll. Each one is written
+only after the one before it has been answered and folded into `GpsConfig`,
+so `GpsConfig` follows the order the radio applied them, even when the calls
+overlap. A call still waiting when the link drops resolves `false` (or rejects,
+for the methods that reject) without writing anything, and the next
+connection starts with an empty queue. Other custom vars and
+the read-only `gps …` CLI helpers are not queued.
+
 ## Settings changed on the radio itself
 
 The firmware never pushes setting changes: pressing the GPS button on a
@@ -452,6 +567,10 @@ It is off unless you subscribe, so a client that never calls it sees no extra
 frames. Each tick sends `CMD_GET_CUSTOM_VARS`; `customVars` is emitted on every
 reply, but `gpsConfig` only when the value actually changed. All subscribers
 share one timer using the shortest requested interval (default 60 s, minimum
-10 s). Ticks are skipped while the handshake or another device sync is running,
+10 s). The timer keeps its phase as subscribers come and go: a new
+subscription's first poll is due one interval after the last poll on this
+connection (at once if that has already passed), not one interval after it
+subscribed, so a subscriber that comes and goes often can't hold the poll off.
+Ticks are skipped while the handshake or another device sync is running,
 the timer stops on disconnect and resumes on reconnect while subscribers
 remain. `stop()` may be called more than once.

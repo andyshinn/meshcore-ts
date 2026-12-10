@@ -1,5 +1,10 @@
 import type { Buffer } from 'node:buffer';
-import { ProtocolError, TelemetrySubscribeRefusedError } from '../model/errors';
+import {
+  ProtocolError,
+  TelemetryNoReplyError,
+  TelemetryPushesUnsupportedError,
+  TelemetrySubscribeRefusedError,
+} from '../model/errors';
 import type { TelemetrySubscription } from '../model/types';
 import {
   buildSubscribeReqData,
@@ -8,18 +13,23 @@ import {
   TELEM_SUBSCRIBE_MAX_SECS,
   type TelemetryMinDelta,
 } from '../protocol/telemetrySubscription';
+import { AdminReplyTimeoutError } from './adminSessions';
 import type { FeatureContext } from './feature';
 import { lookupRepeaterContact, sendBinaryReq } from './repeaterAdmin';
 import {
+  type AcquireRenewal,
   clearEntryTimers,
   dropRouting,
+  endGuardedPushLeases,
   endSubscription,
   guardTag,
   markTelemetryReqUnresolved,
   pushTagHexOf,
   type SubscriptionEntry,
+  stopRenewal,
   TELEMETRY_TAG_GUARD_MS,
 } from './telemetryPushes';
+import { checkTimeoutMs } from './timeoutOption';
 
 // REQ_TYPE_SUBSCRIBE / REQ_TYPE_UNSUBSCRIBE over CMD_SEND_BINARY_REQ, plus the
 // session-side bookkeeping: expiry, opt-in auto-renew. Wire format and
@@ -31,12 +41,55 @@ import {
 // one tag. The session renews only when asked (`autoRenew: true`): a renewal
 // is a mesh request that costs airtime on every hop, and the caller is better
 // placed to decide whether a subscription is still wanted.
+//
+// An app that serialises its mesh requests behind its own lock passes
+// `autoRenew: { acquire }` instead: each renewal (retries too) takes that
+// lock first, so it can't go out in the middle of the app's login or status
+// request to the node: the companion matches those replies by the node's key
+// prefix alone (companion_radio/MyMesh.cpp onContactResponse), so it could
+// take the renewal's reply for one. The lock is taken
+// before the renewal joins the per-contact queue (see runQueued): an app
+// that subscribes or unsubscribes while holding it would otherwise wait
+// behind a renewal that waits for the app.
 
 /** How long before expiry an auto-renewal is attempted: 20 % of the granted
  *  time, at most 5 min (so a 1 h subscription renews at 55 min). */
 const RENEW_LEAD_MAX_MS = 5 * 60_000;
 /** Wait between renewal attempts after one fails, while time remains. */
 export const TELEMETRY_RENEW_RETRY_MS = 30_000;
+
+/** The lowest companion FIRMWARE_VER_CODE (v1.18) that hands a telemetry push
+ *  to the app. A push is a reply no request is waiting for: companion 1.18
+ *  forwards those as PUSH_BINARY_RESPONSE (companion-v1.18.0
+ *  examples/companion_radio/MyMesh.cpp:761-776); 1.17 (ver code 13) drops
+ *  them (companion-v1.17.1 MyMesh.cpp:736-747, the last branch, has no
+ *  else). A reply to the request the companion is waiting on still gets
+ *  through on 1.17, so unsubscribeTelemetry isn't gated. */
+export const TELEMETRY_PUSH_MIN_VER = 14;
+
+/** `autoRenew` with an app-supplied lock: see
+ *  {@link SubscribeTelemetryOptions.autoRenew}. */
+export interface AutoRenewOptions {
+  /** Called before each renewal attempt, retries included, with the node's
+   *  key and a signal. Resolve a release function once the app's lock is
+   *  held: the session then sends the renewal, waits for its reply (or
+   *  `replyTimeoutMs`), and calls the release function, in that order. The
+   *  renewal waits its turn behind any subscribe or unsubscribe to the node
+   *  already queued, still holding the lock.
+   *
+   *  `signal` aborts when the renewal is no longer wanted: the subscription
+   *  ended (expired, replaced, unsubscribed, disconnected), in a microtask
+   *  just after. Stop waiting then if the lock allows it; if the promise
+   *  resolves anyway, the session calls the release function at once and
+   *  sends nothing. Likewise when the lock comes only after the lease has
+   *  run out: the subscription then expires. A
+   *  rejection (or a value that isn't a function) counts as a failed
+   *  renewal: it is retried in 30 s while time remains, and an `'expired'`
+   *  end then carries its message as `error`.
+   *
+   *  Called with the `autoRenew` object as `this`. */
+  acquire: (info: { contactKey: string; signal: AbortSignal }) => PromiseLike<() => void>;
+}
 
 /** Options for {@link subscribeTelemetry}. */
 export interface SubscribeTelemetryOptions {
@@ -47,8 +100,10 @@ export interface SubscribeTelemetryOptions {
   /** Requested lifetime in seconds, at least 1. Default and repeater
    *  maximum: `TELEM_SUBSCRIBE_MAX_SECS` (3600). */
   timeoutSecs?: number;
-  /** Re-subscribe automatically shortly before expiry. Default false. */
-  autoRenew?: boolean;
+  /** Re-subscribe automatically shortly before expiry. Default false. Pass
+   *  {@link AutoRenewOptions} instead of `true` to have each renewal wait
+   *  for the app's own lock (TypeError unless `acquire` is a function). */
+  autoRenew?: boolean | AutoRenewOptions;
   /** How long to wait for the node's reply, in ms: a number from 0 to
    *  2147483647 (the longest a timer can hold), else RangeError. Renewals
    *  use it too. Default
@@ -63,20 +118,6 @@ export interface UnsubscribeTelemetryOptions {
   /** As {@link SubscribeTelemetryOptions.replyTimeoutMs}. */
   replyTimeoutMs?: number;
   signal?: AbortSignal;
-}
-
-/** The longest `replyTimeoutMs` a timer can hold: setTimeout fires at once
- *  for anything longer (as it does for NaN or a negative delay). */
-const MAX_REPLY_TIMEOUT_MS = 0x7fffffff;
-
-/** Throw RangeError unless `replyTimeoutMs` is unset or a usable delay. */
-function checkReplyTimeout(replyTimeoutMs: number | undefined): void {
-  if (replyTimeoutMs === undefined) return;
-  if (typeof replyTimeoutMs !== 'number' || !(replyTimeoutMs >= 0 && replyTimeoutMs <= MAX_REPLY_TIMEOUT_MS)) {
-    throw new RangeError(
-      `replyTimeoutMs must be a number from 0 to ${MAX_REPLY_TIMEOUT_MS}, got ${typeof replyTimeoutMs === 'number' ? replyTimeoutMs : typeof replyTimeoutMs}`,
-    );
-  }
 }
 
 function snapshot(entry: SubscriptionEntry): TelemetrySubscription {
@@ -151,6 +192,15 @@ async function sendTelemetryReq(
     });
     answered = true;
     return body;
+  } catch (err) {
+    // The reply wait ran out (not an abort, disconnect or RESP_ERR): say so
+    // with a type an app can word as "no reply".
+    // An abort rejects with the caller's reason, which could itself be an
+    // earlier request's timeout: keep that as it is.
+    if (err instanceof AdminReplyTimeoutError && err !== opts.signal?.reason) {
+      throw new TelemetryNoReplyError(contactKey, kind, err.timeoutMs);
+    }
+    throw err;
   } finally {
     gaveUp = !answered;
     const guard = tagHex !== undefined ? guards.get(tagHex) : undefined;
@@ -308,10 +358,15 @@ function assertGeneration(ctx: FeatureContext, generation: number): void {
  *
  *  Rejects with RangeError for a lifetime under 1 s, a `replyTimeoutMs`
  *  that isn't a number from 0 to 2147483647, or min deltas the
- *  node would refuse, TelemetrySubscribeRefusedError when the node answers with a
- *  0 lifetime, and a timeout error when it doesn't answer: a guest login, or
- *  firmware without subscriptions (repeaters before 1.19), gets no reply at
- *  all. Rejects with the disconnect reason when the link drops first.
+ *  node would refuse, and with TelemetryPushesUnsupportedError when the
+ *  companion's ver code (read this connection) is below
+ *  TELEMETRY_PUSH_MIN_VER: all before anything is queued or sent (the ver
+ *  code is checked again when a queued call's turn comes). Rejects
+ *  with TelemetrySubscribeRefusedError when the node answers with a 0
+ *  lifetime, and TelemetryNoReplyError when it doesn't answer: a guest
+ *  login, or firmware without subscriptions (repeaters before 1.19), gets no
+ *  reply at all, and nothing tells those apart from a lost packet. Rejects
+ *  with the disconnect reason when the link drops first.
  *
  *  A refused SUBSCRIBE still moves any lease the node holds for this client
  *  onto the request's push tag (the firmware stores the tag before checking
@@ -334,26 +389,60 @@ export function subscribeTelemetry(
   };
   const timeoutSecs = opts.timeoutSecs ?? TELEM_SUBSCRIBE_MAX_SECS;
   const minDeltas = opts.minDeltas.map((d) => ({ channel: d.channel, type: d.type, delta: d.delta }));
+  let renewal: RenewalMode;
   try {
+    renewal = readAutoRenew(opts.autoRenew);
     // A node handed 0 s still replaces its subscription (expiry = now) but
     // answers 0, which reads as a refusal (MyMesh.cpp:477-488).
     if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
       throw new RangeError(`subscription timeout must be at least 1 second, got ${timeoutSecs}`);
     }
-    checkReplyTimeout(opts.replyTimeoutMs);
+    checkTimeoutMs('replyTimeoutMs', opts.replyTimeoutMs);
     // Validate before anything is queued or goes on the air.
     buildSubscribeReqData({ pushTag: 0x80000000, timeoutSecs, minDeltas });
   } catch (err) {
     return Promise.reject(err);
   }
   if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
+  try {
+    assertPushesSupported(ctx);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const generation = ctx.rt.telemetrySubs.generation;
   return runQueued(ctx, contactKey, opts.signal, async () => {
     // Before marking the contact as subscribing: a stale call must not touch
     // a newer connection's state.
     assertGeneration(ctx, generation);
-    return whileSubscribing(ctx, contactKey, () => subscribeNow(ctx, contactKey, generation, timeoutSecs, minDeltas, opts));
+    return whileSubscribing(ctx, contactKey, () =>
+      subscribeNow(ctx, contactKey, generation, timeoutSecs, minDeltas, renewal, opts),
+    );
   });
+}
+
+/** Throw TelemetryPushesUnsupportedError when the companion drops pushes: a
+ *  node would push for up to an hour into nothing. DEVICE_INFO from this
+ *  connection only, as runCli: 0 = not read yet, so send and let it be. */
+function assertPushesSupported(ctx: FeatureContext): void {
+  const verCode = ctx.rt.link.firmwareVerCode;
+  if (verCode !== 0 && verCode < TELEMETRY_PUSH_MIN_VER) {
+    throw new TelemetryPushesUnsupportedError(verCode, TELEMETRY_PUSH_MIN_VER);
+  }
+}
+
+/** How a subscription renews: not at all, on the session's own timer, or
+ *  under the app's lock (`acquire`, called with `self` as `this`). */
+type RenewalMode = false | true | { acquire: AcquireRenewal; self: unknown };
+
+/** Read `autoRenew` once (a getter-backed `acquire` is read here only), or
+ *  throw TypeError for an object without an `acquire` function. */
+function readAutoRenew(autoRenew: SubscribeTelemetryOptions['autoRenew']): RenewalMode {
+  if (autoRenew === null || typeof autoRenew !== 'object') return Boolean(autoRenew);
+  const acquire: unknown = autoRenew.acquire;
+  if (typeof acquire !== 'function') {
+    throw new TypeError(`autoRenew.acquire must be a function, got ${typeof acquire}`);
+  }
+  return { acquire: acquire as AcquireRenewal, self: autoRenew };
 }
 
 async function subscribeNow(
@@ -362,9 +451,12 @@ async function subscribeNow(
   generation: number,
   timeoutSecs: number,
   minDeltas: TelemetryMinDelta[],
+  renewal: RenewalMode,
   opts: SubscribeTelemetryOptions,
 ): Promise<TelemetrySubscription> {
   assertGeneration(ctx, generation);
+  // Again at its turn: DEVICE_INFO may have arrived while this was queued.
+  assertPushesSupported(ctx);
   // Fail before a push tag is reserved for a request that can't be sent.
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
@@ -426,20 +518,22 @@ async function subscribeNow(
       scopeName: grant.scopeName,
       subscribedAt: grant.sentAt,
       expiresAt: grant.sentAt + grant.grantedSecs * 1000,
-      autoRenew: opts.autoRenew ?? false,
+      autoRenew: renewal !== false,
       minDeltas,
     },
     pushTag,
     requestedSecs: timeoutSecs,
     expiryTimer: null,
     renewTimer: null,
+    ...(typeof renewal === 'object' ? { acquireRenewal: renewal.acquire, autoRenewThis: renewal.self } : {}),
+    renewAcquire: null,
     retired: false,
   };
   rt.byContact.set(contactKey, entry);
   scheduleTimers(ctx, entry, opts.replyTimeoutMs);
   ctx.log.debug(
     `telemetry subscription to ${contactKey}: ${grant.grantedSecs}s scope="${grant.scopeName}" tag=${tagHex}` +
-      `${entry.sub.autoRenew ? ' (auto-renew)' : ''}`,
+      `${entry.sub.autoRenew ? (entry.acquireRenewal ? ' (auto-renew, app lock)' : ' (auto-renew)') : ''}`,
   );
   return snapshot(entry);
 }
@@ -474,15 +568,96 @@ function scheduleRenewal(ctx: FeatureContext, entry: SubscriptionEntry, delayMs:
   }, delayMs);
 }
 
-/** Queue a renewal of `entry`. It is skipped when, by its turn, the entry has
- *  been replaced or ended, or an unsubscribe turned auto-renew off. */
+/** Renew `entry`: under the app's lock when it gave one (see
+ *  AutoRenewOptions), else straight onto the contact's queue. */
 function renew(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): void {
   if (entry.retired) return;
+  if (!entry.acquireRenewal) {
+    void queueRenewal(ctx, entry, replyTimeoutMs);
+    return;
+  }
+  void renewUnderAppLock(ctx, entry, entry.acquireRenewal, replyTimeoutMs).catch((err: unknown) => {
+    ctx.log.debug(`telemetry subscription renewal for ${entry.sub.contactKey}: ${errorMessage(err)}`);
+  });
+}
+
+/** Take the app's lock, queue the renewal, and release the lock once the
+ *  renewal has settled. Stops waiting for the lock when the entry is retired
+ *  or an unsubscribe turns auto-renew off (both abort `renewAcquire`). */
+async function renewUnderAppLock(
+  ctx: FeatureContext,
+  entry: SubscriptionEntry,
+  acquire: AcquireRenewal,
+  replyTimeoutMs: number | undefined,
+): Promise<void> {
   const { contactKey } = entry.sub;
-  void runQueued(ctx, contactKey, undefined, async () => {
+  const controller = new AbortController();
+  entry.renewAcquire = controller;
+  let release: unknown;
+  try {
+    release = await acquire.call(entry.autoRenewThis, { contactKey, signal: controller.signal });
+  } catch (err) {
+    const wanted = entry.renewAcquire === controller && !controller.signal.aborted && !entry.retired;
+    if (entry.renewAcquire === controller) entry.renewAcquire = null;
+    if (wanted) renewalFailed(ctx, entry, err, replyTimeoutMs);
+    return;
+  }
+  // Whether the renewal is still wanted. stopRenewal clears renewAcquire
+  // before its abort lands, so that is the first sign.
+  const wanted = entry.renewAcquire === controller && !controller.signal.aborted && !entry.retired;
+  if (entry.renewAcquire === controller) entry.renewAcquire = null;
+  if (typeof release !== 'function') {
+    if (wanted) {
+      const err = new TypeError(`autoRenew.acquire must resolve a release function, got ${typeof release}`);
+      renewalFailed(ctx, entry, err, replyTimeoutMs);
+    }
+    return;
+  }
+  try {
+    if (wanted) await queueRenewal(ctx, entry, replyTimeoutMs);
+  } finally {
+    try {
+      release();
+    } catch (err) {
+      ctx.log.debug(`telemetry subscription renewal for ${contactKey}: release threw: ${errorMessage(err)}`);
+    }
+  }
+}
+
+/** Queue a renewal of `entry`. It is skipped when, by its turn, the entry has
+ *  been replaced or ended, or an unsubscribe turned auto-renew off. Under
+ *  the app's lock it is also skipped once the lease has run out (the wait
+ *  for the lock outlasted it): the expiry timer, already due, ends it. */
+function queueRenewal(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): Promise<void> {
+  const { contactKey } = entry.sub;
+  return runQueued(ctx, contactKey, undefined, async () => {
     if (entry.retired || !entry.sub.autoRenew) return;
+    if (entry.acquireRenewal && Date.now() >= entry.sub.expiresAt) return;
     await whileSubscribing(ctx, contactKey, () => renewNow(ctx, entry, replyTimeoutMs));
   });
+}
+
+/** A message for `err`, whatever an app's lock rejected with. */
+function errorMessage(err: unknown): string {
+  try {
+    return err instanceof Error ? String(err.message) : String(err);
+  } catch {
+    return 'renewal failed (unprintable error)';
+  }
+}
+
+/** Record a failed renewal attempt and retry while time remains. */
+function renewalFailed(ctx: FeatureContext, entry: SubscriptionEntry, err: unknown, replyTimeoutMs?: number): void {
+  const { contactKey } = entry.sub;
+  entry.lastError = errorMessage(err);
+  ctx.log.debug(`telemetry subscription renewal for ${contactKey} failed: ${entry.lastError}`);
+  // A refused renewal leaves the node's existing subscription untouched
+  // (firmware only overwrites on success), so retry while it lasts. Past
+  // expiry, whileSubscribing (or the expiry timer, for a lock that was never
+  // granted) ends it.
+  if (Date.now() + TELEMETRY_RENEW_RETRY_MS < entry.sub.expiresAt) {
+    scheduleRenewal(ctx, entry, TELEMETRY_RENEW_RETRY_MS, replyTimeoutMs);
+  }
 }
 
 async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): Promise<void> {
@@ -505,14 +680,7 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
     ctx.log.debug(`telemetry subscription to ${contactKey} renewed: ${grant.grantedSecs}s`);
   } catch (err) {
     if (entry.retired) return;
-    entry.lastError = (err as Error).message;
-    ctx.log.debug(`telemetry subscription renewal for ${contactKey} failed: ${entry.lastError}`);
-    // A refused renewal leaves the node's existing subscription untouched
-    // (firmware only overwrites on success), so retry while it lasts. Past
-    // expiry, whileSubscribing ends it once this settles.
-    if (Date.now() + TELEMETRY_RENEW_RETRY_MS < entry.sub.expiresAt) {
-      scheduleRenewal(ctx, entry, TELEMETRY_RENEW_RETRY_MS, replyTimeoutMs);
-    }
+    renewalFailed(ctx, entry, err, replyTimeoutMs);
   }
 }
 
@@ -522,10 +690,14 @@ async function renewNow(ctx: FeatureContext, entry: SubscriptionEntry, replyTime
  *  behind any subscribe or renewal to the same contact still awaiting its
  *  reply. Auto-renewal stops when the request goes out; once the node
  *  acknowledges, the subscription is dropped, its push tag forgotten, and
- *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`. Rejects with
+ *  `telemetrySubscriptionEnded` fires with `'unsubscribed'`; push tags still
+ *  guarded for the node (an earlier connection's or process's) are then
+ *  guarded only for TELEMETRY_TAG_GUARD_MS more. Rejects with
  *  RangeError, before anything is queued, for a bad `replyTimeoutMs` (as
- *  subscribeTelemetry). Rejects (and
- *  keeps the subscription until it expires) when the node doesn't answer.
+ *  subscribeTelemetry). Rejects with TelemetryNoReplyError (and keeps the
+ *  subscription until it expires) when the node doesn't answer. Not gated
+ *  on the companion's ver code: its reply is the one the companion waits
+ *  for, which 1.17 delivers too.
  *  An abort before the request goes out changes nothing. */
 export function unsubscribeTelemetry(
   ctx: FeatureContext,
@@ -535,7 +707,7 @@ export function unsubscribeTelemetry(
   // Read once, as subscribeTelemetry does.
   const opts = { replyTimeoutMs: callerOpts.replyTimeoutMs, signal: callerOpts.signal };
   try {
-    checkReplyTimeout(opts.replyTimeoutMs);
+    checkTimeoutMs('replyTimeoutMs', opts.replyTimeoutMs);
   } catch (err) {
     return Promise.reject(err);
   }
@@ -547,13 +719,13 @@ export function unsubscribeTelemetry(
     const entry = rt.byContact.get(contactKey);
     if (entry) {
       entry.sub = { ...entry.sub, autoRenew: false };
-      if (entry.renewTimer) clearTimeout(entry.renewTimer);
-      entry.renewTimer = null;
+      stopRenewal(entry);
     }
     await sendTelemetryReq(ctx, contactKey, 'unsubscribe', buildUnsubscribeReqData(), opts);
     assertGeneration(ctx, generation);
-    // The node has dropped whatever lease it held for us.
+    // The node has dropped whatever lease it held for us, under any tag.
     rt.unansweredLeaseEnd.delete(contactKey);
+    endGuardedPushLeases(ctx, contactKey);
     const current = rt.byContact.get(contactKey);
     if (current) endSubscription(ctx, current, 'unsubscribed', { dropRouting: true });
     else dropRouting(ctx, contactKey);

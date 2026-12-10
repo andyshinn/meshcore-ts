@@ -130,10 +130,12 @@ export interface SentWaiter {
 
 /** A tombstone just dropped a reply. If the tombstone's own reply was lost
  *  rather than late, the reply it dropped belonged to the next live waiter in
- *  write order, which may sit on any of the RESP_SENT queues: mark that one
- *  `replyMaybeTaken`. Waiters already marked are skipped (their reply was
- *  already counted as taken), and a tombstone next in line means the dropped
- *  reply was simply late, so nothing is marked.
+ *  write order, which may sit on any queue that takes that reply: mark that
+ *  one `replyMaybeTaken`. The session's noteReplyDropped (FeatureContext)
+ *  picks the queues for each reply code, so every tombstone kind marks the
+ *  same way. Waiters already marked are skipped (their reply was already
+ *  counted as taken), and a tombstone next in line means the dropped reply
+ *  was simply late, so nothing is marked.
  *
  *  A marked waiter that times out leaves no tombstone, but an orphaned reply
  *  ({@link noteReplyOrphaned}). Had the dropped reply been only late, the

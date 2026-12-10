@@ -84,7 +84,9 @@ export interface FeatureContext {
    *  must happen in wire order. `onWriteSettled` runs once the transport write
    *  completes or fails, which may be after the request has settled (a timeout
    *  does not wait for the write); on a transport with `whenWritten`, once
-   *  that resolves too. Rejects ProtocolTimeoutError on timeout. */
+   *  that resolves too. Rejects ProtocolTimeoutError on timeout. Aborting
+   *  `release` gives up the request's place in both reply FIFOs, for a caller
+   *  that knows its answer was lost; it rejects with `release.reason`. */
   requestOrError(
     frame: Buffer,
     expect: number,
@@ -93,6 +95,7 @@ export interface FeatureContext {
       match?: (frame: Buffer) => boolean;
       onReply?: (frame: Buffer) => void;
       onWriteSettled?: () => void;
+      release?: AbortSignal;
     },
   ): Promise<Buffer>;
   /** Event bus the feature broadcasts on (was the module-level `emit`). */
@@ -111,6 +114,17 @@ export interface FeatureContext {
    *  `emit.contactsSync`). The session implements this to drive the handshake's
    *  syncProgress + start/done waiters; it is NOT a public event. */
   contactsSync(signal: ContactsSyncSignal): void;
+  /** A tombstone dropped a reply with this code (RESP_OK, RESP_ERR with its
+   *  `errorCode`, or RESP_SENT). The session marks the next waiter in write
+   *  order that could have taken it, on any queue, `replyMaybeTaken` (see
+   *  replyOrder.markNextReplyMaybeTaken), so every tombstone kind flags the
+   *  same waiters. */
+  noteReplyDropped(code: number, errorCode?: number): void;
+  /** Run `fn` with the contact's full-record rewrites serialized: after every
+   *  earlier CMD_ADD_UPDATE_CONTACT for that contact (from the session's
+   *  contact setters or another holder) has settled. Read the discovered row
+   *  inside `fn`, not before, so the rewrite carries the latest flags. */
+  withContactRecordLock<T>(contactKey: string, fn: () => Promise<T>): Promise<T>;
 }
 
 /** A protocol feature: owns the inbound wire codes it reacts to. Feature

@@ -2,9 +2,11 @@ import { Buffer } from 'node:buffer';
 import {
   advTypeToKind,
   CONTACT_FLAG_FAVOURITE,
+  flagsWithRemoteCli,
   flagsWithTelemetryPerms,
   hashSizeFromOutPathLen,
   hopsFromOutPathLen,
+  remoteCliAllowedFromFlags,
   telemetryPermsFromFlags,
 } from '../model/contacts';
 import type { ContactRecord, ContactSource } from '../model/contactTypes';
@@ -120,14 +122,15 @@ export function encodeAddUpdateContact(input: UpdateContactInput): Buffer {
 /** The firmware flags byte to send when rewriting `contact` with
  *  CMD_ADD_UPDATE_CONTACT, which replaces the whole record. The discovered row
  *  holds the byte the radio last reported, so it wins; without one the byte is
- *  rebuilt from the contact's favourite + telemetry permissions. */
+ *  rebuilt from the contact's favourite, telemetry permissions and remote CLI
+ *  permission. */
 export function contactRecordFlags(
   ctx: FeatureContext,
-  contact: Pick<Contact, 'publicKeyHex' | 'favourite' | 'telemetryPerms'>,
+  contact: Pick<Contact, 'publicKeyHex' | 'favourite' | 'telemetryPerms' | 'remoteCliAllowed'>,
 ): number {
   const row = ctx.state.discovered.get(contact.publicKeyHex);
   if (row) return row.flags;
-  const base = contact.favourite ? CONTACT_FLAG_FAVOURITE : 0;
+  const base = flagsWithRemoteCli(contact.favourite ? CONTACT_FLAG_FAVOURITE : 0, contact.remoteCliAllowed === true);
   return contact.telemetryPerms ? flagsWithTelemetryPerms(base, contact.telemetryPerms) : base;
 }
 
@@ -296,7 +299,9 @@ const CONTACTS_START_OWED_MS = 10_000;
  *  over. Walks run one at a time (see {@link requestContacts}): firmware has a
  *  single iterator and answers a GET_CONTACTS sent while it runs with
  *  RESP_ERR BAD_STATE, and START/END carry no walk id, so with two walks
- *  outstanding nothing could say which one an END belongs to. */
+ *  outstanding nothing could say which one an END belongs to. Nor do they run
+ *  alongside getContactByKey lookups: a RESP_CONTACT names its key but not
+ *  its request, so a record could be a walk row or a lookup's answer (#116). */
 interface ContactsWalk {
   /** RESP_ERR handlers of every request this walk serves. A walk queued
    *  behind another serves every request made while it waited. */
@@ -356,6 +361,13 @@ function deferred<T>(): Deferred<T> {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** A getContactByKey lookup held behind a contacts walk. */
+interface HeldLookup {
+  order: number;
+  /** Write the lookup (true), or resolve it as a miss unsent (false). */
+  release: (proceed: boolean) => void;
 }
 
 export interface PendingContactByKey {
@@ -423,7 +435,9 @@ export interface ContactsIterRuntime {
   /** Snapshot emits requested while `bulk` was set, flushed on close. */
   pendingContacts: boolean;
   pendingDiscovered: boolean;
-  /** Idle watchdog that force-closes a window the radio never terminated. */
+  /** Idle watchdog that force-closes a window the radio never terminated.
+   *  Also armed by records of an iteration it already gave up, should the
+   *  radio resume it, so a second stall settles progress too. */
   bulkWatchdog: ReturnType<typeof setTimeout> | null;
   /** Distinct keys the open walk itself streamed. Completeness is judged on
    *  these alone: a getContactByKey reply proves the radio stores a contact
@@ -442,6 +456,18 @@ export interface ContactsIterRuntime {
    *  same-key lookup released under a newer epoch belongs to a link that has
    *  gone, so it resolves as a miss instead of being written. */
   lookupEpoch: number;
+  /** getContactByKey lookups requested while a contacts walk was in flight
+   *  or queued, written once that walk is over (see lookupContactByKey).
+   *  Called with false when the link went down or the session stopped. */
+  heldLookups: HeldLookup[];
+  /** Request-order stamp for lookups, so those held behind a walk are written
+   *  in the order they were made, however they came to be held. */
+  lookupOrder: number;
+  /** While above zero, a walk queued behind lookups is not sent even if the
+   *  lookup queue is empty: the session is still releasing held lookups, or
+   *  still handling the RESP_CONTACT that emptied the queue. See
+   *  {@link holdingNextWalk}. */
+  nextWalkHolds: number;
   /** Highest `lastmod` among the records the open walk counted in
    *  `streamKeys`. Firmware's END carries exactly this
    *  (`_most_recent_lastmod`), which is how an END from an earlier walk is
@@ -461,6 +487,10 @@ export interface ContactsIterRuntime {
   iterWalk: ContactsWalk | null;
   /** An END held for {@link CONTACTS_SHORT_END_GRACE_MS}; see there. */
   shortEndTimer: ReturnType<typeof setTimeout> | null;
+  /** Bumped by every RESP_CONTACTS_START, so the idle watchdog can tell the
+   *  iteration it watched from one a listener started during its flush (a
+   *  replayed START can reuse the same walk and record count). */
+  iterSeq: number;
 }
 
 export function createContactsIterRuntime(): ContactsIterRuntime {
@@ -480,11 +510,15 @@ export function createContactsIterRuntime(): ContactsIterRuntime {
     streamKeys: new Set(),
     lookupKeys: new Set(),
     lookupEpoch: 0,
+    heldLookups: [],
+    lookupOrder: 0,
+    nextWalkHolds: 0,
     streamMaxLastmod: 0,
     walk: null,
     nextWalk: null,
     iterWalk: null,
     shortEndTimer: null,
+    iterSeq: 0,
   };
 }
 
@@ -510,26 +544,56 @@ export function emitDiscovered(ctx: FeatureContext): void {
 }
 
 /** (Re)arm the idle watchdog so a radio that stops mid-iteration can't strand
- *  consumers on a stale list. */
+ *  consumers on a stale list. When it fires, the walk ends the way an END
+ *  would leave it for consumers: snapshots flushed, `syncProgress` settled at
+ *  `{ done, total: done }` (the records actually delivered), waiters released.
+ *  It never emits `contactsSynced`, which is how an app tells a walk the
+ *  watchdog cut short from a complete one. A stream that resumes afterwards
+ *  re-arms it, so a second stall settles progress again. */
 function armBulkWatchdog(ctx: FeatureContext): void {
   const rt = ctx.rt.contactsIter;
   if (rt.bulkWatchdog) clearTimeout(rt.bulkWatchdog);
   rt.bulkWatchdog = setTimeout(() => {
     rt.bulkWatchdog = null;
-    ctx.log.warn('contacts bulk window timed out — flushing coalesced snapshots');
+    // The iteration this timer watched. A listener below can run frames
+    // synchronously (a late END, a new START); anything they finish or start
+    // is not this timer's to settle.
+    const walk = rt.iterWalk;
+    const done = rt.iterCount;
+    const seq = rt.iterSeq;
+    ctx.log.warn(`contacts walk went silent at ${done}/${rt.iterTotal} — ending it incomplete`);
     // Detached from any consumer call, so a throwing listener here would be an
     // uncaught exception in a timer callback. Log it instead, like the other
     // timers in this file.
     try {
       closeContactsBulk(ctx);
     } catch (err) {
-      ctx.log.warn(`contacts bulk flush failed: ${(err as Error).message}`);
+      ctx.log.warn(`contacts bulk flush failed: ${errorMessage(err)}`);
     } finally {
-      // The radio went silent mid-walk: stop making callers wait on it, and let
-      // the next walk go. The iteration itself stays open (see `iterOpen`).
-      if (rt.iterWalk) endWalk(ctx, rt.iterWalk);
+      try {
+        // Settle the progress bar, or a walk nobody awaits (one the library
+        // started after an advert) would leave it mid-count with no sign the
+        // walk is over (#128). The counters stay: the iteration is still open,
+        // so a late END or a resumed stream carries on from here.
+        if (rt.iterOpen && rt.iterSeq === seq && rt.iterWalk === walk && rt.iterCount === done) {
+          ctx.contactsSync({ phase: 'done', done });
+        }
+      } catch (err) {
+        ctx.log.warn(`contacts progress update failed: ${errorMessage(err)}`);
+      } finally {
+        // The radio went silent mid-walk: stop making callers wait on it, and
+        // let the next walk go. The iteration itself stays open (see `iterOpen`).
+        // A START during the flush superseded it: its own END or watchdog
+        // releases the walk then.
+        if (walk && rt.iterSeq === seq) endWalk(ctx, walk);
+      }
     }
   }, CONTACTS_BULK_IDLE_MS);
+}
+
+/** A thrown value's message, for a log line. Listeners can throw anything. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** Open the snapshot-coalescing window and arm the watchdog. A second
@@ -748,6 +812,7 @@ export function upsertOnRadioContact(ctx: FeatureContext, record: ContactRecord,
     hops: hopsFromOutPathLen(record.outPathLen),
     favourite: (record.flags & 0x01) !== 0,
     telemetryPerms: telemetryPermsFromFlags(record.flags),
+    remoteCliAllowed: remoteCliAllowedFromFlags(record.flags),
     outPathHex: newOutPathHex || undefined,
     outPathHashSize: newOutPathHex ? newOutPathHashSize : existing?.outPathHashSize,
     preferDirect: existing?.preferDirect,
@@ -891,6 +956,9 @@ export function abandonContactsIter(ctx: FeatureContext): void {
   // would move the progress bar and flush a snapshot on a dead link.
   it.iterCount = 0;
   it.iterTotal = 0;
+  // Lookups held behind a walk must not be written to a link that has gone
+  // when the walk ends below.
+  dropHeldLookups(ctx);
   // Every walk goes with the link. One not yet written never will be: its
   // callers get the disconnect as an error, like a write on a dead link.
   const queued = it.nextWalk;
@@ -928,7 +996,9 @@ function clearShortEnd(ctx: FeatureContext): void {
  *  request made while a walk is in flight waits for it to end, and every
  *  request made in that time shares the one walk that follows. A walk that
  *  started earlier is never joined, since it may already have streamed past a
- *  contact stored since.
+ *  contact stored since. A walk also waits while a getContactByKey lookup or
+ *  its tombstone is queued, and lookups requested meanwhile wait for the walk
+ *  (see lookupContactByKey), so the two never overlap.
  *
  *  Resolves once this request's GET_CONTACTS is written; rejects if the write
  *  fails, or the link goes before the walk's turn comes. The handle's
@@ -937,7 +1007,7 @@ function clearShortEnd(ctx: FeatureContext): void {
 export async function requestContacts(ctx: FeatureContext, onErr?: (ack: AckResult) => void): Promise<ContactsWalkHandle> {
   const it = ctx.rt.contactsIter;
   let walk: ContactsWalk;
-  if (it.walk === null) {
+  if (it.walk === null && it.pendingContactByKey.length === 0) {
     walk = newWalk();
     sendWalk(ctx, walk);
   } else {
@@ -1043,7 +1113,8 @@ function settleOwedStart(walk: ContactsWalk): boolean {
 }
 
 /** The walk is over: resolve its waiters and, if it was the one in flight,
- *  send the walk queued behind it. Safe to call more than once. */
+ *  write the lookups held behind it, or else send the walk queued behind it.
+ *  Safe to call more than once. */
 function endWalk(ctx: FeatureContext, walk: ContactsWalk): void {
   if (walk.over) return;
   walk.over = true;
@@ -1056,11 +1127,42 @@ function endWalk(ctx: FeatureContext, walk: ContactsWalk): void {
   // With no iteration open, a held END can only be one waiting on this walk's
   // START, which is no longer coming.
   if (!it.iterOpen) clearShortEnd(ctx);
-  const next = it.nextWalk;
-  if (next) {
-    it.nextWalk = null;
-    sendWalk(ctx, next);
+  // Lookups held behind this walk go first; the next walk then waits for them
+  // to leave the queue. Not before the whole batch is out, though: a lookup
+  // answered while it is being written would otherwise empty the queue and
+  // send the next walk ahead of the rest of the batch.
+  const held = it.heldLookups.splice(0);
+  holdingNextWalk(ctx, () => {
+    for (const h of held) h.release(true);
+  });
+}
+
+/** Run `fn` with the queued walk held back, then send it if nothing else
+ *  stands in its way. */
+function holdingNextWalk<T>(ctx: FeatureContext, fn: () => T): T {
+  const it = ctx.rt.contactsIter;
+  it.nextWalkHolds += 1;
+  try {
+    return fn();
+  } finally {
+    it.nextWalkHolds -= 1;
+    sendNextWalkIfIdle(ctx);
   }
+}
+
+/** Send the queued walk if nothing stands in its way: no walk in flight and
+ *  no lookup (or lookup tombstone) queued. */
+function sendNextWalkIfIdle(ctx: FeatureContext): void {
+  const it = ctx.rt.contactsIter;
+  const next = it.nextWalk;
+  if (next === null || it.walk !== null || it.nextWalkHolds > 0 || it.pendingContactByKey.length > 0) return;
+  it.nextWalk = null;
+  sendWalk(ctx, next);
+}
+
+/** Resolve every lookup held behind a walk as a miss, without writing it. */
+function dropHeldLookups(ctx: FeatureContext): void {
+  for (const h of ctx.rt.contactsIter.heldLookups.splice(0)) h.release(false);
 }
 
 /** Clear the iterator counters + any pending resync (called on stop). */
@@ -1092,6 +1194,7 @@ function removePendingContactByKey(ctx: FeatureContext, entry: PendingContactByK
   const i = ctx.rt.contactsIter.pendingContactByKey.indexOf(entry);
   if (i !== -1) ctx.rt.contactsIter.pendingContactByKey.splice(i, 1);
   leaveContactByKey(entry);
+  sendNextWalkIfIdle(ctx);
 }
 
 /** A lookup timed out. The firmware answers every CMD_GET_CONTACT_BY_KEY at
@@ -1134,11 +1237,15 @@ function resolvePendingContactByKey(ctx: FeatureContext, record: ContactRecord):
   const entry = queue.find((e) => e.publicKeyHex === record.publicKeyHex);
   if (!entry) return false;
   // A tombstone's late answer only clears the tombstone. The record goes on
-  // as it would have with no lookup waiting. While a contacts walk is open,
-  // though, the record may be one of the walk's rows rather than the lookup's
-  // answer, and clearing the tombstone then would let the lookup's own late
-  // NOT_FOUND fail the next command. So the tombstone stays until it drops a
-  // RESP_ERR or expires.
+  // as it would have with no lookup waiting. No walk of ours runs while a
+  // lookup or tombstone is queued (see lookupContactByKey), so an iteration
+  // open here is one the library is no longer running: a walk the idle
+  // watchdog gave up, or a START nobody asked for. Its records may still
+  // stream, and clearing the tombstone for one of those rows would let the
+  // lookup's own late NOT_FOUND fail the next command. So the tombstone stays
+  // until it drops a RESP_ERR or expires. The cost: if the record really was
+  // the lookup's answer, the tombstone drops the next lookup-shaped RESP_ERR,
+  // and the command it belonged to times out instead of failing with it.
   if (entry.tombstone) {
     if (ctx.rt.contactsIter.iterOpen) return false;
     removePendingContactByKey(ctx, entry);
@@ -1180,6 +1287,7 @@ export function contactByKeyHeadSeq(ctx: FeatureContext): number | undefined {
 export function clearPendingContactByKey(ctx: FeatureContext): void {
   const queue = ctx.rt.contactsIter.pendingContactByKey;
   ctx.rt.contactsIter.lookupEpoch += 1;
+  dropHeldLookups(ctx);
   for (const entry of queue.splice(0)) {
     leaveContactByKey(entry, false);
     entry.resolve(null);
@@ -1214,20 +1322,51 @@ export function failPendingContactByKey(ctx: FeatureContext, onDropped?: () => v
     entry.resolve(null);
   }
   leaveContactByKey(entry);
+  sendNextWalkIfIdle(ctx);
   return true;
 }
 
 /** Look up a single contact on the radio by public key (CMD_GET_CONTACT_BY_KEY).
- *  Resolves the contact record, or null when the radio doesn't have it. */
+ *  Resolves the contact record, or null when the radio doesn't have it. A
+ *  lookup requested while a contacts walk is in flight or queued is written
+ *  once that walk is over, and its timeout starts then. */
 export function getContactByKey(ctx: FeatureContext, destPublicKeyHex: string): Promise<ContactRecord | null> {
   const frame = encodeGetContactByKey(destPublicKeyHex);
   // encodeGetContactByKey already validated the key; normalise to lowercase hex
   // for the pending-lookup match (record.publicKeyHex is lowercase from decode).
   const publicKeyHex = parsePublicKey(destPublicKeyHex, 'get contact').toString('hex');
-  return lookupContactByKey(ctx, frame, publicKeyHex);
+  return lookupContactByKey(ctx, frame, publicKeyHex, false, ++ctx.rt.contactsIter.lookupOrder);
 }
 
-function lookupContactByKey(ctx: FeatureContext, frame: Buffer, publicKeyHex: string): Promise<ContactRecord | null> {
+function lookupContactByKey(
+  ctx: FeatureContext,
+  frame: Buffer,
+  publicKeyHex: string,
+  afterWalk: boolean,
+  order: number,
+): Promise<ContactRecord | null> {
+  const it = ctx.rt.contactsIter;
+  // A RESP_CONTACT names its key but not its request, so while a walk streams
+  // a lookup's answer can't be told apart from a walk row for the same key.
+  // Hold the lookup until the walk in flight, or the one queued, is over (#116).
+  // A walk queued behind lookups holds new ones too, so it can't be starved.
+  // `afterWalk` marks a lookup the walk's end already released: it goes ahead
+  // of the walk queued next, which waits for it to leave the queue.
+  if (!afterWalk && (it.walk !== null || it.nextWalk !== null)) {
+    const epoch = it.lookupEpoch;
+    return new Promise<ContactRecord | null>((resolve, reject) => {
+      // In request order: a same-key lookup released from behind an earlier
+      // one can join after a later lookup for that key was already held.
+      const at = it.heldLookups.findIndex((h) => h.order > order);
+      it.heldLookups.splice(at === -1 ? it.heldLookups.length : at, 0, {
+        order,
+        release: (proceed) => {
+          if (!proceed || epoch !== it.lookupEpoch) resolve(null);
+          else lookupContactByKey(ctx, frame, publicKeyHex, true, order).then(resolve, reject);
+        },
+      });
+    });
+  }
   // A RESP_CONTACT names its key but not its request. While an earlier lookup
   // for this key (or its tombstone) is queued, a record for the key can't be
   // told apart from that lookup's answer: a late one would resolve this
@@ -1246,7 +1385,7 @@ function lookupContactByKey(ctx: FeatureContext, frame: Buffer, publicKeyHex: st
         // lookup may write it, and a transport that drops synchronously on
         // that write clears the queue before this one is released.
         if (!proceed || epoch !== ctx.rt.contactsIter.lookupEpoch) resolve(null);
-        else lookupContactByKey(ctx, frame, publicKeyHex).then(resolve, reject);
+        else lookupContactByKey(ctx, frame, publicKeyHex, afterWalk, order).then(resolve, reject);
       });
     });
   }
@@ -1345,6 +1484,66 @@ function finishContactsIter(
   }
 }
 
+/** Handle one RESP_CONTACT: a getContactByKey answer or a walk row. */
+function handleContactRecord(ctx: FeatureContext, frame: Buffer): void {
+  const record = decodeContact(frame);
+  // A solicited getContactByKey reply is consumed here, not folded into the
+  // bulk-sync iterator (RESP_CONTACT is shared between the two).
+  if (record && resolvePendingContactByKey(ctx, record)) {
+    // ...but still count it as seen while a bulk window is open. The radio
+    // answers a CMD_GET_CONTACT_BY_KEY immediately, even mid-enumeration.
+    // The library holds lookups while its own walk runs, but a walk the
+    // idle watchdog gave up (or a START nobody asked for) can leave an
+    // iteration open, so a solicited reply can still interleave with the
+    // stream. RESP_END_OF_CONTACTS
+    // prunes every contact missing from `syncSeen`, and the iterator may
+    // never emit this one (it can be auto-added into an already-streamed
+    // slot). The radio answering for the key is itself proof it is stored,
+    // so recording it here can never wrongly spare a stale row. It does not
+    // count toward the walk's completeness, though: see `streamKeys`.
+    const it = ctx.rt.contactsIter;
+    if (it.bulk) it.syncSeen.push(record.publicKeyHex);
+    if (it.iterOpen && !it.streamKeys.has(record.publicKeyHex)) it.lookupKeys.add(record.publicKeyHex);
+    return;
+  }
+  if (record) {
+    const it = ctx.rt.contactsIter;
+    const key = record.publicKeyHex;
+    // A record with no iteration open while a START is owed: that START
+    // was lost, and this is the walk streaming without it.
+    if (!it.iterOpen && it.walk?.startTimer && !it.walk.afterRetired) it.walk.recordsBeforeStart += 1;
+    it.syncSeen.push(key);
+    // Only a key new to this walk, and not one a lookup already answered,
+    // is evidence the stream itself moved on; see `lookupKeys`.
+    if (!it.streamKeys.has(key) && !it.lookupKeys.has(key)) {
+      it.streamKeys.add(key);
+      if (record.lastmod > it.streamMaxLastmod) it.streamMaxLastmod = record.lastmod;
+      // The walk is still streaming, so an END held before this record was
+      // a stale one from an earlier walk: this walk's own END is to come.
+      if (it.shortEndTimer) {
+        ctx.log.warn('contacts walk continued after a held RESP_END_OF_CONTACTS — treating that END as stale');
+        clearShortEnd(ctx);
+      }
+    }
+    ingestContact(ctx, record, 'sync');
+    ctx.rt.contactsIter.iterCount += 1;
+    // Also while the window is closed but the iteration open: the watchdog
+    // gave the walk up and the radio resumed it, and may stall again.
+    if (ctx.rt.contactsIter.bulk || ctx.rt.contactsIter.iterOpen) armBulkWatchdog(ctx);
+    // Self-heal if the radio's CONTACTS_START total was optimistic (or
+    // never arrived): never let `done` exceed `total`, which would render
+    // as e.g. "41/40" in the footer.
+    if (ctx.rt.contactsIter.iterCount > ctx.rt.contactsIter.iterTotal) {
+      ctx.rt.contactsIter.iterTotal = ctx.rt.contactsIter.iterCount;
+    }
+    ctx.contactsSync({
+      phase: 'progress',
+      done: ctx.rt.contactsIter.iterCount,
+      total: ctx.rt.contactsIter.iterTotal,
+    });
+  }
+}
+
 export const contactsFeature: Feature = {
   handles: [RESP.CONTACTS_START, RESP.CONTACT, RESP.END_OF_CONTACTS, PUSH.NEW_ADVERT, PUSH.ADVERT, PUSH.CONTACT_DELETED],
   handle: (code, frame, ctx) => {
@@ -1353,6 +1552,7 @@ export const contactsFeature: Feature = {
       // Any START begins a new walk on the radio, decodable or not.
       const it = ctx.rt.contactsIter;
       it.iterCount = 0;
+      it.iterSeq += 1;
       // The radio answers in order, so this START is the walk in flight's,
       // if it is still owed one. A START nobody asked for (a replay) restarts
       // the iteration under the walk it already belonged to.
@@ -1380,57 +1580,11 @@ export const contactsFeature: Feature = {
       return;
     }
     if (code === RESP.CONTACT) {
-      const record = decodeContact(frame);
-      // A solicited getContactByKey reply is consumed here, not folded into the
-      // bulk-sync iterator (RESP_CONTACT is shared between the two).
-      if (record && resolvePendingContactByKey(ctx, record)) {
-        // ...but still count it as seen while a bulk window is open. The radio
-        // answers a CMD_GET_CONTACT_BY_KEY immediately, even mid-enumeration, so
-        // a solicited reply can interleave with the stream. RESP_END_OF_CONTACTS
-        // prunes every contact missing from `syncSeen`, and the iterator may
-        // never emit this one (it can be auto-added into an already-streamed
-        // slot). The radio answering for the key is itself proof it is stored,
-        // so recording it here can never wrongly spare a stale row. It does not
-        // count toward the walk's completeness, though: see `streamKeys`.
-        const it = ctx.rt.contactsIter;
-        if (it.bulk) it.syncSeen.push(record.publicKeyHex);
-        if (it.iterOpen && !it.streamKeys.has(record.publicKeyHex)) it.lookupKeys.add(record.publicKeyHex);
-        return;
-      }
-      if (record) {
-        const it = ctx.rt.contactsIter;
-        const key = record.publicKeyHex;
-        // A record with no iteration open while a START is owed: that START
-        // was lost, and this is the walk streaming without it.
-        if (!it.iterOpen && it.walk?.startTimer && !it.walk.afterRetired) it.walk.recordsBeforeStart += 1;
-        it.syncSeen.push(key);
-        // Only a key new to this walk, and not one a lookup already answered,
-        // is evidence the stream itself moved on; see `lookupKeys`.
-        if (!it.streamKeys.has(key) && !it.lookupKeys.has(key)) {
-          it.streamKeys.add(key);
-          if (record.lastmod > it.streamMaxLastmod) it.streamMaxLastmod = record.lastmod;
-          // The walk is still streaming, so an END held before this record was
-          // a stale one from an earlier walk: this walk's own END is to come.
-          if (it.shortEndTimer) {
-            ctx.log.warn('contacts walk continued after a held RESP_END_OF_CONTACTS — treating that END as stale');
-            clearShortEnd(ctx);
-          }
-        }
-        ingestContact(ctx, record, 'sync');
-        ctx.rt.contactsIter.iterCount += 1;
-        if (ctx.rt.contactsIter.bulk) armBulkWatchdog(ctx);
-        // Self-heal if the radio's CONTACTS_START total was optimistic (or
-        // never arrived): never let `done` exceed `total`, which would render
-        // as e.g. "41/40" in the footer.
-        if (ctx.rt.contactsIter.iterCount > ctx.rt.contactsIter.iterTotal) {
-          ctx.rt.contactsIter.iterTotal = ctx.rt.contactsIter.iterCount;
-        }
-        ctx.contactsSync({
-          phase: 'progress',
-          done: ctx.rt.contactsIter.iterCount,
-          total: ctx.rt.contactsIter.iterTotal,
-        });
-      }
+      // A lookup this record answers (or the tombstone it clears) may be the
+      // last thing a queued walk waits for. Send that walk only once this
+      // record is handled, or a walk answered at once could store a newer
+      // record that this older one then overwrites.
+      holdingNextWalk(ctx, () => handleContactRecord(ctx, frame));
       return;
     }
     if (code === RESP.END_OF_CONTACTS) {

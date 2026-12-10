@@ -1,10 +1,10 @@
-import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshcore-mock-radio';
+import { handleStatusReq, PERM_ACL, REQ_TYPE, type RepeaterRequestEvent, toHex } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
-import { describe, expect } from 'vitest';
-import { Errors, Protocol } from '../../../src/index.js';
+import { describe, expect, vi } from 'vitest';
+import { Errors, type Models, Protocol } from '../../../src/index.js';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../../src/model/timeouts';
 import { reconnect } from './support/drive';
-import { connect, keyOf, settle, test } from './support/mockRadio';
+import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
 
 // Telemetry subscriptions (REQ_TYPE_SUBSCRIBE / UNSUBSCRIBE) against a
@@ -110,8 +110,12 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
     const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport }, { password: '' });
     expect(session.admin.getSession(key)).toMatchObject({ role: 'guest' });
 
-    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
-    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toThrow(/timed out/);
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toMatchObject({
+      name: 'TelemetryNoReplyError',
+      contactKey: key,
+      request: 'subscribe',
+    });
+    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toBeInstanceOf(Errors.TelemetryNoReplyError);
     expect(requests.map((r) => [r.reqType, r.replied])).toEqual([
       [REQ_TYPE.SUBSCRIBE, false],
       [REQ_TYPE.UNSUBSCRIBE, false],
@@ -188,6 +192,65 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
       { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'expired', error: expect.stringMatching(/timed out/) },
     ]);
     expect(session.getTelemetrySubscription(key)).toBeNull();
+  });
+
+  // #135: an app that serialises its mesh requests behind a lock passes it
+  // as `autoRenew: { acquire }`, so a renewal never lands in the middle of
+  // its login, whose reply the companion would take the SUBSCRIBE reply for.
+  test('auto-renew under an app lock waits out a login holding it', async ({ world, radio, transport }) => {
+    const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
+    let held: Promise<void> = Promise.resolve();
+    const acquire = vi.fn(async () => {
+      const prev = held;
+      let release!: () => void;
+      held = new Promise((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      return release;
+    });
+    const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const release = await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
+    const sub = await untilSettled(
+      withLock(() =>
+        session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 300, autoRenew: { acquire } }),
+      ),
+    );
+    acquire.mockClear();
+
+    // The renewal falls due (80 % of 300 s) while the app logs in again,
+    // then lingers holding its lock.
+    await advanceUntil(() => Date.now() >= sub.subscribedAt + 239_000, { timeoutMs: 300_000 });
+    let releaseApp!: () => void;
+    const appHolds = withLock(async () => {
+      await session.repeaterLogin(key, 'hunter2');
+      await new Promise<void>((resolve) => {
+        releaseApp = resolve;
+      });
+    });
+    await advanceUntil(() => releaseApp !== undefined, { what: 'the login' });
+    await advanceUntil(() => Date.now() >= sub.subscribedAt + 245_000);
+    expect(acquire).toHaveBeenCalledTimes(2); // the app's, then the renewal's
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(1);
+
+    releaseApp();
+    await untilSettled(appHolds);
+    await advanceUntil(() => (session.getTelemetrySubscription(key)?.subscribedAt ?? 0) > sub.subscribedAt, {
+      what: 'the renewal',
+    });
+    const [login] = radio.frameLog.ofType('SEND_LOGIN', 'in').slice(-1);
+    const [renewal] = radio.frameLog.ofType('SEND_BINARY_REQ', 'in').slice(-1);
+    expect(renewal.seq).toBeGreaterThan(login.seq);
+    expect(session.getTelemetrySubscription(key)).toMatchObject({ pushTagHex: sub.pushTagHex, autoRenew: true });
+    expect(events.of('telemetrySubscriptionEnded')).toEqual([]);
+    // The lock is free again once the renewal's reply is in.
+    await untilSettled(withLock(async () => undefined));
   });
 
   test('concurrent subscriptions to two nodes route pushes by tag', async ({ world, radio, transport }) => {
@@ -349,13 +412,112 @@ describe("a login after a SUBSCRIBE is credited an orphaned send's RESP_SENT (#1
   });
 });
 
+// #126: the node keeps a lease after the app exits. The companion matches a
+// pending login by the node's 4-byte key prefix only (MyMesh.cpp
+// onContactResponse), so a push under the old lease that lands while a new
+// process logs in to the node becomes the login's reply: a successful login
+// when the push timestamp's low byte is 0. A new process knows the old push
+// tag only if the app carried it over.
+describe('telemetry push leases across an app restart (#126)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  /** Subscribe in one session, save its leases, exit, and start a new
+   *  session on the same radio (guarding the saved leases unless `guard` is
+   *  false). Then make the node push, with a timestamp whose low byte is 0,
+   *  while a login with a wrong password to it is pending. */
+  async function loginDuringOldLeasePush(fixtures: Fixtures, guard: boolean) {
+    const first = await repeaterLoggedIn(fixtures);
+    const { hill, key } = first;
+    const sub = await untilSettled(first.session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    // Through JSON, as an app would persist them.
+    const saved: Models.TelemetryPushLease[] = JSON.parse(JSON.stringify(first.session.getTelemetryPushLeases()));
+    expect(saved).toEqual([{ contactKey: key, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt }]);
+
+    const next = await reconnect(fixtures.radio, first.session, fixtures.transport, {
+      beforeStart: (s) => (guard ? s.guardTelemetryPushLeases(saved) : undefined),
+    });
+    // The node reads every 60 s of its clock; pick a read whose push
+    // timestamp has a 0 low byte, and move the watched value just before it.
+    let readAt = hill.state.lastReadTime;
+    while (readAt % 256 !== 0 || readAt < hill.rtc.now() + 70) readAt += 60;
+    await settle((readAt - hill.rtc.now()) * 1000 - 2_000);
+    hill.state.battMv = 3500;
+    await settle(1_500 - (hill.rtc.nowMs() % 1_000));
+    const login = next.session.repeaterLogin(key, 'wrong').catch((e: unknown) => e);
+    return { ...next, key, hill, sub, saved, login: await untilSettled(login) };
+  }
+
+  test('without the saved leases, the old push logs the new session in', async ({ world, radio, transport }) => {
+    const { login, logs } = await loginDuringOldLeasePush({ world, radio, transport }, false);
+    expect(login).toMatchObject({ role: 'readWrite' });
+    expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
+  });
+
+  test('guarded saved leases reject that login, and an unsubscribe ends them', async ({ world, radio, transport }) => {
+    const { session, login, key, hill, sub, saved, events } = await loginDuringOldLeasePush(
+      { world, radio, transport },
+      true,
+    );
+    expect(login).toBeInstanceOf(Errors.TelemetryPushAsLoginError);
+    expect(login).toMatchObject({ contactKey: key, tagHex: sub.pushTagHex, kind: 'push' });
+    expect(session.admin.getSession(key)).toBeNull();
+    // Not routed: the old lease's pushes fire no telemetryPush.
+    expect(events.of('telemetryPush')).toEqual([]);
+    expect(session.getTelemetryPushLeases()).toEqual(saved);
+
+    // The node keeps one subscription per client, so an UNSUBSCRIBE from the
+    // new session ends the old lease; only a push already crossing the mesh
+    // is still covered.
+    await untilSettled(session.repeaterLogin(key, 'hunter2'));
+    await untilSettled(session.unsubscribeTelemetry(key));
+    expect(session.getTelemetryPushLeases()).toEqual([
+      { contactKey: key, pushTagHex: sub.pushTagHex, leaseEndsAt: Date.now() },
+    ]);
+    const pushes = () => radio.frameLog.ofType('BINARY_RESPONSE', 'out').length;
+    const before = pushes();
+    hill.state.battMv = 3000;
+    await settle(120_000);
+    expect(pushes()).toBe(before);
+    await settle(5 * 60_000); // the guard margin
+    expect(session.getTelemetryPushLeases()).toEqual([]);
+  });
+});
+
 describe('repeater telemetry subscription (fw-1.18)', () => {
   test.override({ mockRadioOptions: { profile: 'fw-1.18' } });
 
   test('a 1.18 repeater does not know SUBSCRIBE and never answers', async ({ world, radio, transport }) => {
     const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
-    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toThrow(/timed out/);
+    // Same error as a guest login on 1.19: nothing tells the two apart.
+    await expect(untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }))).rejects.toBeInstanceOf(
+      Errors.TelemetryNoReplyError,
+    );
     expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.SUBSCRIBE, false]]);
+  });
+});
+
+// Companion 1.17 (ver code 13) drops every unmatched binary response, so a
+// granted subscription's pushes would never reach the app (mock profile
+// `unhandledResponsePush: false`, upstream companion-v1.17.1 MyMesh.cpp:736-747).
+describe('telemetry subscription on a 1.17 companion (#134)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.17' } });
+
+  test('subscribe is refused before anything goes on the air', async ({ world, radio, transport }) => {
+    const { session, key } = await repeaterLoggedIn({ world, radio, transport });
+    expect(session.state.getDeviceInfo().firmwareVerCode).toBe(13);
+    const err = await session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Errors.TelemetryPushesUnsupportedError);
+    expect(err).toMatchObject({ firmwareVerCode: 13, minVerCode: 14 });
+    expect(radio).not.toHaveReceivedCommand('SEND_BINARY_REQ');
+    expect(session.getTelemetrySubscriptions()).toEqual([]);
+  });
+
+  test('unsubscribe still goes out (its reply would get through)', async ({ world, radio, transport }) => {
+    const { session, key, requests } = await repeaterLoggedIn({ world, radio, transport });
+    // The 1.17 repeater has no UNSUBSCRIBE either, so it stays silent.
+    await expect(untilSettled(session.unsubscribeTelemetry(key))).rejects.toBeInstanceOf(Errors.TelemetryNoReplyError);
+    expect(radio).toHaveReceivedCommand('SEND_BINARY_REQ', (c) => c.data[0] === REQ_TYPE.UNSUBSCRIBE);
+    expect(requests.map((r) => [r.reqType, r.replied])).toEqual([[REQ_TYPE.UNSUBSCRIBE, false]]);
   });
 });
 
@@ -456,5 +618,52 @@ describe('sensor telemetry subscription (fw-1.18)', () => {
     expect(events.of('telemetryPush')).toHaveLength(1);
     await untilSettled(session.unsubscribeTelemetry(key));
     expect(events.of('telemetrySubscriptionEnded').map(([e]) => e.reason)).toEqual(['unsubscribed']);
+  });
+});
+
+// #124: sent as CMD_SEND_STATUS_REQ, a status request is matched by the node's
+// 4-byte key prefix only, and the companion strips the first 4 bytes of
+// whatever that node sends next (companion MyMesh.cpp onContactResponse), so a
+// push that arrived first became the STATUS_RESPONSE, without its push tag.
+// The session sends it as CMD_SEND_BINARY_REQ, matched by tag, so the push
+// comes over unmatched under its push tag.
+describe('a push that arrives while a status request is pending (#124)', () => {
+  test.override({ mockRadioOptions: { profile: 'fw-1.19' } });
+
+  test('is emitted as telemetryPush, and the status is reported', async ({ world, radio, transport }) => {
+    const { session, events, hill, key } = await repeaterLoggedIn({ world, radio, transport });
+    // The status reply leaves 15 s late, so the next push overtakes it.
+    const built: string[] = [];
+    hill.requestHandlers.set(REQ_TYPE.GET_STATUS, (req, node) => {
+      const reply = handleStatusReq(req, node);
+      if (!reply) throw new Error('no status reply');
+      built.push(toHex(reply));
+      return { reply, delay: 15_000 };
+    });
+    const sub = await untilSettled(session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA }));
+    const pushes = () => events.of('telemetryPush').map(([p]) => p);
+    await advanceUntil(() => pushes().length === 1, { what: 'the first push', timeoutMs: 70_000, stepMs: 250 });
+
+    // The next read, about 60 s after the first, pushes the new voltage.
+    hill.state.battMv = 3900;
+    await settle(50_000);
+    expect(await session.sendStatusReq(key)).toEqual({ ok: true });
+    await advanceUntil(() => pushes().length === 2, { what: 'the second push', timeoutMs: 15_000, stepMs: 100 });
+    expect(events.of('repeaterStatus')).toEqual([]);
+    await advanceUntil(() => events.of('repeaterStatus').length > 0, {
+      what: 'the status reply',
+      timeoutMs: 20_000,
+      stepMs: 100,
+    });
+
+    expect(radio).not.toHavePushed('STATUS_RESPONSE');
+    expect(pushes()[1]).toMatchObject({ contactKey: key, pushTagHex: sub.pushTagHex });
+    expect(pushes()[1].fields[0]).toMatchObject({ channel: 1, name: 'Voltage', value: 3.9 });
+    const statuses = events.of('repeaterStatus').map(([s]) => s);
+    expect(built).toHaveLength(1);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].payloadHex.startsWith(built[0])).toBe(true);
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 3.9 });
+    expect(pushes()).toHaveLength(2);
   });
 });
