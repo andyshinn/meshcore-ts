@@ -1,7 +1,7 @@
 import type { Buffer } from 'node:buffer';
 import { ADMIN_REPLY_TIMEOUT_MS } from '../model/timeouts';
 import type { TelemetrySubscription, TelemetrySubscriptionEndReason } from '../model/types';
-import { parseTelemetryPush } from '../protocol/telemetrySubscription';
+import { LPP_TYPE, parseTelemetryPush, TELEM_CHANNEL_SELF } from '../protocol/telemetrySubscription';
 import type { FeatureContext } from './feature';
 
 // Per-session telemetry-subscription state and push routing. The
@@ -123,21 +123,73 @@ export function routeTelemetryPush(ctx: FeatureContext, tagHex: string, body: Bu
   const rt = ctx.rt.telemetrySubs;
   const contactKey = rt.contactByTag.get(tagHex.toLowerCase());
   if (contactKey === undefined) return false;
+  emitTelemetryPush(ctx, contactKey, tagHex.toLowerCase(), body);
+  return true;
+}
+
+/** Emit `telemetryPush` for a push body (after its tag) from `contactKey`. */
+function emitTelemetryPush(ctx: FeatureContext, contactKey: string, pushTagHex: string, body: Buffer): void {
   const push = parseTelemetryPush(body);
   if (!push) {
     ctx.log.debug(`telemetry push from ${contactKey} too short (${body.length}B)`);
-    return true;
+    return;
   }
   ctx.events.emit('telemetryPush', {
     contactKey,
-    pushTagHex: tagHex.toLowerCase(),
+    pushTagHex,
     timestamp: push.timestamp,
     receivedAt: Date.now(),
     payloadHex: push.payloadHex,
     fields: push.fields,
   });
   ctx.log.debug(`telemetry push from ${contactKey} fields=${push.fields.length}`);
-  return true;
+}
+
+/** Whether a PUSH_STATUS_RESPONSE payload (past the sender prefix) has the
+ *  shape of a telemetry push with its tag stripped: `[timestamp u32]` and then
+ *  the LPP, which every push starts with the node's own voltage on channel 1
+ *  (`telemetry.addVoltage(TELEM_CHANNEL_SELF, …)` right after the reset:
+ *  simple_repeater/MyMesh.cpp:1460-1461, simple_sensor/SensorMesh.cpp
+ *  :1128-1129). In a status reply those two bytes are the `noise_floor`
+ *  int16, which would read +29697 dBm. Size can't tell them apart: replies
+ *  are decrypted in whole 16-byte blocks, so a push of 49-64 bytes arrives as
+ *  60, the size of a padded status reply. */
+function isStrippedTelemetryPush(payload: Buffer): boolean {
+  return payload.length >= 8 && payload[4] === TELEM_CHANNEL_SELF && payload[5] === LPP_TYPE.VOLTAGE;
+}
+
+/** A status reply from `contactKey` that is really one of its telemetry
+ *  pushes. The companion matches a pending GET_STATUS by the node's key
+ *  prefix only and strips the first 4 bytes, the push tag here
+ *  (companion_radio/MyMesh.cpp onContactResponse), so a push that arrives
+ *  while a status request to that node is pending comes back as
+ *  PUSH_STATUS_RESPONSE `[timestamp][LPP]`. When the node has a push route,
+ *  or its push tag is still guarded (see {@link telemetryLoginImpostor}), and
+ *  `payload` has a push's shape, emits `telemetryPush` under the routed tag
+ *  (a guarded tag no longer routes: the push is dropped) and returns true;
+ *  the caller must not report it as a status. Otherwise returns false.
+ *
+ *  The radio stops waiting for the status reply once the push takes its
+ *  place, so the real reply comes back as an unmatched PUSH_BINARY_RESPONSE
+ *  under the request's tag, which the status request still waits on
+ *  (repeaterAdmin awaitStatusByTag). */
+export function routeStatusAsTelemetryPush(ctx: FeatureContext, contactKey: string, payload: Buffer): boolean {
+  if (!isStrippedTelemetryPush(payload)) return false;
+  const rt = ctx.rt.telemetrySubs;
+  const tag = rt.tagByContact.get(contactKey);
+  if (tag !== undefined) {
+    ctx.log.debug(`status reply from ${contactKey} is a telemetry push; routed as telemetryPush`);
+    emitTelemetryPush(ctx, contactKey, pushTagHexOf(tag), payload);
+    return true;
+  }
+  const now = Date.now();
+  for (const guard of rt.guardTags.values()) {
+    if (guard.kind === 'push' && guard.contactKey === contactKey && guard.until > now) {
+      ctx.log.debug(`status reply from ${contactKey} is a telemetry push under a retired tag; dropped`);
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Guard `tagHex` (wire byte order) for `contactKey` until `until`. */

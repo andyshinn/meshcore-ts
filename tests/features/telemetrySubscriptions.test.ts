@@ -10,6 +10,7 @@ import {
   repeaterTracePath,
   resetAdmin,
   sendBinaryReq,
+  sendStatusReq,
 } from '../../src/features/repeaterAdmin';
 import { pushTagHexOf, resetTelemetrySubscriptions, TELEMETRY_TAG_GUARD_MS } from '../../src/features/telemetryPushes';
 import {
@@ -1594,5 +1595,131 @@ describe('logins wait out telemetry requests whose tag is not certain', () => {
     void repeaterLogin(ctx, KEY, 'hunter2').catch((e: unknown) => e);
     expect(loginWrites(writes)).toBe(1);
     void u;
+  });
+});
+
+// #124: the companion matches a pending GET_STATUS by the node's key prefix
+// only and strips the first 4 bytes (companion_radio/MyMesh.cpp
+// onContactResponse), so a push that arrives while a status request to its
+// node is pending comes back as PUSH_STATUS_RESPONSE [timestamp][LPP].
+describe('a push taken as a status reply', () => {
+  /** PUSH_STATUS_RESPONSE as the companion builds it: the node reply minus
+   *  its first 4 bytes, after the sender prefix. */
+  function statusResponse(body: Buffer): Buffer {
+    return Buffer.concat([Buffer.from([PUSH.STATUS_RESPONSE, 0]), Buffer.from(PK.slice(0, 12), 'hex'), body]);
+  }
+
+  /** A fw-1.19 RepeaterStats blob, padded to its 16-byte block as decrypted. */
+  function statusBlob(battMv: number, noiseFloor = -110): Buffer {
+    const b = Buffer.alloc(60);
+    b.writeUInt16LE(battMv, 0);
+    b.writeInt16LE(noiseFloor, 4);
+    return b;
+  }
+
+  function setupWithStatus() {
+    const h = setup();
+    const statuses: Array<{ contactKey: string; payloadHex: string; fields: Array<{ name: string; value: unknown }> }> = [];
+    h.events.on('repeaterStatus', (s) => statuses.push(s));
+    return { ...h, statuses };
+  }
+
+  async function subscribed(ctx: FeatureContext) {
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS });
+    answer(ctx, grant(600));
+    return p;
+  }
+
+  it('routes it to telemetryPush, and the real status still arrives by its tag', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    const sub = await subscribed(ctx);
+    await sendStatusReq(ctx, KEY);
+    const statusTag = sentOnly(ctx);
+
+    // A push of voltage + temperature: 16 bytes on the air, 12 after the tag.
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(pushBody(1_780_000_000, '01740192026700d7')), ctx);
+    expect(statuses).toEqual([]);
+    expect(pushes).toEqual([
+      {
+        contactKey: KEY,
+        pushTagHex: sub.pushTagHex,
+        timestamp: 1_780_000_000,
+        receivedAt: expect.any(Number),
+        payloadHex: '01740192026700d7',
+        fields: [
+          { channel: 1, typeHex: '0x74', name: 'Voltage', value: 4.02, unit: 'V' },
+          { channel: 2, typeHex: '0x67', name: 'Temperature', value: 21.5, unit: '°C' },
+        ],
+      },
+    ]);
+
+    // The radio stopped waiting for the status reply, so it comes unmatched
+    // under the request's tag.
+    reply(ctx, statusTag, statusBlob(4100));
+    await flush();
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toMatchObject({ contactKey: KEY, payloadHex: statusBlob(4100).toString('hex') });
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.1 });
+    expect(pushes).toHaveLength(1);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('recognises a push padded to the size of a status reply', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    await subscribed(ctx);
+    await sendStatusReq(ctx, KEY);
+    sentOnly(ctx);
+    // 8 + 50 bytes of LPP decrypts as 64; 60 after the tag, like a status.
+    const lpp = Buffer.concat([Buffer.from('01740192', 'hex'), Buffer.alloc(46, 0)]);
+    const body = Buffer.concat([pushBody(1_780_000_000, lpp.toString('hex')), Buffer.alloc(6)]);
+    expect(body).toHaveLength(60);
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(body), ctx);
+    expect(statuses).toEqual([]);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].fields[0]).toMatchObject({ name: 'Voltage', value: 4.02 });
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('reports a real status reply from a subscribed node as a status', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    await subscribed(ctx);
+    await sendStatusReq(ctx, KEY);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(statusBlob(4200)), ctx);
+    expect(pushes).toEqual([]);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].fields[0]).toMatchObject({ name: 'Battery', value: 4.2 });
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('leaves a status reply from a node with no push route alone', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    await sendStatusReq(ctx, KEY);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(pushBody(1_780_000_000, '01740192')), ctx);
+    expect(pushes).toEqual([]);
+    expect(statuses).toHaveLength(1);
+  });
+
+  it('drops a push under a tag retired by an unsubscribe, reporting neither', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    await subscribed(ctx);
+    const u = unsubscribeTelemetry(ctx, KEY);
+    answer(ctx, Buffer.alloc(10));
+    await u;
+    await sendStatusReq(ctx, KEY);
+    sentOnly(ctx);
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(pushBody(1_780_000_000, '01740192')), ctx);
+    expect(pushes).toEqual([]);
+    expect(statuses).toEqual([]);
+  });
+
+  it('drops a push after a disconnect, while the node may still be pushing', async () => {
+    const { ctx, pushes, statuses } = setupWithStatus();
+    await subscribed(ctx);
+    resetTelemetrySubscriptions(ctx);
+    repeaterAdminFeature.handle(PUSH.STATUS_RESPONSE, statusResponse(pushBody(1_780_000_000, '01740192')), ctx);
+    expect(pushes).toEqual([]);
+    expect(statuses).toEqual([]);
   });
 });

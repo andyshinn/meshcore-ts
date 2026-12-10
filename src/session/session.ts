@@ -2569,7 +2569,11 @@ export class MeshCoreSession {
   // ---- Repeater administration -------------------------------------------
 
   /** Request a status snapshot from a repeater/room/contact. The actual
-   *  snapshot arrives later via PUSH_STATUS_RESPONSE → emit.repeaterStatus(). */
+   *  snapshot arrives later via PUSH_STATUS_RESPONSE → emit.repeaterStatus().
+   *  A telemetry push from a subscribed node that the radio hands over as
+   *  this reply is emitted as `telemetryPush` instead; the snapshot itself
+   *  then comes under the request's tag, and is still reported if it
+   *  arrives within ADMIN_REPLY_TIMEOUT_MS. */
   async sendStatusReq(contactKey: string): Promise<{ ok: boolean; error?: string }> {
     return repeaterAdmin.sendStatusReq(this.ctx, contactKey);
   }

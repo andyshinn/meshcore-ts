@@ -125,6 +125,18 @@ one's reply. Requests to different nodes don't wait for each other.
   The radio then stops waiting for the real reply, so that request fails:
   - Usually it becomes a failed login, or a status response holding the
     push bytes.
+  - The session catches a push taken as a status reply. The companion
+    strips its push tag, but every push starts with the node's voltage on
+    channel 1, which a status reply can't. When the node has a push route,
+    the session emits it as `telemetryPush` (under the node's push tag)
+    rather than `repeaterStatus`. A push under a tag the session has
+    stopped routing (after an unsubscribe or a disconnect, for the windows
+    below) is dropped. The real status reply then reaches the radio as an
+    unmatched reply under the request's tag, and the session still reports
+    it as `repeaterStatus` if it arrives within 20 s
+    (`Models.ADMIN_REPLY_TIMEOUT_MS`) and the radio's `RESP_SENT` for the
+    request gave the session its tag. A SUBSCRIBE or UNSUBSCRIBE reply
+    taken as a status reply is still reported as a status.
   - When the byte after its tag is 0, it becomes a *successful* login. That
     happens when a push timestamp's low byte is 0, when a granted lifetime's
     low byte is 0 (256 s, 512 s, …), and on every UNSUBSCRIBE reply. Its
@@ -162,8 +174,9 @@ one's reply. Requests to different nodes don't wait for each other.
     rare case that the node's clock equals one of those tags, a real login
     is rejected; log in again.
 
-  Avoid logging in again or polling status on a node while it is pushing or
-  a subscribe or unsubscribe to it is in flight.
+  Avoid logging in again on a node while it is pushing or a subscribe or
+  unsubscribe to it is in flight, and avoid polling its status while a
+  subscribe or unsubscribe is in flight.
 
 ## Expiry and renewal
 

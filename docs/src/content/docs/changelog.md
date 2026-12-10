@@ -7,6 +7,21 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **A telemetry push taken as a status reply is no longer reported as
+  `repeaterStatus`.** The companion matches a pending `GET_STATUS` by the
+  node's key prefix only and strips the push tag, so a push that arrived
+  while a status request to the same node was pending came back as a status
+  snapshot decoded from push bytes. The session now recognises the push by
+  its shape (every push starts with the node's voltage on channel 1) and
+  emits it as `telemetryPush` under the node's push tag, or drops it when
+  the tag is no longer routed. The real status reply still arrives under the
+  request's tag and is reported as before.
+  ([#124](https://github.com/andyshinn/meshcore-ts/issues/124))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

@@ -58,6 +58,7 @@ import {
 } from './replyOrder';
 import {
   hasUnresolvedTelemetryReq,
+  routeStatusAsTelemetryPush,
   routeTelemetryPush,
   telemetryLoginImpostor,
   untilTelemetryReqsResolved,
@@ -1334,6 +1335,9 @@ function handleStatusResponse(frame: Buffer, ctx: FeatureContext): void {
     ctx.log.warn(`status response from unknown sender prefix=${parsed.senderPubKeyPrefixHex}`);
     return;
   }
+  // A telemetry push from this node took the pending status request's place
+  // (see routeStatusAsTelemetryPush). The real reply still comes by tag.
+  if (routeStatusAsTelemetryPush(ctx, contact.key, frame.subarray(8))) return;
   ctx.events.emit('repeaterStatus', {
     contactKey: contact.key,
     receivedAt: Date.now(),
