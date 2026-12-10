@@ -12,6 +12,7 @@ import {
   enqueueCliSend,
   enqueueDmSend,
   failOldestDmSend,
+  failStoppedDmRetries,
   MAX_DM_TEXT_BYTES,
   resetDmState,
   sendDmText,
@@ -323,6 +324,146 @@ describe('directMessages: sendDmTextWithRetry pathLearned after a flood', () => 
     expect(await pending).toEqual({ ok: true });
     expect(learned).toEqual([]);
     resetDmState(ctx, 'cleanup');
+  });
+});
+
+/** What the session's stop() does to a DM retry, after its teardown: abort
+ *  the retries' signal, then fail their messages. */
+function stopRetries(ctx: FeatureContext, stop: AbortController): void {
+  stop.abort(new Error('session stopped'));
+  failStoppedDmRetries(ctx);
+}
+
+// #121: the session aborts the retry's signal on stop(). The retry must not
+// wait on a transport write that never settles (an unresponsive BLE write).
+describe('directMessages: sendDmTextWithRetry aborted during a pending write', () => {
+  it('settles on abort while an attempt is still being written, and the write cleans up later', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    let failWrite!: (err: Error) => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((_, reject) => {
+        failWrite = reject;
+      });
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(1);
+
+    stopRetries(ctx, stop);
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    expect(messageStates).toEqual([{ id: 'm1', state: 'failed' }]);
+
+    // The abandoned write fails later and still frees its FIFO slot.
+    failWrite(new Error('write timed out'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctx.rt.dm.dmSendQueue).toHaveLength(0);
+  });
+
+  it('settles on abort while the path reset is being written, and floods nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, writes } = makeCtx();
+      addContact(state, { outPathHex: 'aabb' });
+      ctx.writeAckSink = async (frame: Buffer) => {
+        writes.push(frame);
+        await new Promise<void>(() => {});
+      };
+      const stop = new AbortController();
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+      await vi.advanceTimersByTimeAsync(3 * 30_000);
+      expect(writes.at(-1)?.[0]).toBe(0x0d); // CMD_RESET_PATH, still pending
+
+      stopRetries(ctx, stop);
+      expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+      await vi.advanceTimersByTimeAsync(5 * 30_000);
+      expect(writes.filter((w) => w[0] === 0x02).map((w) => w[2])).toEqual([0, 1, 2]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// The session's stop() runs its teardown (resetDmState) and then aborts the
+// retry's signal, all synchronously; these tests do the same by hand.
+describe('directMessages: sendDmTextWithRetry and a stop racing an ACK', () => {
+  it('an ACK that lands while the write is pending wins over a stop from an ack listener', async () => {
+    const { ctx, state, events, messageStates } = makeCtx();
+    addContact(state);
+    let finishWrite!: () => void;
+    ctx.writeFrame = () =>
+      new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+    const stop = new AbortController();
+    events.on('messageState', (_id, s) => {
+      if (s !== 'ack') return;
+      resetDmState(ctx, 'session stopped');
+      stopRetries(ctx, stop);
+    });
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // The transport hands over the replies before its write promise settles.
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('deadbeef'), ctx);
+
+    expect(await pending).toEqual({ ok: true });
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    finishWrite();
+  });
+
+  it('an ACK for a send reusing the id after a quick restart does not settle the stopped retry', async () => {
+    const { ctx, state, messageStates } = makeCtx();
+    addContact(state);
+    const stop = new AbortController();
+    const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    directMessagesFeature.handle(0x06, sentFrame('deadbeef'), ctx);
+
+    // stop(), start(), and a send under the same id answered at once, all
+    // before the stopped retry's continuation runs.
+    resetDmState(ctx, 'session stopped');
+    stopRetries(ctx, stop);
+    void sendDmText(ctx, `c:${PK}`, 'hi', 'm1');
+    directMessagesFeature.handle(0x06, sentFrame('cafebabe'), ctx);
+    directMessagesFeature.handle(0x82, confirmedFrame('cafebabe'), ctx);
+
+    expect(await pending).toEqual({ ok: false, error: 'session stopped' });
+    // The stopped retry's 'failed' came at the stop, before the new send.
+    expect(messageStates).toEqual([
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'failed' },
+      { id: 'm1', state: 'sent' },
+      { id: 'm1', state: 'ack' },
+    ]);
+    expect(ctx.rt.dm.retryWatchers.size).toBe(0);
+  });
+});
+
+describe('directMessages: sendDmTextWithRetry stopped from its own final failure', () => {
+  it("a stop() from the retry's 'failed' listener does not fail the message again", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, state, events, messageStates } = makeCtx();
+      addContact(state);
+      const stop = new AbortController();
+      events.on('messageState', (_id, s) => {
+        if (s === 'failed') stopRetries(ctx, stop);
+      });
+      const pending = sendDmTextWithRetry(ctx, `c:${PK}`, 'hi', 'm1', { signal: stop.signal });
+      await vi.advanceTimersByTimeAsync(3 * 30_000);
+
+      expect(await pending).toEqual({ ok: false, error: 'all retry attempts failed' });
+      expect(messageStates).toEqual([{ id: 'm1', state: 'failed' }]);
+      resetDmState(ctx, 'cleanup');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
