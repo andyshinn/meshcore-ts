@@ -471,6 +471,19 @@ describe('auto-renew under an app lock (#135)', () => {
     expect(ended).toEqual([expect.objectContaining({ reason: 'expired' })]);
   });
 
+  it('leaves autoRenew: true sending an overdue renewal as before', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 300, autoRenew: true });
+    answer(ctx, grant(300));
+    const sub = await p;
+    // A stalled event loop: the renewal timer runs only once the lease is up.
+    vi.setSystemTime(sub.expiresAt + 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(writes).toHaveLength(2);
+    resetTelemetrySubscriptions(ctx);
+  });
+
   it('survives an acquire rejecting with something unprintable', async () => {
     vi.useFakeTimers();
     const { ctx, ended } = setup();

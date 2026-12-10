@@ -591,13 +591,14 @@ async function renewUnderAppLock(
 }
 
 /** Queue a renewal of `entry`. It is skipped when, by its turn, the entry has
- *  been replaced or ended, an unsubscribe turned auto-renew off, or the
- *  lease has run out (a wait for the app's lock, or behind another request,
- *  outlasted it): the expiry timer, already due, ends it. */
+ *  been replaced or ended, or an unsubscribe turned auto-renew off. Under
+ *  the app's lock it is also skipped once the lease has run out (the wait
+ *  for the lock outlasted it): the expiry timer, already due, ends it. */
 function queueRenewal(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): Promise<void> {
   const { contactKey } = entry.sub;
   return runQueued(ctx, contactKey, undefined, async () => {
-    if (entry.retired || !entry.sub.autoRenew || Date.now() >= entry.sub.expiresAt) return;
+    if (entry.retired || !entry.sub.autoRenew) return;
+    if (entry.acquireRenewal && Date.now() >= entry.sub.expiresAt) return;
     await whileSubscribing(ctx, contactKey, () => renewNow(ctx, entry, replyTimeoutMs));
   });
 }
