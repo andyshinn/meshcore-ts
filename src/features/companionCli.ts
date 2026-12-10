@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { CompanionCliError, ProtocolError } from '../model/errors';
 import { LOCAL_CLI_TIMEOUT_MS } from '../model/timeouts';
 import { CMD, ERR_CODE, RESP } from '../protocol/codes';
-import { foldGpsVars } from './customVars';
+import { foldGpsVars, queueGpsOp } from './customVars';
 import type { FeatureContext } from './feature';
 import { describeErrCode } from './repeaterAdmin';
 
@@ -566,20 +566,37 @@ export async function getGpsStatus(ctx: FeatureContext): Promise<CompanionGpsSta
 
 /** Options for the GPS setters that update GpsConfig. */
 export interface GpsSetOptions {
-  /** Whether the connection the command was sent on is still up, checked
-   *  before GpsConfig is updated. A reply that lands as the link drops still
-   *  resolves the call but leaves session state to the next connection. */
+  /** Whether the connection the call was made on is still up. Checked before
+   *  the command is written (a call queued behind another GPS operation that
+   *  outlived its connection rejects without writing) and before GpsConfig is
+   *  updated (a reply that lands as the link drops still resolves the call
+   *  but leaves session state to the next connection). */
   live?: () => boolean;
+}
+
+/** Run a GPS CLI command in the session's GPS queue (see queueGpsOp), then
+ *  fold `vars` into GpsConfig, emitting `gpsConfig` when it changed. */
+function runGpsSetter(
+  ctx: FeatureContext,
+  command: string,
+  vars: Record<string, string>,
+  opts: GpsSetOptions,
+): Promise<void> {
+  return queueGpsOp(ctx, async () => {
+    if (opts.live && !opts.live()) throw new Error('the connection closed before the command was sent');
+    await runChecked(ctx, command);
+    if (opts.live && !opts.live()) return;
+    foldGpsVars(ctx, vars, true);
+  });
 }
 
 /** `gps on` / `gps off`. On `OK`, updates GpsConfig.enabled and emits
  *  `gpsConfig` when it changed: the CLI toggle and the `gps` custom var are
  *  the same saved pref (fw: CommonGpsPrefs::setGpsEnabled, CompanionNodePrefs
- *  `gps_enabled`). */
-export async function setGpsEnabled(ctx: FeatureContext, on: boolean, opts: GpsSetOptions = {}): Promise<void> {
-  await runChecked(ctx, on ? 'gps on' : 'gps off');
-  if (opts.live && !opts.live()) return;
-  foldGpsVars(ctx, { gps: on ? '1' : '0' }, true);
+ *  `gps_enabled`). Runs after any GPS operation already in flight, so
+ *  GpsConfig follows the order the radio applied them. */
+export function setGpsEnabled(ctx: FeatureContext, on: boolean, opts: GpsSetOptions = {}): Promise<void> {
+  return runGpsSetter(ctx, on ? 'gps on' : 'gps off', { gps: on ? '1' : '0' }, opts);
 }
 
 /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -600,12 +617,14 @@ function checkSeconds(what: string, seconds: number, max: number): void {
  *  (upstream companion-v1.19.0 src/helpers/CommonGpsPrefs.cpp, `gps period`),
  *  so on `OK` GpsConfig.enabled becomes true, with `gpsConfig` emitted when it
  *  changed. The period is a separate pref from `gps_interval`, so
- *  GpsConfig.intervalSec is left alone. */
-export async function setGpsPeriod(ctx: FeatureContext, seconds: number, opts: GpsSetOptions = {}): Promise<void> {
-  checkSeconds('GPS period', seconds, 0xffffffff);
-  await runChecked(ctx, `gps period ${seconds}`);
-  if (opts.live && !opts.live()) return;
-  foldGpsVars(ctx, { gps: '1' }, true);
+ *  GpsConfig.intervalSec is left alone. Queued like {@link setGpsEnabled}. */
+export function setGpsPeriod(ctx: FeatureContext, seconds: number, opts: GpsSetOptions = {}): Promise<void> {
+  try {
+    checkSeconds('GPS period', seconds, 0xffffffff);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  return runGpsSetter(ctx, `gps period ${seconds}`, { gps: '1' }, opts);
 }
 
 /** `gps firstfix`: how long a start waits for its first fix, in seconds;

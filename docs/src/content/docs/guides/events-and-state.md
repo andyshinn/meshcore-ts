@@ -435,6 +435,18 @@ gets an answer. A `deviceCapabilities` event follows every change. The firmware
 detects a GPS module at boot only: one attached after boot reads as `false`
 until the radio reboots.
 
+## GPS operations run one at a time
+
+Every call that writes or reads the GPS settings and updates `GpsConfig` is
+queued per session: `setCompanionGpsEnabled`, `setCompanionGpsPeriod`,
+`setGpsConfig`, `setCustomVar` for `gps` / `gps_interval`,
+`requestCustomVars`, and each `watchRadioSettings` poll. Each one is written
+only after the one before it has been answered and folded into `GpsConfig`,
+so `GpsConfig` follows the order the radio applied them, even when the calls
+overlap. A call still waiting when the link drops resolves `false` (or rejects,
+for the methods that reject) without writing anything. Other custom vars and
+the read-only `gps …` CLI helpers are not queued.
+
 ## Settings changed on the radio itself
 
 The firmware never pushes setting changes: pressing the GPS button on a

@@ -2,6 +2,7 @@ import { DmObservations, MeshObservations } from '../model/meshObservations';
 import { type ChannelsRuntime, createChannelsRuntime } from './channels';
 import { type CompanionCliRuntime, createCompanionCliRuntime } from './companionCli';
 import { type ContactsIterRuntime, createContactsIterRuntime } from './contacts';
+import { createGpsRuntime, type GpsRuntime } from './customVars';
 import { createDeviceAdminRuntime, type DeviceAdminRuntime } from './deviceAdmin';
 import { createDmRuntime, type DmRuntime } from './directMessages';
 import { createDrainRuntime, type DrainRuntime } from './drain';
@@ -39,6 +40,7 @@ export interface SessionRuntime {
   replyOrder: ReplyOrderRuntime;
   telemetrySubs: TelemetrySubsRuntime;
   companionCli: CompanionCliRuntime;
+  gps: GpsRuntime;
 }
 
 /** Build a fresh runtime bundle for one session — every feature's per-session
@@ -60,5 +62,6 @@ export function createSessionRuntime(): SessionRuntime {
     replyOrder: createReplyOrderRuntime(),
     telemetrySubs: createTelemetrySubsRuntime(),
     companionCli: createCompanionCliRuntime(),
+    gps: createGpsRuntime(),
   };
 }

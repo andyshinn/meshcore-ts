@@ -3,6 +3,7 @@ import { AdminSessionStore } from '../../src/features/adminSessions';
 import { createChannelsRuntime } from '../../src/features/channels';
 import { createCompanionCliRuntime } from '../../src/features/companionCli';
 import { createContactsIterRuntime } from '../../src/features/contacts';
+import { createGpsRuntime } from '../../src/features/customVars';
 import { createDeviceAdminRuntime } from '../../src/features/deviceAdmin';
 import { createDmRuntime } from '../../src/features/directMessages';
 import { createDrainRuntime } from '../../src/features/drain';
@@ -85,6 +86,7 @@ export function makeFeatureCtx(opts: { admin?: AdminSessionStore } = {}): Featur
       adminCorr: createAdminCorrRuntime(),
       replyOrder: createReplyOrderRuntime(),
       companionCli: createCompanionCliRuntime(),
+      gps: createGpsRuntime(),
     },
     getTransportState: () => 'connected',
     contactsSync: () => {},

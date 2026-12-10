@@ -45,6 +45,33 @@ export function decodeCustomVars(frame: Buffer): Record<string, string> {
   return out;
 }
 
+/** Per-session GPS write state. */
+export interface GpsRuntime {
+  /** Tail of the session's GPS operations: every command that changes or
+   *  reads the GPS settings and folds the result into GpsConfig (the companion
+   *  CLI's `gps on|off|period`, CMD_SET_CUSTOM_VAR `gps` / `gps_interval`,
+   *  CMD_GET_CUSTOM_VARS). Each one writes, waits for its reply and updates
+   *  GpsConfig before the next one writes, so the mirror is updated in the
+   *  order the radio applied them. */
+  ops: Promise<void>;
+}
+
+export function createGpsRuntime(): GpsRuntime {
+  return { ops: Promise.resolve() };
+}
+
+/** Run `op` once every GPS operation queued before it has settled (resolved
+ *  or rejected). */
+export function queueGpsOp<T>(ctx: FeatureContext, op: () => Promise<T>): Promise<T> {
+  const rt = ctx.rt.gps;
+  const run = rt.ops.then(op);
+  rt.ops = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
 /** Decode RESP_CUSTOM_VARS, emit `customVars` (always — `{}` is the answer
  *  from a radio with no settings, distinct from no answer at all), set the
  *  `gps` capability (emitting `deviceCapabilities` when it changes), then fold

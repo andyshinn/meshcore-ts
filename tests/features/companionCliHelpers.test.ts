@@ -313,10 +313,31 @@ describe('companionCli: gps', () => {
     const { ctx, state, events } = cliCtx({ 'gps on': 'OK', 'gps period 600': 'OK' });
     const emitted: unknown[] = [];
     events.on('gpsConfig', (cfg) => emitted.push(cfg));
-    await cli.setGpsEnabled(ctx, true, { live: () => false });
-    await cli.setGpsPeriod(ctx, 600, { live: () => false });
+    // Up when the call writes, gone by the time the reply is folded.
+    const dropsAfterWrite = () => {
+      let checks = 0;
+      return () => ++checks === 1;
+    };
+    await cli.setGpsEnabled(ctx, true, { live: dropsAfterWrite() });
+    await cli.setGpsPeriod(ctx, 600, { live: dropsAfterWrite() });
     expect(state.getGpsConfig()).toEqual({ enabled: false, intervalSec: 300 });
     expect(emitted).toEqual([]);
+  });
+
+  it('a call whose connection is gone before it writes rejects without sending', async () => {
+    const { ctx, state, commands } = cliCtx({ 'gps on': 'OK' });
+    await expect(cli.setGpsEnabled(ctx, true, { live: () => false })).rejects.toThrow(
+      'the connection closed before the command was sent',
+    );
+    expect(commands).toEqual([]);
+    expect(state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it('GPS setters run one at a time, folding in order', async () => {
+    const { ctx, state, commands } = cliCtx({ 'gps on': 'OK', 'gps off': 'OK', 'gps period 60': 'OK' });
+    await Promise.all([cli.setGpsEnabled(ctx, true), cli.setGpsEnabled(ctx, false), cli.setGpsPeriod(ctx, 60)]);
+    expect(commands).toEqual(['gps on', 'gps off', 'gps period 60']);
+    expect(state.getGpsConfig().enabled).toBe(true);
   });
 
   it('a refused gps on / period leaves the GpsConfig mirror alone', async () => {
