@@ -294,8 +294,22 @@ describe('companionCli: CompanionCliError', () => {
     expect(err).toBeInstanceOf(Errors.CompanionCliError);
     expect(err).toMatchObject({ command: 'get buzzer', reply: 'Unknown command', unknownCommand: true });
     const bad = await cli.getBuzzer(cliCtx({ 'get buzzer': '> maybe' }).ctx).catch((e: unknown) => e);
-    expect(bad).toMatchObject({ reply: '> maybe', unknownCommand: false });
+    expect(bad).toMatchObject({ reply: '> maybe', unknownCommand: false, unsupported: false });
     expect((bad as Error).message).toMatch(/unexpected reply/);
+  });
+
+  it('flags "Error: unsupported" (board without the hardware)', async () => {
+    const { ctx } = cliCtx({ 'get adc.multiplier': 'Error: unsupported', 'set adc.multiplier 2': 'Error: unsupported' });
+    await expect(cli.getAdcMultiplier(ctx)).rejects.toMatchObject({
+      command: 'get adc.multiplier',
+      unsupported: true,
+      unknownCommand: false,
+    });
+    await expect(cli.setAdcMultiplier(ctx, 2)).rejects.toMatchObject({ command: 'set adc.multiplier 2', unsupported: true });
+    const other = await cli
+      .setAdcMultiplier(cliCtx({ 'set adc.multiplier 2': 'Error, must be from 0 to 10' }).ctx, 2)
+      .catch((e: unknown) => e);
+    expect(other).toMatchObject({ unsupported: false, unknownCommand: false });
   });
 
   it('exports the BLE name limit and the session helpers', () => {

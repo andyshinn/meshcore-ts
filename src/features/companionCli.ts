@@ -319,7 +319,8 @@ export async function runCli(ctx: FeatureContext, command: string, opts: LocalCl
 // (PIN_BUZZER boards only) and the `gps …` family. An error reply ("Error, …",
 // "Error: …", "Unknown command") or one a helper can't parse rejects
 // CompanionCliError; on 1.18 the 1.19-only keys answer "Unknown command"
-// (`unknownCommand: true`).
+// (`unknownCommand: true`), and a 1.19 board without an adjustable ADC answers
+// adc.multiplier with "Error: unsupported" (`unsupported: true`).
 
 /** Longest ble.name the firmware keeps (`char ble_name[32]`, NUL included;
  *  src/helpers/CompanionNodePrefs.h:34). */
@@ -486,12 +487,15 @@ export async function setBleName(ctx: FeatureContext, name: string | null): Prom
 // ---- adc.multiplier ----
 
 /** `get adc.multiplier`: the battery ADC multiplier in use. A board without
- *  an adjustable ADC answers "Error: unsupported" (CompanionCliError). */
+ *  an adjustable ADC answers "Error: unsupported" (CompanionCliError with
+ *  `unsupported: true`). */
 export async function getAdcMultiplier(ctx: FeatureContext): Promise<number> {
   return getNumber(ctx, 'get adc.multiplier');
 }
 
-/** `set adc.multiplier <value>`, 0..10; 0 returns to the board default. */
+/** `set adc.multiplier <value>`, 0..10; 0 returns to the board default. A
+ *  board without an adjustable ADC answers "Error: unsupported"
+ *  (CompanionCliError with `unsupported: true`). */
 export async function setAdcMultiplier(ctx: FeatureContext, value: number): Promise<void> {
   if (!Number.isFinite(value) || value < 0 || value > 10) {
     throw new RangeError(`ADC multiplier ${value} is out of range, must be from 0 to 10`);

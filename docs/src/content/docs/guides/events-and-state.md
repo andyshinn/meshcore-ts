@@ -279,7 +279,11 @@ reply, and reject `Errors.CompanionCliError` when the radio answers with an
 error (`Error, …`, `Error: …`, `Unknown command`) or a reply they can't
 parse. The error carries `command`, the firmware's `reply`, and
 `unknownCommand: true` when the firmware or board doesn't have the key: the
-1.19 keys on a 1.18 radio, or `buzzer` on a board without one.
+1.19 keys on a 1.18 radio, or `buzzer` on a board without one. `unsupported:
+true` means the firmware has the key but the board lacks the hardware behind
+it (`Error: unsupported`): `adc.multiplier` on a board without an adjustable
+ADC. A build without GPS answers the GPS helpers with `Error, gps provider
+not found` instead, which sets neither flag.
 
 ```ts
 import { Errors } from '@andyshinn/meshcore-ts';
@@ -291,13 +295,21 @@ try {
     // firmware older than 1.19
   }
 }
+
+try {
+  await session.getCompanionAdcMultiplier();
+} catch (err) {
+  if (err instanceof Errors.CompanionCliError && err.unsupported) {
+    // this board has no adjustable battery ADC
+  }
+}
 ```
 
 | Method | Command | Notes |
 | --- | --- | --- |
 | `getCompanionTzOffset()` / `setCompanionTzOffset(hours)` | `get/set tz.offset` | -12 to +14. Fractions need 1.19; see below. |
 | `getCompanionBleName()` / `setCompanionBleName(name \| null)` | `get/set ble.name` | 1.19+. At most 31 UTF-8 bytes (`Features.MAX_COMPANION_BLE_NAME_BYTES`), none of `[ ] \ : , ? *`, no control characters. `null` or `''` resets to `MeshCore-<node name>`. Applies after a reboot. Resolves the configured name; an RP2040 board advertises at most 29 bytes of it in its scan response, so don't rediscover a 30- or 31-byte name there by exact match. |
-| `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. `Error: unsupported` on a board without an adjustable ADC. |
+| `getCompanionAdcMultiplier()` / `setCompanionAdcMultiplier(v)` | `get/set adc.multiplier` | 1.19+. 0 to 10; 0 = board default. A board without an adjustable ADC answers `Error: unsupported` (`unsupported: true`). |
 | `getCompanionBuzzer()` / `setCompanionBuzzer(on)` | `get/set buzzer` | 1.19+, boards with a buzzer only. |
 | `getCompanionGpsStatus()` | `gps` | `{ enabled, activity?, satellites?, lastFixAgeSec?, periodSec }` |
 | `setCompanionGpsEnabled(on)` | `gps on` / `gps off` | |

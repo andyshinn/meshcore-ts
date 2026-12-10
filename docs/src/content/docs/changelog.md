@@ -7,6 +7,17 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **`Errors.CompanionCliError` flags `unsupported`.** It is true when the
+  firmware knows the key but the board lacks the hardware behind it and
+  answers `Error: unsupported`: `getCompanionAdcMultiplier` /
+  `setCompanionAdcMultiplier` on a board without an adjustable ADC. Before,
+  only the reply text told this apart from a refused value. See
+  [Typed CLI helpers](../guides/events-and-state/#typed-cli-helpers).
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
