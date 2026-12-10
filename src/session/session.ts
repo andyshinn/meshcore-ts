@@ -1932,7 +1932,9 @@ export class MeshCoreSession {
     this.events.emit('radioSettings', state.getRadioSettings());
   }
 
-  /** Look up a single contact on the radio by public key, or null if absent. */
+  /** Look up a single contact on the radio by public key, or null if absent.
+   *  Never sent alongside a contacts walk: a lookup made while one runs (or is
+   *  queued) is written once it ends, and its 5 s timeout starts then. */
   async getContactByKey(destPublicKeyHex: string): Promise<ContactRecord | null> {
     return getContactByKey(this.ctx, destPublicKeyHex);
   }
@@ -1979,7 +1981,8 @@ export class MeshCoreSession {
 
   /** Actively re-enumerate the radio's contact store (GET_CONTACTS) and resolve
    *  the fresh list once that walk ends. A walk already in flight (a background
-   *  re-sync) is waited out first, then a fresh one runs. Intended for use while
+   *  re-sync) is waited out first, then a fresh one runs, as is any
+   *  getContactByKey lookup still waiting for its answer. Intended for use while
    *  connected; on a dead link it resolves only after the watchdog/request timeout. */
   async getContacts(): Promise<Contact[]> {
     return this.withSyncLock(async () => {

@@ -7,6 +7,35 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **`getContactByKey` lookups and contact walks no longer overlap.** A
+  `RESP_CONTACT` names its key but not its request, so while a
+  `GET_CONTACTS` walk streamed, a record could be a walk row or a lookup's
+  answer. When a timed-out lookup's late answer arrived mid-walk, the session
+  took it for a walk row and kept the lookup's tombstone, which then dropped
+  the next command's `NOT_FOUND`: that command (e.g. `removeContactFromRadio`)
+  timed out instead of getting its error. Now a lookup requested while a walk
+  is running or queued is written once the walk is over, and its 5 s timeout
+  starts then; a walk waits while a lookup is in flight or its tombstone is
+  queued (up to 5 s more). Lookups held behind a walk go before the next
+  walk, and lookups requested while a walk waits go after it, so neither
+  starves. A held lookup resolves `null` without being sent if the link drops
+  or `stop()` is called. A walk the session gave up on (no frames for 10 s)
+  can still leave the radio's iteration open; a late lookup answer that
+  arrives then still keeps the tombstone, as before.
+  ([#116](https://github.com/andyshinn/meshcore-ts/issues/116))
+
+### For consumers
+
+- **`getContactByKey` can wait for a contact walk before it is sent.** A
+  lookup made during `getContacts()`, the handshake's sync or a background
+  re-sync now resolves after that walk ends, so allow for the walk's length
+  on top of the 5 s lookup timeout. A `getContacts()` made while a lookup is
+  outstanding waits for it, up to 10 s when its answer is late or lost.
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

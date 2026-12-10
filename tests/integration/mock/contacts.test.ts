@@ -415,6 +415,59 @@ describe('getContactByKey', () => {
   });
 });
 
+// A RESP_CONTACT names its key but not its request, so a lookup and a
+// GET_CONTACTS walk never run at the same time (#116). The mock writes a walk's
+// frames all at once (firmware streams them from its main loop), so it can't put
+// a lookup's answer in the middle of a walk; these check the ordering instead.
+describe('getContactByKey and contact list walks', () => {
+  test('a lookup made while a walk is in flight is written once the walk is over', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+
+    transport.faults.replyTo('GET_CONTACTS', { delay: 2_000 }); // keep the walk in flight
+    const walk = session.getContacts();
+    await settle(100);
+    const lookup = session.getContactByKey(toHex(alice.publicKey));
+    await settle(1_000);
+    expect(radio).not.toHaveReceivedCommand('GET_CONTACT_BY_KEY');
+
+    await settle(1_000); // the walk's frames arrive
+    expect((await walk).map((c) => c.name)).toEqual(['Alice']);
+    await settle(100);
+    await expect(lookup).resolves.toMatchObject({ name: 'Alice' });
+    expect(radio).toHaveReceivedCommand('GET_CONTACT_BY_KEY', { publicKey: alice.publicKey });
+  });
+
+  test("a walk waits for a timed-out lookup's late answer, and no tombstone outlives it", async ({
+    world,
+    radio,
+    transport,
+  }) => {
+    const alice = world.companion({ name: 'Alice' });
+    const ghost = world.companion({ name: 'Ghost' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+
+    transport.faults.replyTo('GET_CONTACT_BY_KEY', { delay: 7_000 }); // past the 5 s timeout
+    const lookup = session.getContactByKey(toHex(alice.publicKey));
+    await settle(5_000);
+    await expect(lookup).resolves.toBeNull();
+
+    const mark = radio.frameLog.lastSeq;
+    const walk = session.getContacts();
+    await settle(1_000);
+    expect(radio.frames.filter((f) => f.seq > mark && f.type === 'GET_CONTACTS')).toEqual([]);
+    // The late RESP_CONTACT clears the tombstone, and the walk goes.
+    await settle(1_500);
+    expect(radio).toHaveReceivedCommand('GET_CONTACTS');
+    expect((await walk).map((c) => c.name)).toEqual(['Alice']);
+
+    // A later command gets its own NOT_FOUND rather than timing out.
+    await expect(session.removeContactFromRadio(toHex(ghost.publicKey))).resolves.toBeUndefined();
+  });
+});
+
 describe('find* lookups', () => {
   test.override({
     mockRadioOptions: {
