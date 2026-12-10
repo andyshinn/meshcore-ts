@@ -61,9 +61,11 @@ export interface AutoRenewOptions {
    *  already queued, still holding the lock.
    *
    *  `signal` aborts when the renewal is no longer wanted: the subscription
-   *  ended (expired, replaced, unsubscribed, disconnected). Stop waiting
-   *  then if the lock allows it; if the promise resolves anyway, the
-   *  session calls the release function at once and sends nothing. A
+   *  ended (expired, replaced, unsubscribed, disconnected), in a microtask
+   *  just after. Stop waiting then if the lock allows it; if the promise
+   *  resolves anyway, the session calls the release function at once and
+   *  sends nothing. Likewise when the lock comes only after the lease has
+   *  run out: the subscription then expires. A
    *  rejection (or a value that isn't a function) counts as a failed
    *  renewal: it is retried in 30 s while time remains, and an `'expired'`
    *  end then carries its message as `error`.
@@ -561,20 +563,24 @@ async function renewUnderAppLock(
   try {
     release = await acquire.call(entry.autoRenewThis, { contactKey, signal: controller.signal });
   } catch (err) {
+    const wanted = entry.renewAcquire === controller && !controller.signal.aborted && !entry.retired;
     if (entry.renewAcquire === controller) entry.renewAcquire = null;
-    if (!controller.signal.aborted && !entry.retired) renewalFailed(ctx, entry, err, replyTimeoutMs);
+    if (wanted) renewalFailed(ctx, entry, err, replyTimeoutMs);
     return;
   }
+  // Whether the renewal is still wanted. stopRenewal clears renewAcquire
+  // before its abort lands, so that is the first sign.
+  const wanted = entry.renewAcquire === controller && !controller.signal.aborted && !entry.retired;
   if (entry.renewAcquire === controller) entry.renewAcquire = null;
   if (typeof release !== 'function') {
-    if (!controller.signal.aborted && !entry.retired) {
+    if (wanted) {
       const err = new TypeError(`autoRenew.acquire must resolve a release function, got ${typeof release}`);
       renewalFailed(ctx, entry, err, replyTimeoutMs);
     }
     return;
   }
   try {
-    if (!controller.signal.aborted) await queueRenewal(ctx, entry, replyTimeoutMs);
+    if (wanted) await queueRenewal(ctx, entry, replyTimeoutMs);
   } finally {
     try {
       release();
@@ -585,17 +591,24 @@ async function renewUnderAppLock(
 }
 
 /** Queue a renewal of `entry`. It is skipped when, by its turn, the entry has
- *  been replaced or ended, or an unsubscribe turned auto-renew off. */
+ *  been replaced or ended, an unsubscribe turned auto-renew off, or the
+ *  lease has run out (a wait for the app's lock, or behind another request,
+ *  outlasted it): the expiry timer, already due, ends it. */
 function queueRenewal(ctx: FeatureContext, entry: SubscriptionEntry, replyTimeoutMs?: number): Promise<void> {
   const { contactKey } = entry.sub;
   return runQueued(ctx, contactKey, undefined, async () => {
-    if (entry.retired || !entry.sub.autoRenew) return;
+    if (entry.retired || !entry.sub.autoRenew || Date.now() >= entry.sub.expiresAt) return;
     await whileSubscribing(ctx, contactKey, () => renewNow(ctx, entry, replyTimeoutMs));
   });
 }
 
+/** A message for `err`, whatever an app's lock rejected with. */
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  try {
+    return err instanceof Error ? String(err.message) : String(err);
+  } catch {
+    return 'renewal failed (unprintable error)';
+  }
 }
 
 /** Record a failed renewal attempt and retry while time remains. */

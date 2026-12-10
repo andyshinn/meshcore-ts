@@ -384,9 +384,9 @@ describe('auto-renew under an app lock (#135)', () => {
     // The app unsubscribes while holding its lock: no deadlock, and the
     // renewal waiting for that lock is called off.
     const u = unsubscribeTelemetry(ctx, KEY);
-    expect(lock.calls[0].signal.aborted).toBe(true);
     answer(ctx, Buffer.alloc(10));
     await u;
+    expect(lock.calls[0].signal.aborted).toBe(true);
     appRelease();
     await vi.advanceTimersByTimeAsync(0);
     expect(lock.held).toBe(false);
@@ -424,7 +424,64 @@ describe('auto-renew under an app lock (#135)', () => {
     await lock.take();
     await vi.advanceTimersByTimeAsync(240_000);
     resetTelemetrySubscriptions(ctx);
+    await vi.advanceTimersByTimeAsync(0);
     expect(lock.calls[0].signal.aborted).toBe(true);
+  });
+
+  it('runs abort listeners after the session commits, so one that disconnects leaves nothing live', async () => {
+    vi.useFakeTimers();
+    const { ctx, ended } = setup();
+    const lock = appLock();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 300, autoRenew: lock });
+    answer(ctx, grant(300));
+    await p;
+    await lock.take();
+    await vi.advanceTimersByTimeAsync(240_000);
+    // The app tears the connection down from its abort listener.
+    lock.calls[0].signal.addEventListener('abort', () => resetTelemetrySubscriptions(ctx));
+    const again = subscribeTelemetry(ctx, KEY, { minDeltas: volts(0.5), timeoutSecs: 300 });
+    answer(ctx, grant(300));
+    const sub = await again;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toEqual([{ contactKey: KEY, pushTagHex: sub.pushTagHex, reason: 'disconnected' }]);
+    expect(listTelemetrySubscriptions(ctx)).toEqual([]);
+    expect(ctx.rt.telemetrySubs.contactByTag.size).toBe(0);
+  });
+
+  it('sends nothing when the lock comes after the lease ran out, even before the expiry timer', async () => {
+    vi.useFakeTimers();
+    const { ctx, writes, ended } = setup();
+    const lock = appLock();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 300, autoRenew: lock });
+    answer(ctx, grant(300));
+    const sub = await p;
+    const appRelease = await lock.take();
+    await vi.advanceTimersByTimeAsync(240_000);
+    // The clock passes expiresAt with the expiry timer not yet run (a busy
+    // event loop), and the app hands its lock over first.
+    vi.setSystemTime(sub.expiresAt + 1);
+    appRelease();
+    await vi.advanceTimersByTimeAsync(0); // the expiry timer is not due yet on the fake clock
+    expect(ended).toEqual([]);
+    expect(writes).toHaveLength(1);
+    expect(lock.held).toBe(false);
+    // The fake expiry timer runs on its own clock, 60 s on.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(writes).toHaveLength(1);
+    expect(ended).toEqual([expect.objectContaining({ reason: 'expired' })]);
+  });
+
+  it('survives an acquire rejecting with something unprintable', async () => {
+    vi.useFakeTimers();
+    const { ctx, ended } = setup();
+    const acquire = vi.fn(() => Promise.reject(Object.create(null)));
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 300, autoRenew: { acquire } });
+    answer(ctx, grant(300));
+    await p;
+    await vi.advanceTimersByTimeAsync(240_000 + TELEMETRY_RENEW_RETRY_MS);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ended).toEqual([expect.objectContaining({ reason: 'expired', error: expect.stringMatching(/unprintable/) })]);
   });
 
   it('calls acquire with the autoRenew object as this, read once', async () => {

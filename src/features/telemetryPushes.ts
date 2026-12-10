@@ -330,13 +330,20 @@ export function clearEntryTimers(entry: SubscriptionEntry): void {
   stopRenewal(entry);
 }
 
-/** Cancel a pending renewal: its timer, and any wait on the app's lock. */
+/** Cancel a pending renewal: its timer, and any wait on the app's lock.
+ *  The wait's signal aborts in a microtask, not here: the app's abort
+ *  listeners must not run in the middle of the session's bookkeeping (one
+ *  that calls `stop()` would otherwise tear the connection down under a
+ *  subscribe about to commit). The renewal is already called off either
+ *  way: it rechecks the entry before it sends. */
 export function stopRenewal(entry: SubscriptionEntry): void {
   if (entry.renewTimer) clearTimeout(entry.renewTimer);
   entry.renewTimer = null;
   const pending = entry.renewAcquire;
   entry.renewAcquire = null;
-  pending?.abort(new Error(`telemetry subscription renewal for ${entry.sub.contactKey} cancelled`));
+  if (!pending) return;
+  const reason = new Error(`telemetry subscription renewal for ${entry.sub.contactKey} cancelled`);
+  queueMicrotask(() => pending.abort(reason));
 }
 
 /** Stop tracking `contactKey`'s subscription (if `entry` is still the current
