@@ -66,7 +66,7 @@ import { resetTelemetrySubscriptions } from '../features/telemetryPushes';
 import * as telemetrySubscriptions from '../features/telemetrySubscriptions';
 import { getDeviceTime, setDeviceTime, syncDeviceTime, syncDeviceTimeIfBehind } from '../features/time';
 import { getTuningParams, setTuningParams, type TuningParams } from '../features/tuning';
-import { contactKindToAdvType, flagsWithTelemetryPerms } from '../model/contacts';
+import { contactKindToAdvType, flagsWithRemoteCli, flagsWithTelemetryPerms } from '../model/contacts';
 import type { ContactRecord } from '../model/contactTypes';
 import {
   ContactTableFullError,
@@ -1852,33 +1852,73 @@ export class MeshCoreSession {
    *  in the discovered pool. On success, emits `contactUpserted` + `contacts`
    *  (on-radio contacts) and `discovered`. */
   async setContactTelemetryPerms(contactKey: string, perms: TelemetryPerms): Promise<boolean> {
+    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
+    return this.writeContactFlags(
+      'setContactTelemetryPerms',
+      contactKey,
+      (flags) => flagsWithTelemetryPerms(flags, next),
+      (contact) => ({ ...contact, telemetryPerms: next }),
+    );
+  }
+
+  /** Grant or revoke a contact's permission to run this radio's CLI over the
+   *  air (contact flags bit 4, companion firmware 1.18+). With it set, the radio
+   *  runs a CLI command from that contact itself and replies with the output;
+   *  without it the command reaches the app as a message instead. This hands the
+   *  contact admin control of the radio, so grant it deliberately.
+   *  `contactKey` is `c:<publicKeyHex>` or the bare key.
+   *
+   *  Writes and resolves like {@link setContactTelemetryPerms}: the other flag
+   *  bits (favourite, telemetry permissions) are kept; an on-radio contact is
+   *  rewritten with CMD_ADD_UPDATE_CONTACT and resolves true on RESP_OK, false
+   *  on RESP_ERR / timeout / no radio; a discovered-only contact updates locally
+   *  and the bit goes to the radio when it is added. Throws UnknownContactError
+   *  for a key not in the discovered pool. */
+  async setContactRemoteCli(contactKey: string, allowed: boolean): Promise<boolean> {
+    return this.writeContactFlags(
+      'setContactRemoteCli',
+      contactKey,
+      (flags) => flagsWithRemoteCli(flags, allowed),
+      (contact) => ({ ...contact, remoteCliAllowed: allowed }),
+    );
+  }
+
+  /** Shared body of the contact-flag setters: rewrite the flags byte with
+   *  `patchFlags` (on the radio for an on-radio contact, locally otherwise),
+   *  then mirror it into the discovered row and, via `patchContact`, the
+   *  contact list. */
+  private async writeContactFlags(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
     const publicKeyHex = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
       throw new UnknownContactError(publicKeyHex);
     }
-    const next: TelemetryPerms = { base: perms.base, loc: perms.loc, env: perms.env };
-    const flags = flagsWithTelemetryPerms(row.flags, next);
+    const flags = patchFlags(row.flags);
     if (row.on_radio !== 0) {
       if (!this.isCommandable()) return false;
       let ack: AckResult;
       try {
         ack = await this.writeContactRecord(row, { flags });
       } catch (err) {
-        this.log.warn(`setContactTelemetryPerms write failed: ${(err as Error).message}`);
+        this.log.warn(`${op} write failed: ${(err as Error).message}`);
         return false;
       }
       if (!ack.ok) {
         this.log.warn(
-          `setContactTelemetryPerms not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
+          `${op} not confirmed for ${publicKeyHex.slice(0, 12)}: ${repeaterAdmin.describeErrCode(ack.errorCode)}`,
         );
         return false;
       }
     }
     this.state.discovered.setFlags(publicKeyHex, flags);
     const existing = this.state.getContact(`c:${publicKeyHex}`);
-    if (existing) upsertContact(this.ctx, { ...existing, telemetryPerms: next });
+    if (existing) upsertContact(this.ctx, patchContact(existing));
     emitDiscovered(this.ctx);
     return true;
   }

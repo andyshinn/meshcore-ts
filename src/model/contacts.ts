@@ -27,6 +27,9 @@ export interface DiscoveredContact {
   favourite: boolean;
   /** Telemetry this contact may read from us (contact flags bits 1-3). */
   telemetryPerms: TelemetryPerms;
+  /** Whether this contact may run this radio's CLI over the air (contact flags
+   *  bit 4). */
+  remoteCliAllowed: boolean;
 }
 
 /** Contact flags bit 0: favourite (protected from overwrite-oldest). */
@@ -35,6 +38,8 @@ const CONTACT_FLAG_TELEM_BASE = 0x02;
 const CONTACT_FLAG_TELEM_LOC = 0x04;
 const CONTACT_FLAG_TELEM_ENV = 0x08;
 const CONTACT_FLAG_TELEM_MASK = CONTACT_FLAG_TELEM_BASE | CONTACT_FLAG_TELEM_LOC | CONTACT_FLAG_TELEM_ENV;
+/** Contact flags bit 4: remote CLI allowed (firmware 1.18+). */
+export const CONTACT_FLAG_REMOTE_CLI = 0x10;
 
 /** Read the telemetry permissions out of a firmware contact flags byte. The
  *  firmware reads them as `flags >> 1` against TELEM_PERM_BASE/LOCATION/
@@ -55,6 +60,20 @@ export function flagsWithTelemetryPerms(flags: number, perms: TelemetryPerms): n
     (perms.loc ? CONTACT_FLAG_TELEM_LOC : 0) |
     (perms.env ? CONTACT_FLAG_TELEM_ENV : 0);
   return ((flags & ~CONTACT_FLAG_TELEM_MASK) | bits) & 0xff;
+}
+
+/** Whether a firmware contact flags byte grants the contact remote CLI access
+ *  (bit 4, `ContactInfo::isRemoteCLIAllowed`). Companion firmware 1.18+ runs a
+ *  CLI command from such a contact on this radio and sends the reply back; from
+ *  any other contact the command is passed to the app as a message. */
+export function remoteCliAllowedFromFlags(flags: number): boolean {
+  return (flags & CONTACT_FLAG_REMOTE_CLI) !== 0;
+}
+
+/** Set or clear the remote CLI bit in a contact flags byte, keeping every other
+ *  bit (favourite, telemetry permissions, any the firmware adds later). */
+export function flagsWithRemoteCli(flags: number, allowed: boolean): number {
+  return (allowed ? flags | CONTACT_FLAG_REMOTE_CLI : flags & ~CONTACT_FLAG_REMOTE_CLI) & 0xff;
 }
 
 /** Hops away, derived from a contact's stored out_path_len. This is the packed

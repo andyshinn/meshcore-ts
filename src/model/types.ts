@@ -83,6 +83,12 @@ export interface Contact {
    *  Firmware contact flags bits 1-3. Present on every contact the radio
    *  reported; undefined on placeholders synthesized from a message prefix. */
   telemetryPerms?: TelemetryPerms;
+  /** Whether this contact may run this radio's CLI over the air (firmware
+   *  contact flags bit 4, companion firmware 1.18+). The radio runs a CLI
+   *  command from such a contact and replies to it; from any other contact the
+   *  command reaches the app as a message. Present on every contact the radio
+   *  reported; undefined on placeholders synthesized from a message prefix. */
+  remoteCliAllowed?: boolean;
   /** Hex-encoded out-path bytes (no separators) mirroring the firmware's
    *  advert.out_path. Empty / undefined means "flood" (no source-route). The
    *  byte length must be a multiple of `outPathHashSize`. */

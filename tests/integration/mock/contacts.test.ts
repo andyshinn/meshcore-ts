@@ -1,10 +1,10 @@
-import { ERR_CODE, toHex } from '@andyshinn/meshcore-mock-radio';
+import { ERR_CODE, TXT_TYPE, toHex } from '@andyshinn/meshcore-mock-radio';
 import { describe, expect } from 'vitest';
 import { Errors } from '../../../src/index.js';
 import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 
 // Contact management against the radio's contact table: add, remove,
-// favourite, telemetry permissions, out-path, the local-only lookups, and the
+// favourite, telemetry and remote CLI permissions, out-path, the local-only lookups, and the
 // discovered pool that holds every node the session has heard of.
 //
 // Firmware: CMD_ADD_UPDATE_CONTACT / CMD_REMOVE_CONTACT / CMD_RESET_PATH /
@@ -266,6 +266,94 @@ describe('setContactTelemetryPerms', () => {
     await expect(
       session.setContactTelemetryPerms(keyOf(ghost), { base: true, loc: false, env: false }),
     ).rejects.toBeInstanceOf(Errors.UnknownContactError);
+  });
+});
+
+describe('setContactRemoteCli', () => {
+  test('writes bit 4, keeping the favourite and telemetry bits', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session, events } = await connect({ radio, transport });
+    await session.setContactFavourite(toHex(alice.publicKey), true);
+    await session.setContactTelemetryPerms(keyOf(alice), { base: true, loc: false, env: true });
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+    events.clear();
+
+    await expect(session.setContactRemoteCli(keyOf(alice), true)).resolves.toBe(true);
+
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0b1_1011);
+    expect(session.state.getContact(keyOf(alice))).toMatchObject({
+      favourite: true,
+      telemetryPerms: { base: true, loc: false, env: true },
+      remoteCliAllowed: true,
+    });
+    expect(events.of('contactUpserted').at(-1)?.[0].remoteCliAllowed).toBe(true);
+    expect(session.state.listDiscovered()).toEqual([expect.objectContaining({ remoteCliAllowed: true })]);
+
+    // Revoking clears only bit 4; a bare public key works too.
+    await expect(session.setContactRemoteCli(toHex(alice.publicKey), false)).resolves.toBe(true);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0b1011);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+  });
+
+  test('the radio runs a remote CLI command only from a permitted contact', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    world.link(radio, alice, { snr: 8, rssi: -80 });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    radio.frameLog.mark('connected');
+
+    // Not permitted: the radio hands the command to the app and does not reply.
+    alice.dm(radio, 'get name', { txtType: TXT_TYPE.CLI_COMMAND });
+    await settle(3_000);
+    expect(radio).toHavePushed('MSG_WAITING', undefined, { since: 'mark' });
+    expect(alice.messages).toEqual([]);
+
+    await session.setContactRemoteCli(keyOf(alice), true);
+    alice.dm(radio, 'get name', { txtType: TXT_TYPE.CLI_COMMAND });
+    await advanceUntil(() => alice.messages.length > 0, { what: 'the CLI reply' });
+    expect(alice.messages).toEqual([
+      expect.objectContaining({ txtType: TXT_TYPE.CLI_DATA, text: expect.stringContaining(radio.state.prefs.nodeName) }),
+    ]);
+  });
+
+  test('a radio refusal resolves false and leaves state alone', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session, logs } = await connect({ radio, transport });
+    refuseContactWrites(radio, ERR_CODE.TABLE_FULL);
+
+    await expect(session.setContactRemoteCli(keyOf(alice), true)).resolves.toBe(false);
+    expect(session.state.getContact(keyOf(alice))?.remoteCliAllowed).toBe(false);
+    expect(radio.state.findContact(alice.publicKey)?.flags).toBe(0);
+    expect(logs).toContainEqual({ level: 'warn', message: expect.stringMatching(/setContactRemoteCli not confirmed/) });
+  });
+
+  test('an unknown key throws UnknownContactError', async ({ world, radio, transport }) => {
+    const ghost = world.companion({ name: 'Ghost' });
+    const { session } = await connect({ radio, transport });
+    await expect(session.setContactRemoteCli(keyOf(ghost), true)).rejects.toBeInstanceOf(Errors.UnknownContactError);
+  });
+});
+
+describe('remote CLI permission on a discovered-only node', () => {
+  test.override({ mockRadioOptions: { radio: { prefs: { manualAddContacts: 1, autoaddConfig: 0 } } } });
+
+  test('a discovered-only node gets the bit when it is added to the radio', async ({ world, radio, transport }) => {
+    const carol = world.companion({ name: 'Carol' });
+    const { session } = await connect({ radio, transport });
+    radio.hears(carol);
+    await settle(3_000);
+    radio.frameLog.mark('Carol discovered');
+
+    await expect(session.setContactRemoteCli(keyOf(carol), true)).resolves.toBe(true);
+    expect(radio).not.toHaveReceivedCommand('ADD_UPDATE_CONTACT', undefined, { since: 'mark' });
+    expect(session.state.listDiscovered()).toEqual([
+      expect.objectContaining({ key: keyOf(carol), onRadio: false, remoteCliAllowed: true }),
+    ]);
+
+    await session.addContactToRadio(toHex(carol.publicKey));
+    expect(radio.state.findContact(carol.publicKey)?.flags).toBe(0x10);
   });
 });
 

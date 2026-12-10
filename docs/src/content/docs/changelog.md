@@ -7,6 +7,19 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Added
+
+- **Remote CLI permission per contact.** Companion firmware 1.18 added contact
+  flag bit 4 (`0x10`): a contact holding it can run this radio's CLI over the
+  air. `Contact.remoteCliAllowed` and `DiscoveredContact.remoteCliAllowed`
+  decode it, and `session.setContactRemoteCli(contactKey, allowed)` grants or
+  revokes it, keeping the favourite and telemetry bits. It writes and resolves
+  like `setContactTelemetryPerms`. Helpers: `Models.remoteCliAllowedFromFlags`,
+  `Models.flagsWithRemoteCli`, `Models.CONTACT_FLAG_REMOTE_CLI`.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
