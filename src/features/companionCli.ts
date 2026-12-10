@@ -564,12 +564,21 @@ export async function getGpsStatus(ctx: FeatureContext): Promise<CompanionGpsSta
   return status;
 }
 
+/** Options for the GPS setters that update GpsConfig. */
+export interface GpsSetOptions {
+  /** Whether the connection the command was sent on is still up, checked
+   *  before GpsConfig is updated. A reply that lands as the link drops still
+   *  resolves the call but leaves session state to the next connection. */
+  live?: () => boolean;
+}
+
 /** `gps on` / `gps off`. On `OK`, updates GpsConfig.enabled and emits
  *  `gpsConfig` when it changed: the CLI toggle and the `gps` custom var are
  *  the same saved pref (fw: CommonGpsPrefs::setGpsEnabled, CompanionNodePrefs
  *  `gps_enabled`). */
-export async function setGpsEnabled(ctx: FeatureContext, on: boolean): Promise<void> {
+export async function setGpsEnabled(ctx: FeatureContext, on: boolean, opts: GpsSetOptions = {}): Promise<void> {
   await runChecked(ctx, on ? 'gps on' : 'gps off');
+  if (opts.live && !opts.live()) return;
   foldGpsVars(ctx, { gps: on ? '1' : '0' }, true);
 }
 
@@ -592,9 +601,10 @@ function checkSeconds(what: string, seconds: number, max: number): void {
  *  so on `OK` GpsConfig.enabled becomes true, with `gpsConfig` emitted when it
  *  changed. The period is a separate pref from `gps_interval`, so
  *  GpsConfig.intervalSec is left alone. */
-export async function setGpsPeriod(ctx: FeatureContext, seconds: number): Promise<void> {
+export async function setGpsPeriod(ctx: FeatureContext, seconds: number, opts: GpsSetOptions = {}): Promise<void> {
   checkSeconds('GPS period', seconds, 0xffffffff);
   await runChecked(ctx, `gps period ${seconds}`);
+  if (opts.live && !opts.live()) return;
   foldGpsVars(ctx, { gps: '1' }, true);
 }
 

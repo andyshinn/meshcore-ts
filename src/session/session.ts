@@ -2698,7 +2698,7 @@ export class MeshCoreSession {
    *  `gpsConfig` when it changed. */
   async setCompanionGpsEnabled(on: boolean): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsEnabled(this.ctx, on);
+    return companionCli.setGpsEnabled(this.ctx, on, { live: this.liveGuard() });
   }
 
   /** `gps period`: acquisition period in seconds; 0 = continuous. */
@@ -2711,7 +2711,7 @@ export class MeshCoreSession {
    *  GpsConfig.enabled becomes true (`gpsConfig` emitted when it changed). */
   async setCompanionGpsPeriod(seconds: number): Promise<void> {
     if (!this.isCommandable()) throw new Error('no radio attached');
-    return companionCli.setGpsPeriod(this.ctx, seconds);
+    return companionCli.setGpsPeriod(this.ctx, seconds, { live: this.liveGuard() });
   }
 
   /** `gps firstfix`: first-fix timeout in seconds; 0 = no limit. */

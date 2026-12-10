@@ -309,6 +309,16 @@ describe('companionCli: gps', () => {
     expect(emitted).toEqual([{ enabled: true, intervalSec: 120 }]);
   });
 
+  it('a reply landing after the link dropped resolves but leaves GpsConfig alone', async () => {
+    const { ctx, state, events } = cliCtx({ 'gps on': 'OK', 'gps period 600': 'OK' });
+    const emitted: unknown[] = [];
+    events.on('gpsConfig', (cfg) => emitted.push(cfg));
+    await cli.setGpsEnabled(ctx, true, { live: () => false });
+    await cli.setGpsPeriod(ctx, 600, { live: () => false });
+    expect(state.getGpsConfig()).toEqual({ enabled: false, intervalSec: 300 });
+    expect(emitted).toEqual([]);
+  });
+
   it('a refused gps on / period leaves the GpsConfig mirror alone', async () => {
     const { ctx, state, events } = cliCtx({
       'gps on': 'Error, gps toggle not found',
