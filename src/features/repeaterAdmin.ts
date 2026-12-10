@@ -62,6 +62,7 @@ import {
   telemetryLoginImpostor,
   untilTelemetryReqsResolved,
 } from './telemetryPushes';
+import { checkTimeoutMs } from './timeoutOption';
 
 /** How a repeater login was actually dispatched, so the UI can label the toast:
  *  `'direct'` (companion-side CMD_SEND_LOGIN), `'path'` (mesh-routed over a known
@@ -424,8 +425,10 @@ export interface RequestSentInfo {
 
 /** Options for {@link sendBinaryReq}. */
 export interface BinaryRequestOptions {
-  /** How long to wait for the reply once the radio has sent the request.
-   *  Default {@link ADMIN_REPLY_TIMEOUT_MS}. */
+  /** How long to wait for the reply once the radio has sent the request: a
+   *  number from 0 to 2147483647 (the longest a timer can hold), else
+   *  RangeError before anything is sent. Default
+   *  {@link ADMIN_REPLY_TIMEOUT_MS}. */
   timeoutMs?: number;
   /** Abort the wait. The promise rejects with `signal.reason` (an `AbortError`
    *  DOMException for a plain `controller.abort()`) and the reply tag is
@@ -544,7 +547,8 @@ function sendTaggedReq(
  *  custom REQ_TYPE). Issues CMD_SEND_BINARY_REQ, parks an awaiter for the
  *  matching PUSH_BINARY_RESPONSE tag, and returns the response body (which the
  *  caller decodes per req_type). `reqData` is `[REQ_TYPE byte, ...params]`.
- *  Rejects with ProtocolError when the radio refuses the request (RESP_ERR).
+ *  Rejects with ProtocolError when the radio refuses the request (RESP_ERR),
+ *  and with RangeError, before anything is sent, for a bad `opts.timeoutMs`.
  *
  *  NOTE: this is the LOGIN/ACL-gated request family. Public repeaters answer
  *  OWNER / REGIONS / CLOCK only over the anon family — see sendAnonReq. */
@@ -554,6 +558,13 @@ export function sendBinaryReq(
   reqData: Buffer,
   opts: InternalBinaryRequestOptions = {},
 ): Promise<Buffer> {
+  // Read once: what is validated here is what the wait uses.
+  const { timeoutMs, signal, onSent, onTag } = opts;
+  try {
+    checkTimeoutMs('timeoutMs', timeoutMs);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) return Promise.reject(new Error(contact.error));
   let frame: Buffer;
@@ -562,10 +573,9 @@ export function sendBinaryReq(
   } catch (err) {
     return Promise.reject(err);
   }
-  const { onSent, onTag } = opts;
   return sendTaggedReq(ctx, frame, 'binary request', {
-    timeoutMs: opts.timeoutMs,
-    signal: opts.signal,
+    timeoutMs,
+    signal,
     onTag,
     onSent: onSent ? (sent) => onSent({ flood: sent.flood, estTimeoutMs: sent.estTimeoutMs }) : undefined,
   });
@@ -778,11 +788,13 @@ export async function sendTelemetryReq(ctx: FeatureContext, contactKey: string):
  *
  *  Rejects with ProtocolError on RESP_ERR. Firmware without the self branch
  *  answers ERR_CODE_UNSUPPORTED_CMD; that rejection's message says
- *  "unsupported". */
+ *  "unsupported". Rejects with RangeError, before anything is sent, unless
+ *  `timeoutMs` is a number from 0 to 2147483647. */
 export async function requestSelfTelemetry(
   ctx: FeatureContext,
   timeoutMs: number = SELF_TELEMETRY_TIMEOUT_MS,
 ): Promise<Buffer> {
+  checkTimeoutMs('timeoutMs', timeoutMs);
   const owner = ctx.state.getOwner();
   if (!owner) throw new Error('self telemetry: radio identity not known yet (no SELF_INFO)');
   const prefix = owner.publicKeyHex.slice(0, 12).toLowerCase();
@@ -1032,8 +1044,10 @@ export interface RepeaterCliOptions {
    *  {@link CLI_REPLY_TIMEOUT_MS} to the much shorter
    *  {@link ADMIN_SENT_TIMEOUT_MS}. */
   expectReply?: boolean;
-  /** Override the wait. Defaults to {@link CLI_REPLY_TIMEOUT_MS} when
-   *  `expectReply` is true, {@link ADMIN_SENT_TIMEOUT_MS} when it is false. */
+  /** Override the wait: a number from 0 to 2147483647 (the longest a timer
+   *  can hold), else RangeError before anything is sent. Defaults to
+   *  {@link CLI_REPLY_TIMEOUT_MS} when `expectReply` is true,
+   *  {@link ADMIN_SENT_TIMEOUT_MS} when it is false. */
   timeoutMs?: number;
   /** Abort the awaiter; the promise rejects with `signal.reason`. The command
    *  may already be on the air — aborting drops our awaiter and frees the
@@ -1087,7 +1101,10 @@ export async function repeaterSendCli(
   command: string,
   opts: RepeaterCliOptions = {},
 ): Promise<string> {
-  const { signal } = opts;
+  // Read once: what is validated here is what the wait uses.
+  const { signal, timeoutMs: timeoutOpt, staleReplyGuardMs } = opts;
+  const expectReply = opts.expectReply !== false;
+  checkTimeoutMs('timeoutMs', timeoutOpt);
   if (signal?.aborted) throw signal.reason;
   const contact = lookupRepeaterContact(ctx, contactKey);
   if (!contact.ok) throw new Error(contact.error);
@@ -1096,11 +1113,10 @@ export async function repeaterSendCli(
   const refused = refusedTextError(command, 'CLI command');
   if (refused) throw new Error(refused);
 
-  const expectReply = opts.expectReply !== false;
-  const timeoutMs = opts.timeoutMs ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
+  const timeoutMs = timeoutOpt ?? (expectReply ? CLI_REPLY_TIMEOUT_MS : ADMIN_SENT_TIMEOUT_MS);
   const prefix = contact.publicKeyHex.slice(0, 12);
   const pendingCli = ctx.rt.adminCorr.pendingCli;
-  const guardMs = Math.max(0, opts.staleReplyGuardMs ?? CLI_STALE_REPLY_GUARD_MS[contact.kind] ?? 0);
+  const guardMs = Math.max(0, staleReplyGuardMs ?? CLI_STALE_REPLY_GUARD_MS[contact.kind] ?? 0);
 
   // Hoisted out of the executor (which runs synchronously) so the send path
   // below can settle the promise.

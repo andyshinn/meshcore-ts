@@ -49,6 +49,18 @@ carry behaviour changes.
   nothing (`false`, or a rejection for the methods that reject).
   ([#127](https://github.com/andyshinn/meshcore-ts/issues/127))
 
+- **The remaining `timeoutMs` options are validated.** `sendBinaryRequest`,
+  `repeaterSendCli`, `requestSelfTelemetry` and `runCli` accepted any
+  `timeoutMs`, and `setTimeout` fires almost at once for `NaN`, a negative
+  value, `Infinity` or anything over 2147483647, so the wait timed out
+  immediately. They now reject with `RangeError`, before anything is sent,
+  when it is set to anything but a number from 0 to 2147483647, as
+  `replyTimeoutMs` already does for telemetry subscriptions; leaving it unset
+  still uses the default. Each reads its options once, when it is called.
+  The ACL, neighbours and avg/min/max helpers and the typed companion CLI
+  helpers take no timeout and are unchanged.
+  ([#123](https://github.com/andyshinn/meshcore-ts/issues/123))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry
