@@ -14,7 +14,7 @@ import { truncateUtf8 } from '../protocol/buffer';
 import { ADV_TYPE, CMD, ERR_CODE, PUSH, RESP } from '../protocol/codes';
 import { parsePublicKey } from '../protocol/pubkey';
 import type { AckResult, Feature, FeatureContext } from './feature';
-import { nextReplySeq } from './replyOrder';
+import { nextReplySeq, noteReplyOrphaned } from './replyOrder';
 
 // ---- Wire types --------------------------------------------------------
 
@@ -1101,14 +1101,25 @@ function removePendingContactByKey(ctx: FeatureContext, entry: PendingContactByK
  *  expires after GET_CONTACT_BY_KEY_TOMBSTONE_MS in case the answer was lost.
  *  A lookup marked `replyMaybeTaken` is removed outright: its own answer may
  *  already have gone to a tombstone, and a second tombstone would take the
- *  next command's answer too. */
+ *  next command's answer too. Either way its answer may still come once the
+ *  entry is gone, so it is counted as orphaned (see orphanContactByKey). */
 function retireContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
   if (entry.replyMaybeTaken) {
-    removePendingContactByKey(ctx, entry);
+    orphanContactByKey(ctx, entry);
     return;
   }
   entry.tombstone = true;
-  entry.timer = setTimeout(() => removePendingContactByKey(ctx, entry), GET_CONTACT_BY_KEY_TOMBSTONE_MS);
+  entry.timer = setTimeout(() => orphanContactByKey(ctx, entry), GET_CONTACT_BY_KEY_TOMBSTONE_MS);
+}
+
+/** Drop a lookup whose answer may still come, with nothing left to drop a
+ *  NOT_FOUND: an orphaned reply (replyOrder.noteReplyOrphaned). A late
+ *  RESP_CONTACT answer doesn't count it down, so it stays counted until the
+ *  link goes or an unclaimed RESP_OK / ERR / SENT comes. */
+function orphanContactByKey(ctx: FeatureContext, entry: PendingContactByKey): void {
+  if (!ctx.rt.contactsIter.pendingContactByKey.includes(entry)) return;
+  removePendingContactByKey(ctx, entry);
+  noteReplyOrphaned(ctx);
 }
 
 /** Resolve a pending getContactByKey whose pubkey matches this RESP_CONTACT

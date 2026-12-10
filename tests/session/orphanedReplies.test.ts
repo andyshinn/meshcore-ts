@@ -1,0 +1,190 @@
+import { Buffer } from 'node:buffer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReplyOrderRuntime } from '../../src/features/replyOrder';
+import type { Channel } from '../../src/model/types';
+import type { LoopbackTransport } from '../../src/ports/transport';
+import { MeshCoreSession } from '../../src/session/session';
+import { deliver, makeSession } from '../support/harness';
+
+// A waiter that leaves its queue while its reply may still come leaves that
+// reply orphaned: nothing is left to drop it, so it goes to whichever waiter
+// is oldest. That happens when a waiter marked `replyMaybeTaken` times out (it
+// leaves no tombstone) and when a tombstone expires. The session counts these
+// orphaned replies, and while one may still come no RESP_ERR or RESP_SENT is
+// taken to be surely its waiter's own (#156).
+
+const channel: Channel = {
+  key: 'ch:Outbound',
+  name: 'Outbound',
+  kind: 'public',
+  idx: 5,
+  secretHex: '00112233445566778899aabbccddeeff',
+};
+
+const PK = 'ab'.repeat(32);
+const K = `c:${PK}`;
+const RESP_OK = Buffer.from([0x00]);
+const RESP_ERR_TABLE_FULL = Buffer.from([0x01, 0x03]);
+const RESP_SENT = 0x06;
+const CMD_SEND_BINARY_REQ = 0x32;
+
+function sentReply(tag: number): Buffer {
+  const f = Buffer.alloc(10);
+  f[0] = RESP_SENT;
+  f.writeUInt32LE(tag, 2);
+  return f;
+}
+
+/** Tracks whether a promise has settled yet, and how. */
+function track<T>(p: Promise<T>): { settled: boolean; value?: T; error?: unknown } {
+  const s: { settled: boolean; value?: T; error?: unknown } = { settled: false };
+  p.then(
+    (value) => {
+      s.settled = true;
+      s.value = value;
+    },
+    (error: unknown) => {
+      s.settled = true;
+      s.error = error;
+    },
+  );
+  return s;
+}
+
+describe('orphaned replies (#156)', () => {
+  let session: MeshCoreSession;
+  let transport: LoopbackTransport;
+  const order = (): ReplyOrderRuntime => (session as unknown as { rt: { replyOrder: ReplyOrderRuntime } }).rt.replyOrder;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // Skip the connect handshake: its own unanswered requests would time out
+    // into tombstones of their own.
+    vi.spyOn(MeshCoreSession.prototype as unknown as { handshake: () => Promise<void> }, 'handshake').mockResolvedValue(
+      undefined,
+    );
+    ({ session, transport } = makeSession());
+    transport.setState('connected');
+    session.state.setChannels([channel]);
+    session.state.upsertContact({ key: K, publicKeyHex: PK, name: 'Hilltop', kind: 'repeater' });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function send(text: string) {
+    const p = session.sendChannelText(channel.key, text);
+    await vi.advanceTimersByTimeAsync(0);
+    return { p, state: track(p) };
+  }
+
+  async function subscribe() {
+    const p = session.subscribeTelemetry(K, { minDeltas: [{ channel: 1, type: 116, delta: 0.05 }] });
+    const state = track(p);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport.sent.at(-1)?.[0]).toBe(CMD_SEND_BINARY_REQ);
+    return state;
+  }
+
+  /** Channel send A times out into a tombstone, B is written, and A's late
+   *  RESP_OK is dropped by the tombstone, marking B `replyMaybeTaken`. B then
+   *  times out too, leaving no tombstone. */
+  async function markedWaiterTimesOut() {
+    const { p: a } = await send('a');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await a).timedOut).toBe(true);
+    const { p: b } = await send('b');
+    deliver(transport, RESP_OK); // A's late answer, dropped
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await b).timedOut).toBe(true);
+  }
+
+  it("counts a marked waiter's reply as orphaned when it times out, so its late RESP_ERR is not in step", async () => {
+    await markedWaiterTimesOut();
+    expect(order().orphanedReplies).toBe(1);
+
+    const sub = await subscribe();
+    const before = order().sentDisturbances;
+    // B's late answer lands on the SUBSCRIBE, the newest command. The session
+    // can't tell it isn't the SUBSCRIBE's own, but it no longer counts it as
+    // in step.
+    deliver(transport, RESP_ERR_TABLE_FULL);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sub.error).toMatchObject({ name: 'ProtocolError', errorCode: 0x03 });
+    expect(order().sentDisturbances).toBeGreaterThan(before);
+
+    // The SUBSCRIBE's own RESP_SENT then finds no waiter: the orphaned reply
+    // has come and gone.
+    deliver(transport, sentReply(0x6a000001));
+    expect(order().orphanedReplies).toBe(0);
+  });
+
+  it("counts an expired ack tombstone's reply as orphaned", async () => {
+    const { p: a } = await send('a');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await a).timedOut).toBe(true);
+    const before = order().sentDisturbances;
+    await vi.advanceTimersByTimeAsync(5_000); // the tombstone expires
+    expect(order().orphanedReplies).toBe(1);
+    expect(order().sentDisturbances).toBeGreaterThan(before);
+
+    // A's very late RESP_ERR fails the SUBSCRIBE, but not in step.
+    const sub = await subscribe();
+    const atWrite = order().sentDisturbances;
+    deliver(transport, RESP_ERR_TABLE_FULL);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sub.error).toMatchObject({ name: 'ProtocolError' });
+    expect(order().sentDisturbances).toBeGreaterThan(atWrite);
+  });
+
+  it('takes a refusal to the newest command as in step again once the orphaned reply has come', async () => {
+    await markedWaiterTimesOut();
+    deliver(transport, RESP_ERR_TABLE_FULL); // B's late answer, with no waiter
+    expect(order().orphanedReplies).toBe(0);
+
+    const sub = await subscribe();
+    const before = order().sentDisturbances;
+    deliver(transport, RESP_ERR_TABLE_FULL);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sub.error).toMatchObject({ name: 'ProtocolError' });
+    expect(order().sentDisturbances).toBe(before);
+  });
+
+  it('counts a RESP_SENT as a disturbance while an orphaned reply may still come', async () => {
+    await markedWaiterTimesOut();
+    const sub = await subscribe();
+    const before = order().sentDisturbances;
+    // Credited to the SUBSCRIBE, but it may be an orphaned send's.
+    deliver(transport, sentReply(0x6a000001));
+    expect(order().sentDisturbances).toBeGreaterThan(before);
+    expect(order().orphanedReplies).toBe(1);
+    expect(sub.settled).toBe(false);
+  });
+
+  it('counts down for an unclaimed RESP_OK, and not past zero', async () => {
+    await markedWaiterTimesOut();
+    deliver(transport, RESP_OK);
+    expect(order().orphanedReplies).toBe(0);
+    deliver(transport, RESP_OK);
+    expect(order().orphanedReplies).toBe(0);
+  });
+
+  it("does not count down for a path discovery's late RESP_SENT that clears its tombstone", async () => {
+    await markedWaiterTimesOut();
+    const discovery = track(session.sendPathDiscoveryReq(K));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(discovery.error).toMatchObject({ name: 'ProtocolTimeoutError' });
+    // Its own late RESP_SENT clears its tombstone; it is not an orphaned one.
+    deliver(transport, sentReply(0x01020304));
+    expect(order().orphanedReplies).toBe(1);
+  });
+
+  it('forgets orphaned replies when the link goes', async () => {
+    await markedWaiterTimesOut();
+    expect(order().orphanedReplies).toBe(1);
+    transport.setState('idle');
+    expect(order().orphanedReplies).toBe(0);
+  });
+});

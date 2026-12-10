@@ -55,7 +55,9 @@ import {
   errorKeepsQueuesInStep,
   markNextReplyMaybeTaken,
   nextReplySeq,
+  noteReplyOrphaned,
   noteSentDisturbance,
+  noteUnclaimedReply,
   notifySentQueues,
   oldestSeq,
 } from '../features/replyOrder';
@@ -172,7 +174,8 @@ interface PendingAck {
   tombstone?: boolean;
   /** A tombstone ahead of this waiter dropped a reply that would otherwise
    *  have been this waiter's. If it times out, that reply may have been its
-   *  own (the tombstone's was lost), so it leaves no tombstone behind. */
+   *  own (the tombstone's was lost), so it leaves no tombstone behind, only an
+   *  orphaned reply (see retireAck). */
   replyMaybeTaken?: boolean;
 }
 
@@ -323,8 +326,12 @@ export class MeshCoreSession {
       handles: [RESP.CUSTOM_VARS],
       handle: (_code: number, frame: Buffer) => {
         // Custom-vars reads are held off while a given-up probe's reply may
-        // still come, so this is it: the hold can end.
-        if (this.gpsProbe?.gaveUp) this.gpsProbe = null;
+        // still come, so this is it: the hold can end, and the probe's
+        // orphaned reply has come.
+        if (this.gpsProbe?.gaveUp) {
+          this.gpsProbe = null;
+          noteUnclaimedReply(this);
+        }
         applyCustomVars(this.ctx, frame, { live: this.liveGuard() });
       },
     },
@@ -915,6 +922,10 @@ export class MeshCoreSession {
     //     slot, oldest first.
     const answers = (e: PendingAck) => e.answeredBy === code && (!e.answerMatch || e.answerMatch(frame));
     const answered = this.pendingAcks.findIndex(answers);
+    // While an orphaned reply may still come, a RESP_SENT may be that one,
+    // whichever send it is credited to (see ReplyOrderRuntime.orphanedReplies).
+    if (code === RESP.SENT && this.rt.replyOrder.orphanedReplies > 0) noteSentDisturbance(this);
+    let tookAck = false;
     // RESP_DISABLED also answers a key export, which has its own queue: an
     // export written before the import owns it.
     const exportSeq = code === RESP.DISABLED ? deviceAdmin.exportHeadSeq(this.ctx) : undefined;
@@ -924,6 +935,7 @@ export class MeshCoreSession {
       // below and is credited to whichever send waits next, not its own: the
       // RESP_SENT queues are out of step (see ReplyOrderRuntime).
       if (code === RESP.SENT && entry.tombstone) noteSentDisturbance(this);
+      tookAck = true;
       this.takeAck(answered, { ok: entry.answerOk ?? true, answeredBy: code }, answers);
       if (code !== RESP.CUSTOM_VARS) this.noteLaterAnswer(entry.seq);
       if (entry.consumeAnswer) return;
@@ -950,6 +962,16 @@ export class MeshCoreSession {
         return;
       }
     }
+    // A RESP_SENT that no admin, DM or typed send waits for, and that answered
+    // no ack slot above, is an orphaned reply (see noteUnclaimedReply).
+    if (
+      code === RESP.SENT &&
+      !tookAck &&
+      repeaterAdmin.adminSentHeadSeq(this.ctx) === undefined &&
+      directMessages.dmSendHeadSeq(this.ctx) === undefined
+    ) {
+      noteUnclaimedReply(this);
+    }
     // (2) Code-owned frames go to their feature module.
     const feature = this.registry.get(code);
     if (feature) {
@@ -968,7 +990,10 @@ export class MeshCoreSession {
     //     addContactToRadio can detect ERR_CODE_TABLE_FULL. Any other unclaimed
     //     code is a no-op (e.g. a reply to a command we don't issue yet).
     if (code === RESP.OK) {
-      if (!this.resolveNextAck(true)) this.log.debug('unclaimed RESP_OK');
+      if (!this.resolveNextAck(true)) {
+        this.log.debug('unclaimed RESP_OK');
+        noteUnclaimedReply(this);
+      }
       return;
     }
     if (code === RESP.ERR) {
@@ -1002,6 +1027,7 @@ export class MeshCoreSession {
       );
     if (oldest === undefined) {
       this.log.debug(`unclaimed RESP_ERR (${repeaterAdmin.describeErrCode(errorCode)})`);
+      noteUnclaimedReply(this);
     } else if (oldest === ackSeq) {
       this.resolveNextAck(false, errorCode, onDropped);
     } else if (oldest === adminSeq) {
@@ -1076,6 +1102,8 @@ export class MeshCoreSession {
     setGpsCapability(this.ctx, undefined);
     // The teardown below frees the probe's slots.
     this.gpsProbe = null;
+    // No reply from the old link can come now.
+    this.rt.replyOrder.orphanedReplies = 0;
     this.stopLivenessPoll();
     this.stopSettingsPoll();
     // Abandon any in-flight drain round; a reconnect's handshake starts fresh.
@@ -1233,26 +1261,34 @@ export class MeshCoreSession {
    *  expires after ACK_TOMBSTONE_MS in case the answer was lost. A waiter
    *  marked `replyMaybeTaken` is removed outright: its own answer may already
    *  have gone to a tombstone, and a second tombstone would take the next
-   *  waiter's answer too. */
+   *  waiter's answer too. Either way, once the entry is gone its answer may
+   *  still come with nothing to drop it, so it is counted as an orphaned
+   *  reply (see ReplyOrderRuntime.orphanedReplies). */
   private retireAck(entry: PendingAck): void {
     const i = this.pendingAcks.indexOf(entry);
     if (i === -1) return;
     clearTimeout(entry.timer);
     if (entry.replyMaybeTaken) {
       this.pendingAcks.splice(i, 1);
+      this.orphanAck(entry);
       return;
     }
     entry.tombstone = true;
     entry.resolve = () => {};
     entry.timer = setTimeout(() => {
       const j = this.pendingAcks.indexOf(entry);
-      if (j !== -1) this.pendingAcks.splice(j, 1);
-      // Its RESP_SENT may still come, with nothing left to drop it.
-      if (entry.answeredBy === RESP.SENT) {
-        noteSentDisturbance(this);
-        notifySentQueues(this);
-      }
+      if (j === -1) return;
+      this.pendingAcks.splice(j, 1);
+      this.orphanAck(entry);
     }, ACK_TOMBSTONE_MS);
+  }
+
+  /** An ack entry left the FIFO without its answer, which may still come. */
+  private orphanAck(entry: PendingAck): void {
+    noteReplyOrphaned(this);
+    // A RESP_SENT waiter's (path discovery's) RESP_SENT may be credited to a
+    // send now: let the RESP_SENT queues' listeners look again.
+    if (entry.answeredBy === RESP.SENT) notifySentQueues(this);
   }
 
   /** See FeatureContext.writeExpectingReply. */
@@ -1483,6 +1519,9 @@ export class MeshCoreSession {
       const giveUp = setTimeout(() => {
         gpsProbe.gaveUp = true;
         probe.abort(new ProtocolTimeoutError(RESP.CUSTOM_VARS));
+        // Its reply (RESP_CUSTOM_VARS, or RESP_ERR) may still come, and a
+        // RESP_ERR would find no slot to drop it.
+        noteReplyOrphaned(this);
       }, GPS_PROBE_GIVE_UP_MS);
       let probeWritten!: () => void;
       const probeWrite = new Promise<void>((resolve) => {

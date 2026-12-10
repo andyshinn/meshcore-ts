@@ -7,6 +7,27 @@ Notable changes to `meshcore-ts`, newest first. Versions follow
 [semantic versioning](https://semver.org/); pre-`1.0` minor bumps may still
 carry behaviour changes.
 
+## Unreleased
+
+### Fixed
+
+- **A reply nothing is left to drop no longer passes as the newest command's
+  own.** A command's waiter could leave its queue while its reply might still
+  come: its tombstone expired, or it timed out after a tombstone ahead of it
+  dropped a reply that may have been its own (it leaves no tombstone then).
+  That late `RESP_ERR` or `RESP_SENT` then went to the oldest waiting command,
+  and when that was the newest one (a telemetry SUBSCRIBE / UNSUBSCRIBE, say)
+  the session took it as surely that command's. So a SUBSCRIBE credited
+  another send's late `RESP_SENT` looked certain of its tag, and a login to
+  the node went out at once with the node's reply still to come (the case
+  #97 guards against). The session now counts these orphaned replies. While
+  one may still come, no `RESP_ERR` or `RESP_SENT` counts as in step. The
+  count drops when a reply arrives that no command waits for, and resets when
+  the link goes. Nothing else ends it: nothing bounds how late a reply can be.
+  The late reply itself still lands on the oldest waiting command, as before:
+  a reply carries no request id.
+  ([#156](https://github.com/andyshinn/meshcore-ts/issues/156))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

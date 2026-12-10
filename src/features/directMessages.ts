@@ -14,6 +14,7 @@ import {
   errorKeepsQueuesInStep,
   markNextReplyMaybeTaken,
   nextReplySeq,
+  noteReplyOrphaned,
   noteSentDisturbance,
   notifySentQueues,
   type SentWaiter,
@@ -324,9 +325,10 @@ export function enqueueDmSend(ctx: FeatureContext, id: string): DmSendSlot {
  *  repeaterAdmin's retireAdminSent), the answer is most likely late, so the
  *  slot stays as a tombstone that drops it, and expires after
  *  DM_SENT_TOMBSTONE_MS in case it was lost. A slot marked `replyMaybeTaken`
- *  is removed outright: its answer may already have gone to a tombstone. The
- *  send's own state is left alone; sendDmTextWithRetry's per-attempt wait
- *  decides what happens to it. */
+ *  is removed outright: its answer may already have gone to a tombstone.
+ *  Either way its answer may still come once the slot is gone, so it is
+ *  counted as orphaned (see orphanDmSlot). The send's own state is left
+ *  alone; sendDmTextWithRetry's per-attempt wait decides what happens to it. */
 function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   ctx.log.debug(`RESP_SENT timed out for send id=${slot.id}`);
   noteSentDisturbance(ctx);
@@ -338,13 +340,19 @@ function retireDmSend(ctx: FeatureContext, slot: DmSendSlot): void {
   // reject the command.
   ctx.rt.dm.cliSends.delete(slot.id);
   if (slot.replyMaybeTaken) {
-    removeDmSlot(ctx, slot);
+    orphanDmSlot(ctx, slot);
     return;
   }
   slot.tombstone = true;
-  // Expiring without its reply counts as a disturbance (see removeDmSlot):
-  // if the reply was only late, it may yet be credited to a send behind.
-  slot.timer = setTimeout(() => removeDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
+  slot.timer = setTimeout(() => orphanDmSlot(ctx, slot), DM_SENT_TOMBSTONE_MS);
+}
+
+/** Drop a slot whose answer may still come, with nothing left to drop it: an
+ *  orphaned reply (replyOrder.noteReplyOrphaned). */
+function orphanDmSlot(ctx: FeatureContext, slot: DmSendSlot): void {
+  if (!ctx.rt.dm.dmSendQueue.includes(slot)) return;
+  removeDmSlot(ctx, slot);
+  noteReplyOrphaned(ctx);
 }
 
 /** Drop a slot (or its tombstone) without a reply: its write failed, its

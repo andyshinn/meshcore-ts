@@ -195,9 +195,11 @@ export function telemetryLoginImpostor(
 // three RESP_SENT queues have since emptied, with nothing out of step on the way
 // (ReplyOrderRuntime.sentDisturbances unchanged since the request was
 // written). Once every send has had a RESP_SENT and none went missing or
-// spare, each had its own. A RESP_ERR doesn't count: it is routed across
-// more queues than these, so it may be another command's, even an older one
-// whose waiter timed out.
+// spare, each had its own. A RESP_SENT that came while an older command's
+// orphaned reply might still come counts as out of step
+// (ReplyOrderRuntime.orphanedReplies), since it may be that one. A RESP_ERR
+// doesn't count: it is routed across more queues than these, so it may be
+// another command's, even an older one whose waiter timed out.
 
 interface UnresolvedReq {
   /** When it stops holding back logins regardless. */
