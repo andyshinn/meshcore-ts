@@ -223,6 +223,43 @@ the request is queued). An
 unsubscribe in flight, or a subscribe still queued behind one, doesn't hold
 back `'expired'`.
 
+### Renewing under your app's lock
+
+A renewal is a mesh request like any other. The companion matches a
+pending login or status reply by the node's key prefix alone, so the reply
+to a renewal sent while your app is logging in to the node or polling its
+status can be taken for that reply (see above). If your app serialises its mesh requests behind a
+lock, pass that lock as `autoRenew: { acquire }` instead of `true`:
+
+```ts
+await session.subscribeTelemetry(key, {
+  minDeltas,
+  autoRenew: {
+    // Resolve a release function once your lock is held.
+    acquire: ({ contactKey, signal }) => meshLock.acquire({ signal }),
+  },
+});
+```
+
+Before each renewal, retries included, the session calls `acquire` and
+waits. Once it resolves, the session sends the renewal, waits for the reply
+(or `replyTimeoutMs`), then calls the release function. Take the lock
+around your own subscribe and unsubscribe calls too if you like: the
+renewal takes the lock before it queues behind other requests to the node,
+so the two can't wait on each other.
+
+`signal` aborts when the renewal is no longer wanted: the subscription
+expired, was replaced or unsubscribed, or the link dropped. Stop waiting
+then if your lock supports it. If `acquire` resolves anyway, the session
+releases the lock at once and sends nothing. A rejection, or a value that
+isn't a function, counts as a failed renewal: it is retried in 30 s while
+time remains, and an `'expired'` end carries its message as `error`.
+Nothing holds back expiry while the renewal waits for your lock, so a lock
+held past the end of the lease lets the subscription expire. `acquire` is
+called with the `autoRenew` object as `this`; anything other than a
+function there rejects `subscribeTelemetry` with `TypeError` before
+sending. `getTelemetrySubscription()` reports `autoRenew: true` either way.
+
 ## Unsubscribe and disconnects
 
 ```ts

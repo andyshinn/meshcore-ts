@@ -21,12 +21,21 @@ export interface SubscriptionEntry {
   requestedSecs: number;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   renewTimer: ReturnType<typeof setTimeout> | null;
+  /** The app's lock for renewals (`autoRenew: { acquire }`), called with
+   *  `autoRenewThis` as `this`. Absent for `autoRenew: true` or off. */
+  acquireRenewal?: AcquireRenewal;
+  autoRenewThis?: unknown;
+  /** Aborts a renewal still waiting on `acquireRenewal`. Null when none is. */
+  renewAcquire: AbortController | null;
   /** Message of the last failed renewal. */
   lastError?: string;
   /** Set once the entry is no longer current (unsubscribed, replaced, ended),
    *  so a renewal still in flight doesn't reinstate it. */
   retired: boolean;
 }
+
+/** As `AutoRenewOptions.acquire` (features/telemetrySubscriptions). */
+export type AcquireRenewal = (info: { contactKey: string; signal: AbortSignal }) => PromiseLike<() => void>;
 
 export interface TelemetrySubsRuntime {
   /** Live subscriptions by contact key. A node keeps one subscription per
@@ -317,9 +326,24 @@ export async function untilTelemetryReqsResolved(
 
 export function clearEntryTimers(entry: SubscriptionEntry): void {
   if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
-  if (entry.renewTimer) clearTimeout(entry.renewTimer);
   entry.expiryTimer = null;
+  stopRenewal(entry);
+}
+
+/** Cancel a pending renewal: its timer, and any wait on the app's lock.
+ *  The wait's signal aborts in a microtask, not here: the app's abort
+ *  listeners must not run in the middle of the session's bookkeeping (one
+ *  that calls `stop()` would otherwise tear the connection down under a
+ *  subscribe about to commit). The renewal is already called off either
+ *  way: it rechecks the entry before it sends. */
+export function stopRenewal(entry: SubscriptionEntry): void {
+  if (entry.renewTimer) clearTimeout(entry.renewTimer);
   entry.renewTimer = null;
+  const pending = entry.renewAcquire;
+  entry.renewAcquire = null;
+  if (!pending) return;
+  const reason = new Error(`telemetry subscription renewal for ${entry.sub.contactKey} cancelled`);
+  queueMicrotask(() => pending.abort(reason));
 }
 
 /** Stop tracking `contactKey`'s subscription (if `entry` is still the current

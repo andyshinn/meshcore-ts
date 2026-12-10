@@ -3010,7 +3010,10 @@ export class MeshCoreSession {
    *  checked once a minute; each push fires `telemetryPush`. Resolves the
    *  grant (lifetime, scope region). The subscription lasts the granted time
    *  (at most 1 h on a repeater); pass `autoRenew: true` to have the session
-   *  re-subscribe before it lapses, otherwise call this again. Either way
+   *  re-subscribe before it lapses, otherwise call this again. An app that
+   *  serialises its mesh requests behind a lock passes
+   *  `autoRenew: { acquire }` (`Features.AutoRenewOptions`) so each renewal
+   *  waits for that lock. Either way
    *  `telemetrySubscriptionEnded` fires when the session stops tracking it.
    *
    *  Requests to one node go out one at a time: a call made while another
@@ -3018,7 +3021,8 @@ export class MeshCoreSession {
    *  its turn.
    *
    *  Rejects with RangeError for a lifetime under 1 s, a `replyTimeoutMs`
-   *  that isn't a number from 0 to 2147483647, or min deltas the node
+   *  that isn't a number from 0 to 2147483647, TypeError for an `autoRenew`
+   *  object without an `acquire` function, or min deltas the node
    *  would refuse or can't watch (`Protocol.LPP_TYPES_UNWATCHABLE`),
    *  `Errors.TelemetrySubscribeRefusedError` when the node refuses (no scope
    *  region configured), `Errors.TelemetryNoReplyError` when it never answers

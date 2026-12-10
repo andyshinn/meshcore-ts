@@ -1,10 +1,10 @@
 import { PERM_ACL, REQ_TYPE, type RepeaterRequestEvent } from '@andyshinn/meshcore-mock-radio';
 import type { MockRadioFixtures } from '@andyshinn/meshcore-mock-radio/vitest';
-import { describe, expect } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import { Errors, Protocol } from '../../../src/index.js';
 import { ADMIN_REPLY_TIMEOUT_MS, ADMIN_SENT_TIMEOUT_MS } from '../../../src/model/timeouts';
 import { reconnect } from './support/drive';
-import { connect, keyOf, settle, test } from './support/mockRadio';
+import { advanceUntil, connect, keyOf, settle, test } from './support/mockRadio';
 import { placeNode, REACHES, type Reach, untilSettled } from './support/remoteAdmin';
 
 // Telemetry subscriptions (REQ_TYPE_SUBSCRIBE / UNSUBSCRIBE) against a
@@ -192,6 +192,65 @@ describe('repeater telemetry subscription (fw-1.19)', () => {
       { contactKey: key, pushTagHex: sub.pushTagHex, reason: 'expired', error: expect.stringMatching(/timed out/) },
     ]);
     expect(session.getTelemetrySubscription(key)).toBeNull();
+  });
+
+  // #135: an app that serialises its mesh requests behind a lock passes it
+  // as `autoRenew: { acquire }`, so a renewal never lands in the middle of
+  // its login, whose reply the companion would take the SUBSCRIBE reply for.
+  test('auto-renew under an app lock waits out a login holding it', async ({ world, radio, transport }) => {
+    const { session, events, key } = await repeaterLoggedIn({ world, radio, transport });
+    let held: Promise<void> = Promise.resolve();
+    const acquire = vi.fn(async () => {
+      const prev = held;
+      let release!: () => void;
+      held = new Promise((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      return release;
+    });
+    const withLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const release = await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
+    const sub = await untilSettled(
+      withLock(() =>
+        session.subscribeTelemetry(key, { minDeltas: VOLTAGE_DELTA, timeoutSecs: 300, autoRenew: { acquire } }),
+      ),
+    );
+    acquire.mockClear();
+
+    // The renewal falls due (80 % of 300 s) while the app logs in again,
+    // then lingers holding its lock.
+    await advanceUntil(() => Date.now() >= sub.subscribedAt + 239_000, { timeoutMs: 300_000 });
+    let releaseApp!: () => void;
+    const appHolds = withLock(async () => {
+      await session.repeaterLogin(key, 'hunter2');
+      await new Promise<void>((resolve) => {
+        releaseApp = resolve;
+      });
+    });
+    await advanceUntil(() => releaseApp !== undefined, { what: 'the login' });
+    await advanceUntil(() => Date.now() >= sub.subscribedAt + 245_000);
+    expect(acquire).toHaveBeenCalledTimes(2); // the app's, then the renewal's
+    expect(radio.frameLog.ofType('SEND_BINARY_REQ', 'in')).toHaveLength(1);
+
+    releaseApp();
+    await untilSettled(appHolds);
+    await advanceUntil(() => (session.getTelemetrySubscription(key)?.subscribedAt ?? 0) > sub.subscribedAt, {
+      what: 'the renewal',
+    });
+    const [login] = radio.frameLog.ofType('SEND_LOGIN', 'in').slice(-1);
+    const [renewal] = radio.frameLog.ofType('SEND_BINARY_REQ', 'in').slice(-1);
+    expect(renewal.seq).toBeGreaterThan(login.seq);
+    expect(session.getTelemetrySubscription(key)).toMatchObject({ pushTagHex: sub.pushTagHex, autoRenew: true });
+    expect(events.of('telemetrySubscriptionEnded')).toEqual([]);
+    // The lock is free again once the renewal's reply is in.
+    await untilSettled(withLock(async () => undefined));
   });
 
   test('concurrent subscriptions to two nodes route pushes by tag', async ({ world, radio, transport }) => {
