@@ -1,7 +1,7 @@
-import type { Buffer } from 'node:buffer';
+import { Buffer } from 'node:buffer';
 import { ADMIN_REPLY_TIMEOUT_MS } from '../model/timeouts';
 import type { TelemetryPushLease, TelemetrySubscription, TelemetrySubscriptionEndReason } from '../model/types';
-import { parseTelemetryPush } from '../protocol/telemetrySubscription';
+import { isPushTag, parseTelemetryPush } from '../protocol/telemetrySubscription';
 import type { FeatureContext } from './feature';
 
 // Per-session telemetry-subscription state and push routing. The
@@ -68,6 +68,14 @@ export interface TelemetrySubsRuntime {
    *  onto it without a grant (see telemetrySubscriptions subscribeNow). Kept
    *  until a reset, or an acknowledged unsubscribe. */
   unansweredLeaseEnd: Map<string, number>;
+  /** When the last subscription to each contact that ended `'expired'`
+   *  lapsed, while its tag is still routed: counted from the send, so the
+   *  node's lease may outlast it by the request's transit time (covered by
+   *  {@link TELEMETRY_TAG_GUARD_MS}). Lets {@link listTelemetryPushLeases}
+   *  cover a push sent just before then (a disconnect guards the tag for the
+   *  margin from now, which already does). Dropped with the routing, and by
+   *  a reset. */
+  expiredLeaseEnd: Map<string, number>;
   /** SUBSCRIBE / UNSUBSCRIBE requests per contact whose request tag the
    *  session can't be sure of yet (see {@link markTelemetryReqUnresolved}).
    *  Survives a reset: the node may still answer. */
@@ -105,6 +113,7 @@ export function createTelemetrySubsRuntime(): TelemetrySubsRuntime {
     subscribing: new Map(),
     inFlightLeaseMs: new Map(),
     unansweredLeaseEnd: new Map(),
+    expiredLeaseEnd: new Map(),
     unresolvedReqs: new Map(),
   };
 }
@@ -337,6 +346,9 @@ export function endSubscription(
   clearEntryTimers(entry);
   if (rt.byContact.get(contactKey) === entry) rt.byContact.delete(contactKey);
   if (opts.dropRouting) dropRouting(ctx, contactKey);
+  else if (reason === 'expired' && rt.tagByContact.has(contactKey)) {
+    rt.expiredLeaseEnd.set(contactKey, Math.max(rt.expiredLeaseEnd.get(contactKey) ?? 0, entry.sub.expiresAt));
+  }
   ctx.events.emit('telemetrySubscriptionEnded', {
     contactKey,
     pushTagHex,
@@ -354,6 +366,7 @@ export function dropRouting(ctx: FeatureContext, contactKey: string, guardUntil?
   const tag = rt.tagByContact.get(contactKey);
   if (tag === undefined) return;
   rt.tagByContact.delete(contactKey);
+  rt.expiredLeaseEnd.delete(contactKey);
   const hex = pushTagHexOf(tag);
   if (rt.contactByTag.get(hex) === contactKey) rt.contactByTag.delete(hex);
   guardTag(ctx, hex, { contactKey, kind: 'push', until: guardUntil ?? Date.now() + TELEMETRY_TAG_GUARD_MS });
@@ -387,6 +400,7 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
   rt.subscribing.clear();
   rt.inFlightLeaseMs.clear();
   rt.unansweredLeaseEnd.clear();
+  rt.expiredLeaseEnd.clear();
 }
 
 // ---- Leases across a restart --------------------------------------------
@@ -400,13 +414,14 @@ export function resetTelemetrySubscriptions(ctx: FeatureContext, reason = 'disco
 // guardTelemetryPushLeases() in the next session.
 
 /** The latest a node may push under the tag routed for `contactKey`: the
- *  tracked lease, one a SUBSCRIBE or renewal may have started without its
- *  grant reaching us, or one an earlier connection's lease moved onto it.
- *  0 when the session knows of none. */
+ *  tracked lease, one that just expired, one a SUBSCRIBE or renewal may have
+ *  started without its grant reaching us, or one an earlier connection's
+ *  lease moved onto it. 0 when the session knows of none. */
 function routedLeaseEnd(rt: TelemetrySubsRuntime, contactKey: string, now: number): number {
   const inFlight = rt.inFlightLeaseMs.get(contactKey);
   return Math.max(
     rt.byContact.get(contactKey)?.sub.expiresAt ?? 0,
+    rt.expiredLeaseEnd.get(contactKey) ?? 0,
     rt.unansweredLeaseEnd.get(contactKey) ?? 0,
     inFlight !== undefined ? now + inFlight : 0,
   );
@@ -443,7 +458,8 @@ export function listTelemetryPushLeases(ctx: FeatureContext): TelemetryPushLease
  *  the margin) and tags this session routes are skipped; a tag already
  *  guarded longer keeps its guard. Validates every entry before applying
  *  any: RangeError for a contact key that isn't a non-empty string, a tag
- *  that isn't 8 hex digits, or a lease end that isn't a finite number. */
+ *  that isn't 8 hex digits of a push tag (bit 31 set, as every tag the
+ *  session hands out), or a lease end that isn't a finite number. */
 export function guardTelemetryPushLeases(ctx: FeatureContext, leases: Iterable<TelemetryPushLease>): void {
   const valid: TelemetryPushLease[] = [];
   for (const lease of leases) {
@@ -451,8 +467,14 @@ export function guardTelemetryPushLeases(ctx: FeatureContext, leases: Iterable<T
     if (typeof contactKey !== 'string' || contactKey === '') {
       throw new RangeError(`telemetry push lease contactKey must be a non-empty string, got ${String(contactKey)}`);
     }
-    if (typeof pushTagHex !== 'string' || !/^[0-9a-f]{8}$/i.test(pushTagHex)) {
-      throw new RangeError(`telemetry push lease pushTagHex must be 8 hex digits, got ${String(pushTagHex)}`);
+    if (
+      typeof pushTagHex !== 'string' ||
+      !/^[0-9a-f]{8}$/i.test(pushTagHex) ||
+      !isPushTag(Buffer.from(pushTagHex, 'hex').readUInt32LE(0))
+    ) {
+      throw new RangeError(
+        `telemetry push lease pushTagHex must be 8 hex digits of a push tag (bit 31 set), got ${String(pushTagHex)}`,
+      );
     }
     if (typeof leaseEndsAt !== 'number' || !Number.isFinite(leaseEndsAt)) {
       throw new RangeError(`telemetry push lease leaseEndsAt must be a finite number, got ${String(leaseEndsAt)}`);

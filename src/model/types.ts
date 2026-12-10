@@ -537,10 +537,11 @@ export interface TelemetryPushLease {
   /** The push tag, lowercase hex in wire (little-endian) byte order, as
    *  `TelemetrySubscription.pushTagHex`. */
   pushTagHex: string;
-  /** Wall-clock ms: the latest the node may still push under the tag (its
-   *  lease end, as far as the session knows; never earlier than the node's).
-   *  May be in the past for a lease that just ended: a push sent before
-   *  then may still be crossing the mesh. */
+  /** Wall-clock ms the node's lease on the tag ends, as the session counts
+   *  it: from when the request was sent, so the node's may run a few
+   *  seconds longer (the request's transit time), which the guard's 5 min
+   *  margin covers. May be in the past for a lease that just ended: a push
+   *  sent before then may still be crossing the mesh. */
   leaseEndsAt: number;
 }
 

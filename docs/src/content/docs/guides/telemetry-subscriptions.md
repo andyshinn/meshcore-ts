@@ -250,11 +250,12 @@ session.start();
 ```
 
 Each lease is plain JSON: `{ contactKey, pushTagHex, leaseEndsAt }`, with
-`leaseEndsAt` the latest (wall-clock ms) the node may push under the tag. It
-lists live subscriptions, leases a subscribe may have started without its
-grant arriving, and tags the session still guards (after a disconnect, an
-unsubscribe, or an earlier `guardTelemetryPushLeases`), so saving and loading
-on every run carries a lease across several restarts.
+`leaseEndsAt` when (wall-clock ms) the node's lease on the tag ends. It
+lists live subscriptions, ones that expired in the last 5 minutes, leases a
+subscribe may have started without its grant arriving, and tags the session
+still guards (after a disconnect, an unsubscribe, or an earlier
+`guardTelemetryPushLeases`), so saving and loading on every run carries a
+lease across several restarts.
 
 The new session guards each tag until its lease ends, plus 5 minutes, as it
 does its own after a disconnect, and skips leases already over. It doesn't
@@ -263,7 +264,8 @@ again for that. A new subscription never picks a guarded tag. To stop the
 old lease instead, log in and call `unsubscribeTelemetry`: the node keeps
 one subscription per client, so that ends the old lease too, and the session
 then guards its tag for only 5 more minutes. `guardTelemetryPushLeases`
-throws `RangeError`, applying nothing, when an entry is malformed.
+throws `RangeError`, applying nothing, when an entry is malformed (a
+`pushTagHex` must be a push tag: 8 hex digits, bit 31 set).
 
 `session.getTelemetrySubscription(key)` and `session.getTelemetrySubscriptions()`
 return what the session is tracking.

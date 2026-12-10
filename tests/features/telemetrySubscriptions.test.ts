@@ -1763,3 +1763,51 @@ describe('push leases across a restart', () => {
     expect(listTelemetryPushLeases(ctx)).toEqual([]);
   });
 });
+
+describe('push leases after a local expiry', () => {
+  it('keeps listing an expired lease through the guard margin', async () => {
+    vi.useFakeTimers();
+    const { ctx, ended } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 });
+    answer(ctx, grant(60));
+    const sub = await p;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(ended.map((e) => e.reason)).toEqual(['expired']);
+    // The node's lease started when the request reached it, a little later:
+    // a push it sent just before its own expiry may still be on the way.
+    const lease = { contactKey: KEY, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt };
+    expect(listTelemetryPushLeases(ctx)).toEqual([lease]);
+    await vi.advanceTimersByTimeAsync(TELEMETRY_TAG_GUARD_MS - 1_001);
+    expect(listTelemetryPushLeases(ctx)).toEqual([lease]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
+    // A disconnect now guards it for the margin from now, which covers it.
+    resetTelemetrySubscriptions(ctx, 'link lost');
+    expect(listTelemetryPushLeases(ctx)).toEqual([{ ...lease, leaseEndsAt: Date.now() }]);
+  });
+
+  it('a re-subscribe after expiry lists the new lease', async () => {
+    vi.useFakeTimers();
+    const { ctx } = setup();
+    const p = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 60 });
+    answer(ctx, grant(60));
+    await p;
+    await vi.advanceTimersByTimeAsync(61_000);
+    const again = subscribeTelemetry(ctx, KEY, { minDeltas: DELTAS, timeoutSecs: 600 });
+    answer(ctx, grant(600));
+    const sub = await again;
+    expect(listTelemetryPushLeases(ctx)).toEqual([
+      { contactKey: KEY, pushTagHex: sub.pushTagHex, leaseEndsAt: sub.expiresAt },
+    ]);
+    resetTelemetrySubscriptions(ctx);
+  });
+
+  it('rejects a tag without bit 31, which the session never hands out', () => {
+    const { ctx } = setup();
+    // 0x6a1ccb84 little-endian: a plausible node clock, not a push tag.
+    expect(() =>
+      guardTelemetryPushLeases(ctx, [{ contactKey: KEY, pushTagHex: '84cb1c6a', leaseEndsAt: Date.now() + 60_000 }]),
+    ).toThrow(RangeError);
+    expect(listTelemetryPushLeases(ctx)).toEqual([]);
+  });
+});
