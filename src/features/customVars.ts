@@ -56,10 +56,9 @@ export interface GpsQueue {
   tail: Promise<void>;
   /** Operations queued and not yet settled. */
   pending: number;
-  /** Resolves when the connection is torn down (see {@link resetGpsQueue}),
-   *  releasing every operation still waiting. */
-  released: Promise<void>;
-  release: () => void;
+  /** Wake functions of the operations waiting for their turn; a teardown
+   *  (see {@link resetGpsQueue}) calls them all. */
+  waiters: Set<() => void>;
 }
 
 /** Per-session GPS write state. */
@@ -68,34 +67,56 @@ export interface GpsRuntime {
 }
 
 function createGpsQueue(): GpsQueue {
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { tail: Promise.resolve(), pending: 0, released, release };
+  return { tail: Promise.resolve(), pending: 0, waiters: new Set() };
 }
 
 export function createGpsRuntime(): GpsRuntime {
   return { queue: createGpsQueue() };
 }
 
+/** Resolves once `prev` settles or the queue is released, whichever is first. */
+function waitTurn(queue: GpsQueue, prev: Promise<void>): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const wake = () => {
+      queue.waiters.delete(wake);
+      resolve();
+    };
+    queue.waiters.add(wake);
+    void prev.then(wake);
+  });
+}
+
 /** Run `op` once every GPS operation queued before it has settled (resolved
  *  or rejected), or once the connection is torn down, whichever comes first;
- *  at once when none is queued. An op released by a teardown runs alongside
- *  the next connection's queue, so it must check its own connection before it
- *  writes (the session's callers all do, failing without writing). */
+ *  at once (in this turn) when none is queued. The slot is taken before `op`
+ *  starts, so a GPS operation started from inside it (say, by a listener)
+ *  still waits its turn. An op released by a teardown runs alongside the next
+ *  connection's queue, so it must check its own connection before it writes
+ *  (the session's callers all do, failing without writing). */
 export function queueGpsOp<T>(ctx: FeatureContext, op: () => Promise<T>): Promise<T> {
   const queue = ctx.rt.gps.queue;
-  const run = queue.pending === 0 ? op() : Promise.race([queue.tail, queue.released]).then(op);
+  const prev = queue.tail;
+  const idle = queue.pending === 0;
+  let settle!: () => void;
+  queue.tail = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   queue.pending += 1;
-  queue.tail = run.then(
-    () => {
-      queue.pending -= 1;
-    },
-    () => {
-      queue.pending -= 1;
-    },
-  );
+  let run: Promise<T>;
+  if (idle) {
+    try {
+      run = op();
+    } catch (err) {
+      run = Promise.reject(err);
+    }
+  } else {
+    run = waitTurn(queue, prev).then(op);
+  }
+  const done = () => {
+    queue.pending -= 1;
+    settle();
+  };
+  run.then(done, done);
   return run;
 }
 
@@ -104,8 +125,9 @@ export function queueGpsOp<T>(ctx: FeatureContext, op: () => Promise<T>): Promis
  *  never finishes (say, a transport write that never settles) then cannot
  *  hold up the next connection's GPS operations. */
 export function resetGpsQueue(ctx: FeatureContext): void {
-  ctx.rt.gps.queue.release();
+  const old = ctx.rt.gps.queue;
   ctx.rt.gps.queue = createGpsQueue();
+  for (const wake of [...old.waiters]) wake();
 }
 
 /** Decode RESP_CUSTOM_VARS, emit `customVars` (always — `{}` is the answer

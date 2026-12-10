@@ -2290,10 +2290,13 @@ export class MeshCoreSession {
   async setGpsConfig(cfg: { enabled: boolean; intervalSec: number }): Promise<boolean> {
     if (!this.isCommandable()) return false;
     const live = this.liveGuard();
-    return queueGpsOp(this.ctx, () => (live() ? this.writeGpsConfig(cfg) : Promise.resolve(false)));
+    return queueGpsOp(this.ctx, () => (live() ? this.writeGpsConfig(cfg, live) : Promise.resolve(false)));
   }
 
-  private async writeGpsConfig(cfg: { enabled: boolean; intervalSec: number }): Promise<boolean> {
+  /** setGpsConfig's writes. `live` is the caller's connection: once it is
+   *  gone, an accepted toggle still resolves true but is neither folded into
+   *  GpsConfig nor followed by the interval write on the next connection. */
+  private async writeGpsConfig(cfg: { enabled: boolean; intervalSec: number }, live: () => boolean): Promise<boolean> {
     const interval = Math.min(86400, Math.max(60, Math.floor(cfg.intervalSec)));
     const ack1 = this.awaitAck();
     try {
@@ -2304,10 +2307,12 @@ export class MeshCoreSession {
       return false;
     }
     if (!(await ack1.promise).ok) return false;
+    if (!live()) return true;
     // The toggle has taken effect on the radio: record it now, whatever
     // happens to the interval.
     foldGpsVars(this.ctx, { gps: cfg.enabled ? '1' : '0' });
     await sleep(WRITE_GAP_MS);
+    if (!live()) return true;
     let ack2: AckResult;
     try {
       ack2 = await this.writeAckedFrame(encodeSetCustomVar('gps_interval', interval));
@@ -2423,14 +2428,16 @@ export class MeshCoreSession {
     }
     if (!this.isCommandable()) return false;
     const wire = key === 'gps' ? (value === '0' || value === 'false' ? '0' : '1') : value;
-    if (key !== 'gps' && key !== 'gps_interval') return this.writeCustomVar(key, wire);
+    const live = this.liveGuard();
+    if (key !== 'gps' && key !== 'gps_interval') return this.writeCustomVar(key, wire, live);
     // A GPS write: queued behind any GPS operation in flight, so GpsConfig
     // follows the order the radio applied them.
-    const live = this.liveGuard();
-    return queueGpsOp(this.ctx, () => (live() ? this.writeCustomVar(key, wire) : Promise.resolve(false)));
+    return queueGpsOp(this.ctx, () => (live() ? this.writeCustomVar(key, wire, live) : Promise.resolve(false)));
   }
 
-  private async writeCustomVar(key: string, wire: string): Promise<boolean> {
+  /** setCustomVar's write. An accepted value is folded into GpsConfig only
+   *  while the caller's connection (`live`) is still up. */
+  private async writeCustomVar(key: string, wire: string, live: () => boolean): Promise<boolean> {
     let ack: AckResult;
     try {
       ack = await this.writeAckedFrame(encodeSetCustomVar(key, wire));
@@ -2439,7 +2446,7 @@ export class MeshCoreSession {
       return false;
     }
     if (!ack.ok) return false;
-    foldGpsVars(this.ctx, { [key]: wire });
+    if (live()) foldGpsVars(this.ctx, { [key]: wire });
     return true;
   }
 

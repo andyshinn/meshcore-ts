@@ -172,6 +172,48 @@ describe('GPS operations are queued', () => {
     void stuck;
   });
 
+  it('a GPS write started from inside another (a synchronous send) still waits its turn', async () => {
+    const send = transport.send.bind(transport);
+    let inner: Promise<boolean> | undefined;
+    vi.spyOn(transport, 'send').mockImplementation((bytes) => {
+      inner ??= session.setCustomVar('gps', '0');
+      return send(bytes);
+    });
+    const cli = session.setCompanionGpsEnabled(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentCodes()).toEqual([CMD.RUN_CLI_COMMAND]);
+
+    answerCli('OK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentCodes()).toEqual([CMD.RUN_CLI_COMMAND, CMD.SET_CUSTOM_VAR]);
+    deliver(transport, Buffer.from([RESP.OK]));
+    await cli;
+    await expect(inner).resolves.toBe(true);
+    expect(session.state.getGpsConfig().enabled).toBe(false);
+  });
+
+  it("setGpsConfig acked as the link drops doesn't fold or write the interval on the next connection", async () => {
+    const cfg = session.setGpsConfig({ enabled: true, intervalSec: 120 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentCodes()).toEqual([CMD.SET_CUSTOM_VAR]);
+    deliver(transport, Buffer.from([RESP.OK])); // gps:1 accepted
+    transport.setState('idle');
+    transport.setState('connected');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(cfg).resolves.toBe(true);
+    expect(sentCodes()).toEqual([CMD.SET_CUSTOM_VAR]);
+    expect(emitted).toEqual([]);
+  });
+
+  it("setCustomVar('gps') acked as the link drops doesn't fold", async () => {
+    const write = session.setCustomVar('gps', '1');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(transport, Buffer.from([RESP.OK]));
+    transport.setState('idle');
+    await expect(write).resolves.toBe(true);
+    expect(emitted).toEqual([]);
+  });
+
   it('a non-GPS custom var is not queued', async () => {
     const cli = session.setCompanionGpsEnabled(true);
     const other = session.setCustomVar('env', '1');
