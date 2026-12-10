@@ -20,6 +20,18 @@ carry behaviour changes.
   `Models.flagsWithRemoteCli`, `Models.CONTACT_FLAG_REMOTE_CLI`.
   ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
 
+### Fixed
+
+- **Overlapping writes to one contact no longer undo each other.**
+  `setContactFavourite`, `setContactTelemetryPerms`, `setContactRemoteCli`,
+  `setContactPath` and `addContactToRadio` each send the whole contact record,
+  built from what the session knew when the call started. Two of them running
+  at once for the same contact could put back a bit the other had just changed,
+  for example re-granting a revoked remote CLI permission on the radio while
+  the app showed it revoked. Calls for the same contact now run one after
+  another; calls for different contacts are not held up.
+  ([#132](https://github.com/andyshinn/meshcore-ts/issues/132))
+
 ## 0.12.0
 
 _Companion and repeater firmware v1.19.0 support, including telemetry

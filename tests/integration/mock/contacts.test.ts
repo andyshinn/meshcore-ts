@@ -317,6 +317,39 @@ describe('setContactRemoteCli', () => {
     ]);
   });
 
+  test('a revoke overlapping another rewrite of the contact stays revoked', async ({ world, radio, transport }) => {
+    const alice = world.companion({ name: 'Alice' });
+    radio.knows(alice);
+    const { session } = await connect({ radio, transport });
+    await session.setContactRemoteCli(keyOf(alice), true);
+
+    // Each call rewrites the whole record. Run concurrently, the second must
+    // start from the first one's result, not from the bits both read up front.
+    await expect(
+      Promise.all([
+        session.setContactRemoteCli(keyOf(alice), false),
+        session.setContactTelemetryPerms(keyOf(alice), { base: true, loc: false, env: false }),
+        session.setContactFavourite(toHex(alice.publicKey), true),
+        session.setContactPath(keyOf(alice), ''),
+      ]),
+    ).resolves.toEqual([true, true, undefined, undefined]);
+
+    expect(radio.state.findContact(alice.publicKey)).toMatchObject({ flags: 0b0011, outPathLen: 0 });
+    expect(session.state.getContact(keyOf(alice))).toMatchObject({
+      favourite: true,
+      telemetryPerms: { base: true, loc: false, env: false },
+      remoteCliAllowed: false,
+      hops: 0,
+    });
+    expect(session.state.listDiscovered()).toEqual([
+      expect.objectContaining({
+        favourite: true,
+        remoteCliAllowed: false,
+        telemetryPerms: { base: true, loc: false, env: false },
+      }),
+    ]);
+  });
+
   test('a radio refusal resolves false and leaves state alone', async ({ world, radio, transport }) => {
     const alice = world.companion({ name: 'Alice' });
     radio.knows(alice);
@@ -354,6 +387,19 @@ describe('remote CLI permission on a discovered-only node', () => {
 
     await session.addContactToRadio(toHex(carol.publicKey));
     expect(radio.state.findContact(carol.publicKey)?.flags).toBe(0x10);
+  });
+
+  test('a revoke issued while the add is in flight reaches the radio', async ({ world, radio, transport }) => {
+    const carol = world.companion({ name: 'Carol' });
+    const { session } = await connect({ radio, transport });
+    radio.hears(carol);
+    await settle(3_000);
+    await session.setContactRemoteCli(keyOf(carol), true);
+
+    await Promise.all([session.addContactToRadio(toHex(carol.publicKey)), session.setContactRemoteCli(keyOf(carol), false)]);
+
+    expect(radio.state.findContact(carol.publicKey)?.flags).toBe(0);
+    expect(session.state.getContact(keyOf(carol))?.remoteCliAllowed).toBe(false);
   });
 });
 

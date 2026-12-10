@@ -289,6 +289,9 @@ export class MeshCoreSession {
   } | null = null;
   /** FIFO of awaiters per expected RESP_* code, for ctx.request({ expect }). */
   private readonly pendingTyped = new Map<number, PendingTyped[]>();
+  /** Per-contact tail of the full-record rewrites in flight; see
+   *  withContactRecordLock. */
+  private readonly contactRecordLocks = new Map<string, Promise<void>>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   /** Intervals requested by active watchRadioSettings() subscribers. */
   private readonly settingsWatchers = new Set<{ intervalMs: number }>();
@@ -1702,6 +1705,14 @@ export class MeshCoreSession {
     outPathHex: string,
     opts: { manual: boolean; preferDirect?: boolean } = { manual: true },
   ): Promise<void> {
+    return this.withContactRecordLock(contactKey, () => this.setContactPathLocked(contactKey, outPathHex, opts));
+  }
+
+  private async setContactPathLocked(
+    contactKey: string,
+    outPathHex: string,
+    opts: { manual: boolean; preferDirect?: boolean },
+  ): Promise<void> {
     const state = this.state;
     const contact = state.getContact(contactKey);
     if (!contact) throw new Error(`unknown contact ${contactKey}`);
@@ -1770,6 +1781,10 @@ export class MeshCoreSession {
   /** Commit a discovered contact to the radio's store (CMD_ADD_UPDATE_CONTACT).
    *  Awaits the radio's RESP_OK/ERR before marking the contact on-radio. */
   async addContactToRadio(publicKeyHex: string): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.addContactToRadioLocked(publicKeyHex));
+  }
+
+  private async addContactToRadioLocked(publicKeyHex: string): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1820,6 +1835,10 @@ export class MeshCoreSession {
    *  with ProtocolError when it refuses. Discovered-only contacts update
    *  locally. */
   async setContactFavourite(publicKeyHex: string, favourite: boolean): Promise<void> {
+    return this.withContactRecordLock(publicKeyHex, () => this.setContactFavouriteLocked(publicKeyHex, favourite));
+  }
+
+  private async setContactFavouriteLocked(publicKeyHex: string, favourite: boolean): Promise<void> {
     const row = this.state.discovered.get(publicKeyHex);
     if (!row) {
       this.log.warn(`unknown discovered contact ${publicKeyHex.slice(0, 12)}`);
@@ -1887,7 +1906,18 @@ export class MeshCoreSession {
    *  `patchFlags` (on the radio for an on-radio contact, locally otherwise),
    *  then mirror it into the discovered row and, via `patchContact`, the
    *  contact list. */
-  private async writeContactFlags(
+  private writeContactFlags(
+    op: string,
+    contactKey: string,
+    patchFlags: (flags: number) => number,
+    patchContact: (contact: Contact) => Contact,
+  ): Promise<boolean> {
+    return this.withContactRecordLock(contactKey, () =>
+      this.writeContactFlagsLocked(op, contactKey, patchFlags, patchContact),
+    );
+  }
+
+  private async writeContactFlagsLocked(
     op: string,
     contactKey: string,
     patchFlags: (flags: number) => number,
@@ -1921,6 +1951,30 @@ export class MeshCoreSession {
     if (existing) upsertContact(this.ctx, patchContact(existing));
     emitDiscovered(this.ctx);
     return true;
+  }
+
+  /** Run `fn` after every earlier full-record rewrite of the same contact has
+   *  settled. CMD_ADD_UPDATE_CONTACT replaces the whole record, built from the
+   *  discovered row as it was when the write started, and local state catches
+   *  up only on the radio's OK. Two overlapping rewrites would each carry the
+   *  other's old bits, so a revoked permission (remote CLI, say) could come
+   *  back on the radio. `contactKey` is `c:<publicKeyHex>` or the bare key. */
+  private async withContactRecordLock<T>(contactKey: string, fn: () => Promise<T>): Promise<T> {
+    const key = (contactKey.startsWith('c:') ? contactKey.slice(2) : contactKey).toLowerCase();
+    const prev = this.contactRecordLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => mine);
+    this.contactRecordLocks.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.contactRecordLocks.get(key) === tail) this.contactRecordLocks.delete(key);
+    }
   }
 
   /** Rewrite a contact's whole on-radio record (CMD_ADD_UPDATE_CONTACT) and
